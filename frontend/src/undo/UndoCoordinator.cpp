@@ -1,0 +1,320 @@
+#include "undo/UndoCoordinator.h"
+
+#include "canvas/VisioEdgeItem.h"
+#include "canvas/VisioNodeItem.h"
+#include "canvas/VisioScene.h"
+#include "net/SyncClient.h"
+
+#include <QDebug>
+#include <QTimer>
+#include <QUndoStack>
+
+namespace visio {
+
+UndoCoordinator::UndoCoordinator(QUndoStack* stack, VisioScene* scene, SyncClient* sync, QObject* parent)
+    : QObject(parent)
+    , m_stack(stack)
+    , m_scene(scene)
+    , m_sync(sync)
+{
+    connect(stack, &QUndoStack::indexChanged, this, &UndoCoordinator::availabilityChanged);
+    connect(stack, &QUndoStack::canUndoChanged, this, &UndoCoordinator::availabilityChanged);
+    connect(stack, &QUndoStack::canRedoChanged, this, &UndoCoordinator::availabilityChanged);
+}
+
+UndoCoordinator::~UndoCoordinator()
+{
+    ++m_generation;
+    m_active.reset();
+    m_queue.clear();
+}
+
+bool UndoCoordinator::canUndo() const { return m_stack && m_stack->canUndo() && !isBusy(); }
+bool UndoCoordinator::canRedo() const { return m_stack && m_stack->canRedo() && !isBusy(); }
+
+void UndoCoordinator::submit(std::unique_ptr<GraphCommand> cmd)
+{
+    if (!cmd)
+        return;
+    Job job;
+    job.direction = NetDirection::Do;
+    job.owned = std::move(cmd);
+    enqueue(std::move(job));
+}
+
+void UndoCoordinator::requestUndo()
+{
+    Job job;
+    job.direction = NetDirection::Undo;
+    enqueue(std::move(job));
+}
+
+void UndoCoordinator::requestRedo()
+{
+    Job job;
+    job.direction = NetDirection::Redo;
+    enqueue(std::move(job));
+}
+
+void UndoCoordinator::reset()
+{
+    ++m_generation;
+    m_active.reset();
+    m_queue.clear();
+    if (m_stack)
+        m_stack->clear();
+    emit busyChanged(false);
+    emit availabilityChanged();
+}
+
+void UndoCoordinator::enqueue(Job job)
+{
+    m_queue.push_back(std::move(job));
+    if (!m_pumpScheduled) {
+        m_pumpScheduled = true;
+        QTimer::singleShot(0, this, [this] {
+            m_pumpScheduled = false;
+            pump();
+        });
+    }
+}
+
+void UndoCoordinator::pump()
+{
+    if (m_active || m_queue.empty())
+        return;
+    Job job = std::move(m_queue.front());
+    m_queue.pop_front();
+    start(std::move(job));
+}
+
+QString UndoCoordinator::verb() const
+{
+    const QString text = (m_active && m_active->cmd) ? m_active->cmd->text() : tr("Operation");
+    if (!m_active)
+        return text;
+    switch (m_active->direction) {
+    case NetDirection::Undo: return tr("Undo %1").arg(text);
+    case NetDirection::Redo: return tr("Redo %1").arg(text);
+    case NetDirection::Do: break;
+    }
+    return text;
+}
+
+void UndoCoordinator::start(Job job)
+{
+    if (!m_stack || !m_scene || !m_sync)
+        return;
+
+    m_active = std::make_unique<Active>();
+    m_active->direction = job.direction;
+
+    switch (job.direction) {
+    case NetDirection::Do:
+        m_active->owned = std::move(job.owned);
+        m_active->cmd = m_active->owned.get();
+        break;
+    case NetDirection::Undo:
+        if (m_stack->canUndo())
+            m_active->cmd = dynamic_cast<GraphCommand*>(
+                const_cast<QUndoCommand*>(m_stack->command(m_stack->index() - 1)));
+        break;
+    case NetDirection::Redo:
+        if (m_stack->canRedo())
+            m_active->cmd = dynamic_cast<GraphCommand*>(const_cast<QUndoCommand*>(m_stack->command(m_stack->index())));
+        break;
+    }
+    if (!m_active->cmd) {
+        m_active.reset();
+        QTimer::singleShot(0, this, &UndoCoordinator::pump);
+        return;
+    }
+    emit busyChanged(true);
+    emit availabilityChanged();
+
+    if (job.direction != NetDirection::Do && m_scene->hasActiveInteraction()) {
+        fail(tr("finish the current drag first"));
+        return;
+    }
+
+    m_active->plan = m_active->cmd->plan(m_active->direction);
+    const NetPlan& plan = m_active->plan;
+    if (!plan.blockedReason.isEmpty()) {
+        fail(plan.blockedReason);
+        return;
+    }
+    // Do not piggy-back on a lock some other local operation (a drag) holds:
+    // our UNLOCK would release it underneath that operation.
+    for (const QString& id : plan.lockIds) {
+        const VisioNodeItem* n = m_scene->node(id);
+        const VisioEdgeItem* e = m_scene->edge(id);
+        if ((n && n->hasLocalLock()) || (e && e->hasLocalLock())) {
+            fail(tr("the object is busy with another local operation"));
+            return;
+        }
+    }
+
+    if (plan.lockIds.isEmpty()) {
+        afterLock();
+        return;
+    }
+    const quint64 gen = m_generation;
+    m_sync->lock(plan.lockIds, this, [this, gen](const SyncClient::LockResult& r) {
+        if (gen != m_generation || !m_active) {
+            if (r.success && m_sync)
+                m_sync->unlock(r.ids);
+            return;
+        }
+        if (!r.success) {
+            if (r.reason == QLatin1String("LOCKED"))
+                fail(tr("locked by %1").arg(r.lockedBy.isEmpty() ? tr("another user") : r.lockedBy));
+            else
+                fail(tr("could not lock (%1) %2").arg(r.reason, r.message));
+            return;
+        }
+        m_active->lockedIds = r.ids;
+        m_scene->markLocalLocks(r.ids);
+        afterLock();
+    });
+}
+
+void UndoCoordinator::afterLock()
+{
+    // Rule 3: refuse if another user wrote an object after this command last
+    // touched it. We hold the locks and LOCK_ACK follows every earlier broadcast
+    // on this socket, so lastForeignVersion() is complete for these ids now.
+    for (const auto& check : m_active->plan.ownSince) {
+        const int foreign = m_scene->lastForeignVersion(check.first);
+        if (foreign > check.second) {
+            fail(tr("%1 was changed by another user (v%2) after this step").arg(check.first).arg(foreign));
+            return;
+        }
+    }
+    runNext();
+}
+
+void UndoCoordinator::runNext()
+{
+    Active& a = *m_active;
+    const quint64 gen = m_generation;
+
+    if (a.createIdx < a.plan.creates.size()) {
+        const ObjectRecord rec = a.plan.creates.at(a.createIdx);
+        m_sync->create(rec, this, [this, gen, id = rec.id](const SyncClient::OpResult& r) {
+            if (gen != m_generation || !m_active)
+                return;
+            if (!r.success) {
+                fail(tr("create rejected (%1) %2").arg(r.errorCode, r.message));
+                return;
+            }
+            m_active->versions.insert(id, r.version);
+            ++m_active->createIdx;
+            runNext();
+        });
+        return;
+    }
+
+    if (a.updateIdx < a.plan.updates.size()) {
+        const NetPlan::Update u = a.plan.updates.at(a.updateIdx);
+        const int version =
+            u.expectedVersion == NetPlan::kCurrentVersion ? m_scene->knownVersion(u.id) : u.expectedVersion;
+        const std::optional<int> expected = version > 0 ? std::optional<int>(version) : std::nullopt;
+        m_sync->update(u.id, u.properties, expected, this, [this, gen, id = u.id](const SyncClient::OpResult& r) {
+            if (gen != m_generation || !m_active)
+                return;
+            if (r.conflict) {
+                // Rule 3: never overwrite a newer edit; do not apply locally.
+                fail(tr("%1 was changed by another user (server is at v%2)").arg(id).arg(r.version));
+                return;
+            }
+            if (!r.success) {
+                fail(tr("update rejected (%1) %2").arg(r.errorCode, r.message));
+                return;
+            }
+            m_active->versions.insert(id, r.version);
+            ++m_active->updateIdx;
+            runNext();
+        });
+        return;
+    }
+
+    if (!a.plan.deletes.isEmpty() && !a.deletesDone) {
+        sendDelete();
+        return;
+    }
+    succeed();
+}
+
+void UndoCoordinator::sendDelete()
+{
+    const quint64 gen = m_generation;
+    m_sync->remove(m_active->plan.deletes, this, [this, gen](const SyncClient::OpResult& r) {
+        if (gen != m_generation || !m_active)
+            return;
+        if (!r.success) {
+            if (r.errorCode == QLatin1String("LOCK_REQUIRED")) {
+                // The cascade grew after we computed it (someone attached an
+                // edge). Deleting it silently would destroy foreign work that
+                // undo could not restore, so abort and let the user retry with
+                // the now-updated view.
+                fail(tr("the object gained new connections meanwhile; please retry"));
+            } else {
+                fail(tr("delete rejected (%1) %2").arg(r.errorCode, r.message));
+            }
+            return;
+        }
+        m_active->deletesDone = true;
+        runNext();
+    });
+}
+
+void UndoCoordinator::succeed()
+{
+    Active& a = *m_active;
+    a.cmd->recordVersions(a.direction, a.versions);
+    switch (a.direction) {
+    case NetDirection::Do:
+        m_stack->push(a.owned.release()); // push() calls redo(): local application
+        break;
+    case NetDirection::Undo:
+        m_stack->undo();
+        break;
+    case NetDirection::Redo:
+        m_stack->redo();
+        break;
+    }
+    if (m_active) {
+        QStringList remaining;
+        for (const QString& id : m_active->lockedIds)
+            if (m_scene->containsObject(id))
+                remaining.append(id);
+        m_scene->unlockObjects(remaining);
+    }
+    finish();
+}
+
+void UndoCoordinator::fail(const QString& reason)
+{
+    const QString message = tr("%1 aborted: %2").arg(verb(), reason);
+    qWarning().noquote() << "[undo]" << message;
+    if (m_active && m_scene) {
+        QStringList remaining;
+        for (const QString& id : m_active->lockedIds)
+            if (m_scene->containsObject(id))
+                remaining.append(id);
+        m_scene->unlockObjects(remaining);
+    }
+    emit statusMessage(message, 7000);
+    finish();
+}
+
+void UndoCoordinator::finish()
+{
+    m_active.reset(); // destroys an un-pushed Do command
+    ++m_generation;
+    emit busyChanged(false);
+    emit availabilityChanged();
+    QTimer::singleShot(0, this, &UndoCoordinator::pump);
+}
+
+} // namespace visio

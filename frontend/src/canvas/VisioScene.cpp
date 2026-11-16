@@ -1,0 +1,968 @@
+#include "canvas/VisioScene.h"
+
+#include "canvas/CoreAdapters.h"
+#include "canvas/VisioEdgeItem.h"
+#include "canvas/VisioNodeItem.h"
+#include "core/OrthoRouter.h"
+#include "net/SyncClient.h"
+
+#include <QDebug>
+#include <QGraphicsPathItem>
+#include <QGraphicsView>
+#include <QPainter>
+#include <QSet>
+#include <QScopeGuard>
+#include <QTimer>
+
+#include <algorithm>
+
+namespace visio {
+
+VisioScene::VisioScene(SyncClient* sync, QObject* parent)
+    : QGraphicsScene(parent)
+    , m_sync(sync)
+    , m_heartbeat(new QTimer(this))
+    , m_rerouteTimer(new QTimer(this))
+{
+    setSceneRect(-2000, -2000, 8000, 6000);
+    setItemIndexMethod(QGraphicsScene::BspTreeIndex);
+
+    m_heartbeat->setInterval(kLockHeartbeatMs);
+    connect(m_heartbeat, &QTimer::timeout, this, &VisioScene::heartbeatLocks);
+    m_rerouteTimer->setSingleShot(true);
+    m_rerouteTimer->setInterval(60);
+    connect(m_rerouteTimer, &QTimer::timeout, this, &VisioScene::rerouteAll);
+
+    if (m_sync) {
+        connect(m_sync, &SyncClient::initGraph, this, &VisioScene::loadSnapshot);
+        connect(m_sync, &SyncClient::objectCreated, this, &VisioScene::onObjectCreated);
+        connect(m_sync, &SyncClient::objectsDeleted, this, &VisioScene::onObjectsDeleted);
+        connect(m_sync, &SyncClient::objectUpdated, this, &VisioScene::onObjectUpdated);
+        connect(m_sync, &SyncClient::objectsLocked, this, &VisioScene::onObjectsLocked);
+        connect(m_sync, &SyncClient::objectsUnlocked, this, &VisioScene::onObjectsUnlocked);
+        connect(m_sync, &SyncClient::conflictReceived, this, &VisioScene::onConflict);
+    }
+}
+
+VisioScene::~VisioScene()
+{
+    m_destroying = true;
+    clearGraph();
+}
+
+QString VisioScene::localUser() const { return m_sync ? m_sync->userId() : QString(); }
+
+void VisioScene::setShowGrid(bool on)
+{
+    m_showGrid = on;
+    invalidate(sceneRect(), QGraphicsScene::BackgroundLayer);
+}
+
+QList<VisioNodeItem*> VisioScene::selectedNodes() const
+{
+    QList<VisioNodeItem*> out;
+    for (QGraphicsItem* it : selectedItems())
+        if (it->type() == VisioNodeItem::Type)
+            out.append(static_cast<VisioNodeItem*>(it));
+    return out;
+}
+
+QList<VisioEdgeItem*> VisioScene::selectedEdges() const
+{
+    QList<VisioEdgeItem*> out;
+    for (QGraphicsItem* it : selectedItems())
+        if (it->type() == VisioEdgeItem::Type)
+            out.append(static_cast<VisioEdgeItem*>(it));
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Lookup helpers
+// ---------------------------------------------------------------------------
+
+int VisioScene::knownVersion(const QString& id) const
+{
+    if (const VisioNodeItem* n = node(id))
+        return n->version();
+    if (const VisioEdgeItem* e = edge(id))
+        return e->version();
+    return 0;
+}
+
+QStringList VisioScene::descendantIds(const QString& id) const
+{
+    QStringList out;
+    QStringList frontier{id};
+    QSet<QString> seen{id};
+    while (!frontier.isEmpty()) {
+        const QString cur = frontier.takeFirst();
+        for (const VisioNodeItem* n : m_nodes) {
+            if (n->parentObjectId() == cur && !seen.contains(n->id())) {
+                seen.insert(n->id());
+                out.append(n->id());
+                frontier.append(n->id());
+            }
+        }
+    }
+    return out;
+}
+
+QList<VisioEdgeItem*> VisioScene::edgesAttachedTo(const QString& nodeId) const
+{
+    QList<VisioEdgeItem*> out;
+    for (VisioEdgeItem* e : m_edges)
+        if (e->endpoints().sourceNodeId == nodeId || e->endpoints().targetNodeId == nodeId)
+            out.append(e);
+    return out;
+}
+
+QStringList VisioScene::deleteClosure(const QStringList& ids) const
+{
+    QSet<QString> set;
+    for (const QString& id : ids) {
+        set.insert(id);
+        if (m_nodes.contains(id))
+            for (const QString& d : descendantIds(id))
+                set.insert(d);
+    }
+    const QSet<QString> objects = set;
+    for (const QString& id : objects)
+        if (m_nodes.contains(id))
+            for (const VisioEdgeItem* e : edgesAttachedTo(id))
+                set.insert(e->id());
+    return SyncClient::sortedUnique(QStringList(set.begin(), set.end()));
+}
+
+int VisioScene::depthOf(const QString& nodeId) const
+{
+    int depth = 0;
+    const VisioNodeItem* n = node(nodeId);
+    while (n && !n->parentObjectId().isEmpty() && depth < 64) {
+        n = node(n->parentObjectId());
+        ++depth;
+    }
+    return depth;
+}
+
+std::optional<ObjectRecord> VisioScene::snapshotObject(const QString& id) const
+{
+    if (const VisioNodeItem* n = node(id)) {
+        ObjectRecord r;
+        r.id = id;
+        r.objectType = n->objectType();
+        r.parentId = n->parentObjectId();
+        r.properties = n->properties();
+        r.version = n->version();
+        r.lockedBy = n->lockedBy();
+        return r;
+    }
+    if (const VisioEdgeItem* e = edge(id)) {
+        ObjectRecord r;
+        r.id = id;
+        r.objectType = kTypeEdge;
+        r.properties = e->properties();
+        r.version = e->version();
+        r.lockedBy = e->lockedBy();
+        r.endpoints = e->endpoints();
+        return r;
+    }
+    return std::nullopt;
+}
+
+QVector<ObjectRecord> VisioScene::snapshotObjects(const QStringList& ids) const
+{
+    QVector<ObjectRecord> nodes;
+    QVector<ObjectRecord> edges;
+    for (const QString& id : ids) {
+        if (auto rec = snapshotObject(id))
+            (rec->isEdge() ? edges : nodes).append(*rec);
+    }
+    // Parents before children so re-creation satisfies parent_id references.
+    std::stable_sort(nodes.begin(), nodes.end(),
+                     [this](const ObjectRecord& a, const ObjectRecord& b) { return depthOf(a.id) < depthOf(b.id); });
+    return nodes + edges;
+}
+
+QJsonObject VisioScene::currentProperties(const QString& id) const
+{
+    if (const VisioNodeItem* n = node(id))
+        return n->properties();
+    if (const VisioEdgeItem* e = edge(id))
+        return e->properties();
+    return {};
+}
+
+VisioNodeItem* VisioScene::containerAt(const QPointF& scenePos) const
+{
+    const QList<QGraphicsItem*> hits = items(scenePos);
+    for (QGraphicsItem* it : hits) {
+        if (it->type() != VisioNodeItem::Type)
+            continue;
+        auto* n = static_cast<VisioNodeItem*>(it);
+        if (n->isContainer() && !n->isCollapsed() && n->isVisible() && n->bodySceneRect().contains(scenePos))
+            return n;
+    }
+    return nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// Local application
+// ---------------------------------------------------------------------------
+
+void VisioScene::attachToParent(VisioNodeItem* n, const QString& parentId)
+{
+    VisioNodeItem* parentNode = node(parentId);
+    if (!parentNode || parentNode == n || n->isAncestorOf(parentNode)) {
+        m_pendingParent.insert(n->id(), parentId);
+        return;
+    }
+    m_pendingParent.remove(n->id());
+    if (n->parentItem() != parentNode)
+        n->setParentItem(parentNode);
+    // x/y of a child are relative to its container: re-apply them in the new frame.
+    const QJsonObject props = n->properties();
+    n->applyProperties(QJsonObject{{QStringLiteral("x"), props.value(QStringLiteral("x"))},
+                                   {QStringLiteral("y"), props.value(QStringLiteral("y"))}});
+    if (parentNode->isCollapsed() || !parentNode->isVisible())
+        n->setVisible(false);
+}
+
+void VisioScene::reparentPending()
+{
+    const QList<QString> children = m_pendingParent.keys();
+    for (const QString& childId : children) {
+        VisioNodeItem* child = node(childId);
+        if (!child) {
+            m_pendingParent.remove(childId);
+            continue;
+        }
+        if (node(m_pendingParent.value(childId)))
+            attachToParent(child, m_pendingParent.value(childId));
+    }
+}
+
+void VisioScene::ensureObject(const ObjectRecord& rec)
+{
+    if (rec.id.isEmpty())
+        return;
+    const auto notify = qScopeGuard([this] { emit objectsChanged(); });
+
+    if (rec.isEdge()) {
+        VisioEdgeItem* e = edge(rec.id);
+        if (!e) {
+            e = new VisioEdgeItem(rec.id, rec.endpoints);
+            addItem(e); // scene takes ownership
+            m_edges.insert(rec.id, e);
+            e->setVersion(rec.version);
+            e->setLockState(rec.lockedBy, false);
+        } else if (rec.version > e->version()) {
+            e->setVersion(rec.version);
+        }
+        e->applyProperties(rec.properties);
+        e->setConfirmedProperties(e->properties());
+        rerouteEdge(e);
+        return;
+    }
+
+    VisioNodeItem* n = node(rec.id);
+    const bool fresh = (n == nullptr);
+    if (fresh) {
+        n = new VisioNodeItem(rec.id, rec.objectType);
+        n->setParentObjectId(rec.parentId);
+        addItem(n); // scene owns top-level items; containers own their children
+        m_nodes.insert(rec.id, n);
+        n->setVersion(rec.version);
+        n->setLockState(rec.lockedBy, false);
+    } else if (rec.version > n->version()) {
+        n->setVersion(rec.version);
+    }
+    n->applyProperties(rec.properties);
+    n->setConfirmedProperties(n->properties());
+    if (fresh && !rec.parentId.isEmpty())
+        attachToParent(n, rec.parentId);
+    if (fresh)
+        reparentPending(); // children that arrived before this container
+    nodeGeometryChanged(n);
+}
+
+QVector<VisioNodeItem*> VisioScene::nodesDeepestFirst(const QStringList& ids) const
+{
+    QVector<VisioNodeItem*> out;
+    for (const QString& id : ids)
+        if (VisioNodeItem* n = node(id))
+            out.append(n);
+    std::stable_sort(out.begin(), out.end(), [this](const VisioNodeItem* a, const VisioNodeItem* b) {
+        return depthOf(a->id()) > depthOf(b->id());
+    });
+    return out;
+}
+
+void VisioScene::removeObjectsLocal(const QStringList& ids)
+{
+    const QStringList closure = deleteClosure(ids);
+    bool removedAny = false;
+
+    for (const QString& id : closure) {
+        m_foreignVersion.remove(id);
+        if (VisioEdgeItem* e = m_edges.take(id)) {
+            delete e; // removes itself from the scene
+            removedAny = true;
+        }
+    }
+    // Detach every doomed node from the maps before deleting anything, then
+    // delete deepest first so no parent deletes a child we still reference.
+    const QVector<VisioNodeItem*> doomed = nodesDeepestFirst(closure);
+    for (VisioNodeItem* n : doomed) {
+        m_foreignVersion.remove(n->id());
+        m_nodes.remove(n->id());
+        m_pendingParent.remove(n->id());
+        m_dragLocks.remove(n->id());
+        if (n->id() == m_connectSourceId || n->id() == m_hoverTargetId)
+            cancelConnection();
+    }
+    for (VisioNodeItem* n : doomed) {
+        delete n;
+        removedAny = true;
+    }
+    if (removedAny) {
+        scheduleFullReroute();
+        emit objectsChanged();
+    }
+}
+
+void VisioScene::applyPropertiesLocal(const QString& id, const QJsonObject& props, int version)
+{
+    if (VisioNodeItem* n = node(id)) {
+        n->applyProperties(props);
+        n->setConfirmedProperties(n->properties());
+        if (version > n->version())
+            n->setVersion(version);
+        scheduleFullReroute();
+        emit objectChanged(id);
+    } else if (VisioEdgeItem* e = edge(id)) {
+        e->applyProperties(props);
+        e->setConfirmedProperties(e->properties());
+        if (version > e->version())
+            e->setVersion(version);
+        rerouteEdge(e);
+        emit objectChanged(id);
+    }
+}
+
+void VisioScene::clearGraph()
+{
+    cancelConnection();
+    const QList<VisioEdgeItem*> edges = m_edges.values();
+    m_edges.clear();
+    qDeleteAll(edges);
+    const QVector<VisioNodeItem*> nodes = nodesDeepestFirst(m_nodes.keys());
+    m_nodes.clear();
+    for (VisioNodeItem* n : nodes)
+        delete n;
+    m_pendingParent.clear();
+    m_dragLocks.clear();
+    m_foreignVersion.clear();
+    m_heartbeat->stop();
+    m_guides.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Server events
+// ---------------------------------------------------------------------------
+
+void VisioScene::loadSnapshot(const QJsonArray& objects, const QJsonArray& edges)
+{
+    clearGraph();
+
+    QHash<QString, EdgeEndpoints> endpoints;
+    for (const QJsonValue& v : edges) {
+        const QJsonObject e = v.toObject();
+        endpoints.insert(edgeIdFromJson(e), edgeEndpointsFromJson(e));
+    }
+
+    QVector<ObjectRecord> containers, nodes, edgeRecords;
+    for (const QJsonValue& v : objects) {
+        ObjectRecord r = objectRecordFromJson(v.toObject());
+        m_foreignVersion.insert(r.id, r.version); // origin unknown: treat as foreign
+        if (r.isEdge()) {
+            if (!endpoints.contains(r.id)) {
+                qWarning().noquote() << "[scene] INIT_GRAPH edge without graph_edges row:" << r.id;
+                continue;
+            }
+            r.endpoints = endpoints.value(r.id);
+            edgeRecords.append(r);
+        } else if (r.isContainer()) {
+            containers.append(r);
+        } else {
+            nodes.append(r);
+        }
+    }
+    for (const ObjectRecord& r : containers)
+        ensureObject(r);
+    for (const ObjectRecord& r : nodes)
+        ensureObject(r);
+    reparentPending();
+    for (const ObjectRecord& r : edgeRecords)
+        ensureObject(r);
+    rerouteAll();
+    emit graphReset();
+    showStatus(tr("Loaded %1 objects").arg(m_nodes.size() + m_edges.size()), 3000);
+}
+
+void VisioScene::onObjectCreated(const QJsonObject& object, const QJsonObject& edgeJson, const QString& createdBy)
+{
+    ObjectRecord rec = objectRecordFromJson(object);
+    if (createdBy != localUser())
+        m_foreignVersion.insert(rec.id, rec.version);
+    else
+        m_foreignVersion.remove(rec.id); // a fresh incarnation (e.g. undo of a delete)
+    if (rec.isEdge()) {
+        if (edgeJson.isEmpty()) {
+            qWarning().noquote() << "[scene] OBJECT_CREATED for edge without endpoints:" << rec.id;
+            return;
+        }
+        rec.endpoints = edgeEndpointsFromJson(edgeJson);
+    }
+    ensureObject(rec);
+    if (!rec.isEdge())
+        scheduleFullReroute();
+}
+
+void VisioScene::onObjectsDeleted(const QStringList& ids, const QString&) { removeObjectsLocal(ids); }
+
+void VisioScene::onObjectUpdated(const QString& id, const QJsonObject& props, int version, const QString& updatedBy)
+{
+    if (!containsObject(id))
+        return;
+    if (version <= knownVersion(id))
+        return; // stale / already reflected (skill: ignore version <= known)
+
+    const bool own = !updatedBy.isEmpty() && updatedBy == localUser();
+    if (!own)
+        m_foreignVersion.insert(id, version);
+    VisioNodeItem* n = node(id);
+    // Our own echoes during/just after a drag carry older positions than the
+    // item already shows; only adopt their version until the last one lands.
+    const bool skipVisual = own && (m_sync->pendingUpdateCount(id) > 0 || (n && n->isDragging()));
+
+    if (n) {
+        n->setVersion(version);
+        n->setConfirmedProperties(props);
+        if (!skipVisual)
+            n->applyProperties(props);
+    } else if (VisioEdgeItem* e = edge(id)) {
+        e->setVersion(version);
+        e->setConfirmedProperties(props);
+        if (!skipVisual) {
+            e->applyProperties(props);
+            rerouteEdge(e);
+        }
+    }
+    if (!own)
+        scheduleFullReroute(); // obstacles moved: other connectors may need a new path
+    emit objectChanged(id);
+}
+
+void VisioScene::onObjectsLocked(const QStringList& ids, const QString& lockedBy)
+{
+    for (const QString& id : ids)
+        setLockState(id, lockedBy, false);
+}
+
+void VisioScene::onObjectsUnlocked(const QStringList& ids)
+{
+    for (const QString& id : ids)
+        setLockState(id, QString(), false);
+}
+
+void VisioScene::onConflict(const QString& id, int currentVersion, const QJsonObject& currentProperties)
+{
+    // Adopt server truth (this is NOT applying the rejected undo/redo).
+    if (!containsObject(id) || currentVersion <= knownVersion(id))
+        return;
+    m_foreignVersion.insert(id, currentVersion); // written by someone else
+    applyPropertiesLocal(id, currentProperties, currentVersion);
+}
+
+// ---------------------------------------------------------------------------
+// Locks
+// ---------------------------------------------------------------------------
+
+void VisioScene::setLockState(const QString& id, const QString& lockedBy, bool local)
+{
+    if (VisioNodeItem* n = node(id))
+        n->setLockState(lockedBy, local);
+    else if (VisioEdgeItem* e = edge(id))
+        e->setLockState(lockedBy, local);
+}
+
+void VisioScene::markLocalLocks(const QStringList& ids)
+{
+    const QString me = localUser();
+    for (const QString& id : ids)
+        setLockState(id, me, true);
+}
+
+void VisioScene::unlockObjects(const QStringList& ids)
+{
+    if (ids.isEmpty())
+        return;
+    for (const QString& id : ids) {
+        const VisioNodeItem* n = node(id);
+        const VisioEdgeItem* e = edge(id);
+        if ((n && n->hasLocalLock()) || (e && e->hasLocalLock()))
+            setLockState(id, QString(), false);
+    }
+    m_sync->unlock(ids);
+}
+
+void VisioScene::heartbeatLocks()
+{
+    if (m_dragLocks.isEmpty()) {
+        m_heartbeat->stop();
+        return;
+    }
+    // Re-LOCK of ids we hold refreshes the 30s TTL (protocol v1.1).
+    for (auto it = m_dragLocks.constBegin(); it != m_dragLocks.constEnd(); ++it) {
+        m_sync->lock(it.value(), this, [this](const SyncClient::LockResult& r) {
+            if (!r.success)
+                showStatus(tr("Lock refresh failed: %1").arg(r.message), 5000);
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drag protocol
+// ---------------------------------------------------------------------------
+
+void VisioScene::requestDragLock(VisioNodeItem* n)
+{
+    const QString id = n->id();
+    m_sync->lock(QStringList{id}, this, [this, id](const SyncClient::LockResult& r) {
+        VisioNodeItem* target = node(id);
+        if (!r.success) {
+            if (target)
+                target->dragLockDenied();
+            if (r.reason == QLatin1String("LOCKED"))
+                showStatus(tr("Cannot move: locked by %1").arg(r.lockedBy.isEmpty() ? tr("another user") : r.lockedBy));
+            else
+                showStatus(tr("Cannot lock (%1): %2").arg(r.reason, r.message));
+            return;
+        }
+        markLocalLocks(r.ids); // full closure incl. container descendants
+        if (!target || !target->acceptDragLock(r.ids)) {
+            unlockObjects(r.ids); // mouse was released before LOCK_ACK arrived
+            return;
+        }
+        m_dragLocks.insert(id, r.ids);
+        if (!m_heartbeat->isActive())
+            m_heartbeat->start();
+    });
+}
+
+void VisioScene::sendLiveGeometry(VisioNodeItem* n)
+{
+    m_sync->update(n->id(), n->geometryProperties(), std::nullopt);
+}
+
+void VisioScene::commitNodeDrag(VisioNodeItem* n, const QPointF& fromPos, bool moved, const QStringList& lockIds)
+{
+    const QString id = n->id();
+    const QPointF to = n->pos();
+    m_dragLocks.remove(id);
+    if (m_dragLocks.isEmpty())
+        m_heartbeat->stop();
+
+    if (moved && to != fromPos) {
+        // Final UPDATE (always sent, regardless of the throttle).
+        m_sync->update(id, n->geometryProperties(), std::nullopt, this,
+                       [this, id, fromPos, to](const SyncClient::OpResult& r) {
+                           if (r.success) {
+                               emit moveCommitted(id, fromPos, to, r.version);
+                               return;
+                           }
+                           showStatus(tr("Move rejected (%1): %2").arg(r.errorCode, r.message), 6000);
+                           if (VisioNodeItem* target = node(id))
+                               target->applyProperties(target->confirmedProperties());
+                       });
+    }
+    unlockObjects(lockIds); // server processes UPDATE before UNLOCK (in-order per socket)
+    scheduleFullReroute();
+}
+
+bool VisioScene::hasActiveInteraction() const
+{
+    if (!m_dragLocks.isEmpty() || isConnecting())
+        return true;
+    for (const VisioNodeItem* n : m_nodes)
+        if (n->isDragging())
+            return true;
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Guides
+// ---------------------------------------------------------------------------
+
+static QRectF linesBounds(const QVector<QLineF>& lines)
+{
+    QRectF r;
+    for (const QLineF& l : lines)
+        r = r.united(QRectF(l.p1(), l.p2()).normalized().adjusted(-2, -2, 2, 2));
+    return r;
+}
+
+void VisioScene::setGuideLines(const QVector<QLineF>& lines)
+{
+    const QRectF dirty = linesBounds(m_guides).united(linesBounds(lines));
+    m_guides = lines;
+    if (!dirty.isNull())
+        update(dirty);
+}
+
+void VisioScene::clearGuideLines() { setGuideLines({}); }
+
+QRectF VisioScene::visibleSceneRect() const
+{
+    const QList<QGraphicsView*> vs = views();
+    if (vs.isEmpty())
+        return sceneRect();
+    const QGraphicsView* view = vs.first();
+    return view->mapToScene(view->viewport()->rect()).boundingRect();
+}
+
+std::vector<core::Rect> VisioScene::guideCandidates(const VisioNodeItem* moving) const
+{
+    std::vector<core::Rect> out;
+    if (!m_smartGuides)
+        return out;
+    const QList<QGraphicsItem*> visible = items(visibleSceneRect());
+    for (const QGraphicsItem* it : visible) {
+        if (it->type() != VisioNodeItem::Type || it == moving || !it->isVisible())
+            continue;
+        const auto* n = static_cast<const VisioNodeItem*>(it);
+        if (moving->isAncestorOf(n) || n->isAncestorOf(moving))
+            continue;
+        out.push_back(toCore(n->bodySceneRect()));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+VisioNodeItem* VisioScene::effectiveEndpoint(const QString& nodeId) const
+{
+    VisioNodeItem* n = node(nodeId);
+    // Endpoints hidden inside a collapsed container attach to the container.
+    while (n && !n->isVisible()) {
+        QGraphicsItem* p = n->parentItem();
+        n = (p && p->type() == VisioNodeItem::Type) ? static_cast<VisioNodeItem*>(p) : nullptr;
+    }
+    return n;
+}
+
+QPolygonF VisioScene::computeRoute(VisioNodeItem* s, core::PortSide ss, VisioNodeItem* t, core::PortSide ts) const
+{
+    core::RouteRequest req;
+    req.source = toCore(s->portScenePos(ss));
+    req.sourceSide = ss;
+    req.target = toCore(t->portScenePos(ts));
+    req.targetSide = ts;
+    req.bounds = toCore(visibleSceneRect());
+    for (const VisioNodeItem* n : m_nodes) {
+        if (!n->isVisible())
+            continue;
+        if (n->isContainer() && (n->isAncestorOf(s) || n->isAncestorOf(t)))
+            continue; // never treat an enclosing container as an obstacle
+        req.obstacles.push_back(toCore(n->bodySceneRect()));
+    }
+    return toQtPolygon(core::routeOrthogonal(req).points);
+}
+
+void VisioScene::rerouteEdge(VisioEdgeItem* e)
+{
+    if (m_destroying || !e)
+        return;
+    VisioNodeItem* s = effectiveEndpoint(e->endpoints().sourceNodeId);
+    VisioNodeItem* t = effectiveEndpoint(e->endpoints().targetNodeId);
+    if (!s || !t || s == t) {
+        e->setVisible(false);
+        return;
+    }
+    e->setVisible(true);
+
+    const QString style = e->routingStyle();
+    if (style == QLatin1String("straight")) {
+        e->setRoute(QPolygonF{s->portScenePos(e->sourceSide()), t->portScenePos(e->targetSide())});
+        return;
+    }
+    if (style == QLatin1String("curved")) {
+        // Cubic Bezier leaving/entering along the port normals, sampled as a polyline
+        // so selection, arrow heads and labels work exactly like the other styles.
+        const QPointF p0 = s->portScenePos(e->sourceSide());
+        const QPointF p3 = t->portScenePos(e->targetSide());
+        const qreal reach = std::max(40.0, QLineF(p0, p3).length() * 0.4);
+        const core::Point n0 = core::portNormal(e->sourceSide());
+        const core::Point n3 = core::portNormal(e->targetSide());
+        const QPointF c1 = p0 + QPointF(n0.x, n0.y) * reach;
+        const QPointF c2 = p3 + QPointF(n3.x, n3.y) * reach;
+        QPolygonF poly;
+        constexpr int kSteps = 40;
+        for (int i = 0; i <= kSteps; ++i) {
+            const qreal u = static_cast<qreal>(i) / kSteps;
+            const qreal v = 1.0 - u;
+            poly.append(v * v * v * p0 + 3 * v * v * u * c1 + 3 * v * u * u * c2 + u * u * u * p3);
+        }
+        e->setRoute(poly);
+        return;
+    }
+
+    const QPolygonF manual = e->manualWaypoints();
+    if (!manual.isEmpty()) {
+        QPolygonF poly;
+        poly.append(s->portScenePos(e->sourceSide()));
+        poly += manual;
+        poly.append(t->portScenePos(e->targetSide()));
+        e->setRoute(poly);
+        return;
+    }
+    e->setRoute(computeRoute(s, e->sourceSide(), t, e->targetSide()));
+}
+
+void VisioScene::rerouteAll()
+{
+    for (VisioEdgeItem* e : m_edges)
+        rerouteEdge(e);
+}
+
+void VisioScene::scheduleFullReroute()
+{
+    if (!m_destroying)
+        m_rerouteTimer->start();
+}
+
+void VisioScene::nodeGeometryChanged(VisioNodeItem* n)
+{
+    if (m_destroying || !n || !m_nodes.contains(n->id()))
+        return;
+    QSet<VisioEdgeItem*> affected;
+    for (VisioEdgeItem* e : edgesAttachedTo(n->id()))
+        affected.insert(e);
+    if (n->isContainer())
+        for (const QString& d : descendantIds(n->id()))
+            for (VisioEdgeItem* e : edgesAttachedTo(d))
+                affected.insert(e);
+    for (VisioEdgeItem* e : affected)
+        rerouteEdge(e);
+    // Find-hit halos are foreground drawings around (and slightly outside) the
+    // items; repaint so a moving hit does not leave halo trails.
+    if (!m_searchHits.isEmpty())
+        repaintViews();
+}
+
+// ---------------------------------------------------------------------------
+// Connector creation
+// ---------------------------------------------------------------------------
+
+bool VisioScene::findMagneticPort(const QPointF& scenePos, VisioNodeItem** out, core::PortSide* side) const
+{
+    qreal best = kMagnetRadius;
+    bool found = false;
+    for (VisioNodeItem* n : m_nodes) {
+        if (n->id() == m_connectSourceId || !n->isVisible())
+            continue;
+        core::PortSide s = core::PortSide::West;
+        if (n->portAt(scenePos, best, &s)) {
+            const QPointF d = n->portScenePos(s) - scenePos;
+            best = std::hypot(d.x(), d.y());
+            *out = n;
+            *side = s;
+            found = true;
+        }
+    }
+    return found;
+}
+
+bool VisioScene::isHighlightedPort(const VisioNodeItem* n, core::PortSide side) const
+{
+    return isConnecting() && n && n->id() == m_hoverTargetId && side == m_hoverTargetSide;
+}
+
+void VisioScene::beginConnection(VisioNodeItem* source, core::PortSide side)
+{
+    cancelConnection();
+    m_connectSourceId = source->id();
+    m_connectSide = side;
+    m_preview = new QGraphicsPathItem();
+    m_preview->setPen(QPen(QColor(0x25, 0x63, 0xEB), 1.5, Qt::DashLine));
+    m_preview->setZValue(1000.0);
+    m_preview->setAcceptedMouseButtons(Qt::NoButton);
+    addItem(m_preview); // scene owns it until cancelConnection()
+    update();           // nodes show their ports while connecting
+}
+
+void VisioScene::updateConnection(const QPointF& scenePos)
+{
+    VisioNodeItem* source = node(m_connectSourceId);
+    if (!source || !m_preview)
+        return;
+    VisioNodeItem* target = nullptr;
+    core::PortSide targetSide = core::PortSide::West;
+    const bool snapped = findMagneticPort(scenePos, &target, &targetSide);
+
+    const QString oldHover = m_hoverTargetId;
+    m_hoverTargetId = snapped ? target->id() : QString();
+    m_hoverTargetSide = targetSide;
+    if (VisioNodeItem* o = node(oldHover))
+        o->update();
+    if (snapped)
+        target->update();
+
+    QPolygonF poly;
+    if (snapped) {
+        poly = computeRoute(source, m_connectSide, target, targetSide);
+    } else {
+        const QPointF from = source->portScenePos(m_connectSide);
+        const QPointF d = scenePos - from;
+        core::PortSide free = core::PortSide::West;
+        if (std::abs(d.x()) >= std::abs(d.y()))
+            free = d.x() >= 0 ? core::PortSide::West : core::PortSide::East;
+        else
+            free = d.y() >= 0 ? core::PortSide::North : core::PortSide::South;
+        poly = toQtPolygon(core::fallbackRoute(toCore(from), m_connectSide, toCore(scenePos), free, 20.0));
+    }
+    QPainterPath path;
+    if (!poly.isEmpty()) {
+        path.moveTo(poly.first());
+        for (int i = 1; i < poly.size(); ++i)
+            path.lineTo(poly.at(i));
+    }
+    m_preview->setPath(path);
+}
+
+void VisioScene::finishConnection(const QPointF& scenePos)
+{
+    updateConnection(scenePos);
+    const QString sourceId = m_connectSourceId;
+    const core::PortSide sourceSide = m_connectSide;
+    const QString targetId = m_hoverTargetId;
+    const core::PortSide targetSide = m_hoverTargetSide;
+    cancelConnection();
+    if (!sourceId.isEmpty() && !targetId.isEmpty() && sourceId != targetId)
+        emit connectionRequested(sourceId, portName(sourceSide), targetId, portName(targetSide));
+}
+
+void VisioScene::cancelConnection()
+{
+    if (m_preview) {
+        delete m_preview; // removes itself from the scene
+        m_preview = nullptr;
+    }
+    const QString hover = m_hoverTargetId;
+    m_connectSourceId.clear();
+    m_hoverTargetId.clear();
+    if (VisioNodeItem* h = node(hover))
+        h->update();
+    if (!m_destroying)
+        update();
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+void VisioScene::drawBackground(QPainter* painter, const QRectF& rect)
+{
+    painter->fillRect(rect, QColor(0xFF, 0xFF, 0xFF));
+    if (!m_showGrid)
+        return;
+    const qreal g = kGridSize;
+    const qreal left = std::floor(rect.left() / g) * g;
+    const qreal top = std::floor(rect.top() / g) * g;
+    const qreal cols = rect.width() / g;
+    const qreal rows = rect.height() / g;
+    const bool drawMinor = cols < 400 && rows < 400; // skip minor lines when zoomed far out
+
+    QVector<QLineF> minor;
+    QVector<QLineF> major;
+    for (qreal x = left; x <= rect.right(); x += g) {
+        const bool isMajor = (static_cast<long long>(std::llround(x / g)) % 5) == 0;
+        if (isMajor)
+            major.append(QLineF(x, rect.top(), x, rect.bottom()));
+        else if (drawMinor)
+            minor.append(QLineF(x, rect.top(), x, rect.bottom()));
+    }
+    for (qreal y = top; y <= rect.bottom(); y += g) {
+        const bool isMajor = (static_cast<long long>(std::llround(y / g)) % 5) == 0;
+        if (isMajor)
+            major.append(QLineF(rect.left(), y, rect.right(), y));
+        else if (drawMinor)
+            minor.append(QLineF(rect.left(), y, rect.right(), y));
+    }
+    painter->setPen(QPen(QColor(0xF1, 0xF5, 0xF9), 0)); // cosmetic
+    painter->drawLines(minor);
+    painter->setPen(QPen(QColor(0xE2, 0xE8, 0xF0), 0));
+    painter->drawLines(major);
+}
+
+void VisioScene::setSearchHits(const QStringList& ids)
+{
+    if (ids == m_searchHits)
+        return;
+    m_searchHits = ids;
+    repaintViews();
+}
+
+void VisioScene::repaintViews()
+{
+    // Straight to the viewports: QGraphicsScene::update() is silently dropped
+    // while the scene already has a full update pending, which left Find halos
+    // undrawn (or stale) until something else repainted the view.
+    for (QGraphicsView* v : views())
+        v->viewport()->update();
+}
+
+void VisioScene::drawForeground(QPainter* painter, const QRectF& rect)
+{
+    if (!m_searchHits.isEmpty()) {
+        // Amber halo around every Find hit, drawn above all items.
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        QPen halo(QColor(0xF5, 0x9E, 0x0B, 200), 5.0);
+        halo.setCosmetic(true);
+        halo.setJoinStyle(Qt::RoundJoin);
+        painter->setBrush(Qt::NoBrush);
+        for (const QString& id : std::as_const(m_searchHits)) {
+            if (VisioNodeItem* n = node(id)) {
+                if (!n->isVisible())
+                    continue; // inside a collapsed container
+                const QRectF r = n->bodySceneRect().adjusted(-5, -5, 5, 5);
+                if (!r.intersects(rect))
+                    continue;
+                painter->setPen(halo);
+                painter->drawRoundedRect(r, 6, 6);
+            } else if (VisioEdgeItem* e = edge(id)) {
+                if (!e->isVisible() || !e->sceneBoundingRect().intersects(rect))
+                    continue;
+                painter->setPen(halo);
+                painter->drawPath(e->mapToScene(e->path()));
+            }
+        }
+        painter->restore();
+    }
+
+    if (m_guides.isEmpty())
+        return;
+    QPen pen(QColor(0xEC, 0x48, 0x99)); // #EC4899
+    pen.setWidthF(1.0);
+    pen.setCosmetic(true);
+    pen.setStyle(Qt::DashLine);
+    painter->save();
+    painter->setPen(pen);
+    painter->drawLines(m_guides);
+    painter->restore();
+}
+
+} // namespace visio

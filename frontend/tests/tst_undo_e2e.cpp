@@ -1,0 +1,327 @@
+// End-to-end undo/redo against a running backend (CLAUDE.md rule 3).
+// Skipped unless VISIO_E2E_URL is set, e.g.
+//   VISIO_E2E_URL=ws://127.0.0.1:8799  (server started on a throwaway database)
+//
+// User A performs every kind of undoable command, then undoes the whole stack
+// and redoes it again; every step must succeed. User B is an observer that
+// verifies the server state, and finally makes a foreign edit that must block
+// A's undo of the same object.
+#include "canvas/VisioEdgeItem.h"
+#include "canvas/VisioNodeItem.h"
+#include "canvas/VisioScene.h"
+#include "model/LibraryHistory.h"
+#include "model/StencilLibrary.h"
+#include "net/SyncClient.h"
+#include "undo/GraphCommands.h"
+#include "undo/UndoCoordinator.h"
+
+#include <QJsonArray>
+#include <QUndoStack>
+#include <QUuid>
+#include <QtTest>
+
+#include <memory>
+
+using namespace visio;
+
+namespace {
+
+QString uid() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+
+struct Client {
+    SyncClient sync;
+    VisioScene scene{&sync};
+    QUndoStack stack;
+    UndoCoordinator coord{&stack, &scene, &sync};
+    int finished = 0;
+    QString lastAbort;
+
+    explicit Client(const QString& user)
+    {
+        QObject::connect(&coord, &UndoCoordinator::busyChanged, &coord, [this](bool busy) {
+            if (!busy)
+                ++finished;
+        });
+        QObject::connect(&coord, &UndoCoordinator::statusMessage, &coord,
+                         [this](const QString& m, int) { lastAbort = m; });
+        bool ready = false;
+        QObject::connect(&sync, &SyncClient::initGraph, &sync, [&ready] { ready = true; });
+        sync.open(QUrl(qEnvironmentVariable("VISIO_E2E_URL")), user);
+        QTRY_VERIFY_WITH_TIMEOUT(ready, 10000);
+    }
+
+    // Runs one coordinator job; returns the abort message ("" on success).
+    QString run(const std::function<void()>& start)
+    {
+        const int before = finished;
+        lastAbort.clear();
+        start();
+        if (!QTest::qWaitFor([&] { return finished > before; }, 15000))
+            return QStringLiteral("timeout");
+        QTest::qWait(50); // let the echoes of our own writes land
+        return lastAbort;
+    }
+    QString submit(GraphCommand* cmd) { return run([&] { coord.submit(std::unique_ptr<GraphCommand>(cmd)); }); }
+    QString undo() { return run([&] { coord.requestUndo(); }); }
+    QString redo() { return run([&] { coord.requestRedo(); }); }
+
+    QJsonObject props(const QString& id) const { return scene.currentProperties(id); }
+};
+
+ObjectRecord nodeRec(const QString& id, int x, int y)
+{
+    ObjectRecord r;
+    r.id = id;
+    r.objectType = kTypeNode;
+    r.properties = QJsonObject{{"x", x}, {"y", y}, {"width", 120}, {"height", 70}, {"label", "n"}, {"shape", "router"}};
+    return r;
+}
+
+ObjectRecord edgeRec(const QString& id, const QString& s, const QString& t)
+{
+    ObjectRecord r;
+    r.id = id;
+    r.objectType = kTypeEdge;
+    r.properties = QJsonObject{{"waypoints", QJsonArray()}, {"style", "orthogonal"}};
+    r.endpoints = EdgeEndpoints{s, t, QStringLiteral("EAST"), QStringLiteral("WEST")};
+    return r;
+}
+
+// Both clients must agree on a property (B only sees what the server stored).
+#define AGREE(id, key, expected)                                                                   \
+    do {                                                                                           \
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(id).value(QStringLiteral(key)), QJsonValue(expected), 5000); \
+        QCOMPARE(a.props(id).value(QStringLiteral(key)), QJsonValue(expected));                    \
+    } while (false)
+
+} // namespace
+
+class TstUndoE2E : public QObject {
+    Q_OBJECT
+private slots:
+    void initTestCase()
+    {
+        if (!qEnvironmentVariableIsSet("VISIO_E2E_URL"))
+            QSKIP("set VISIO_E2E_URL=ws://host:port of a backend on a throwaway database");
+    }
+
+    void everyCommandUndoesAndRedoes()
+    {
+        Client a(QStringLiteral("E2E_A_") + uid().left(6));
+        Client b(QStringLiteral("E2E_B_") + uid().left(6));
+        const QString n1 = uid(), n2 = uid(), e1 = uid(), e2 = uid();
+
+        // 1. create two shapes (stencil drop)
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {nodeRec(n1, 0, 0), nodeRec(n2, 400, 200)}, "Add")), QString());
+        // 2. connect them twice
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {edgeRec(e1, n1, n2)}, "Connect")), QString());
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {edgeRec(e2, n2, n1)}, "Connect")), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(e2) != nullptr, 5000);
+        // 3. multi-selection connector properties (the reported case)
+        QCOMPARE(a.submit(new MultiPropertyCommand(
+                     &a.scene,
+                     {{e1, {{"style", "orthogonal"}, {"end_arrow", QJsonValue()}}, {{"style", "straight"}, {"end_arrow", "diamond"}}},
+                      {e2, {{"style", "orthogonal"}, {"end_arrow", QJsonValue()}}, {{"style", "straight"}, {"end_arrow", "diamond"}}}},
+                     "Connector Properties")),
+                 QString());
+        AGREE(e2, "end_arrow", "diamond");
+        // 4. another command on the same connector afterwards
+        QCOMPARE(a.submit(new PropertyCommand(&a.scene, e1, {{"label", QJsonValue()}}, {{"label", "uplink"}}, "Edit Text")), QString());
+        // 5. format shapes + connector together (font on mixed selection)
+        QCOMPARE(a.submit(new MultiPropertyCommand(&a.scene,
+                                                   {{n1, {{"bold", QJsonValue()}}, {{"bold", true}}},
+                                                    {n2, {{"bold", QJsonValue()}}, {{"bold", true}}},
+                                                    {e1, {{"bold", QJsonValue()}}, {{"bold", true}}}},
+                                                   "Bold")),
+                 QString());
+        // 6. rename + shape data on the same node
+        QCOMPARE(a.submit(new PropertyCommand(&a.scene, n1, {{"label", "n"}}, {{"label", "core"}}, "Rename")), QString());
+        QCOMPARE(a.submit(new PropertyCommand(&a.scene, n1, {{"data", QJsonValue()}},
+                                              {{"data", QJsonObject{{"vlan", 10}}}}, "Set vlan")),
+                 QString());
+        // 7. move (drag protocol: lock, update, unlock, then push the command)
+        {
+            bool locked = false;
+            a.sync.lock({n1}, &a.coord, [&](const SyncClient::LockResult& r) { locked = r.success; });
+            QTRY_VERIFY_WITH_TIMEOUT(locked, 5000);
+            int version = 0;
+            a.sync.update(n1, {{"x", 60}, {"y", 40}}, std::nullopt, &a.coord,
+                          [&](const SyncClient::OpResult& r) { version = r.version; });
+            QTRY_VERIFY_WITH_TIMEOUT(version > 0, 5000);
+            a.sync.unlock({n1});
+            QTest::qWait(100);
+            QCOMPARE(a.submit(new MoveNodeCommand(&a.scene, n1, QPointF(0, 0), QPointF(60, 40), version)), QString());
+        }
+        // 8. delete a shape with both connectors attached
+        QCOMPARE(a.submit(new DeleteObjectsCommand(&a.scene, {n2}, "Delete")), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(e1) == nullptr, 5000);
+
+        const int depth = a.stack.count();
+        QCOMPARE(depth, 10);
+
+        // Undo everything, then redo everything; twice, to exercise version chains.
+        for (int round = 0; round < 2; ++round) {
+            for (int i = depth; i > 0; --i) {
+                const QString text = a.stack.command(i - 1)->text();
+                QVERIFY2(a.undo().isEmpty(), qPrintable(QStringLiteral("round %1 undo '%2': %3").arg(round).arg(text, a.lastAbort)));
+                QCOMPARE(a.stack.index(), i - 1);
+            }
+            QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n1) == nullptr, 5000); // back to an empty page
+            for (int i = 0; i < depth; ++i) {
+                const QString text = a.stack.command(i)->text();
+                QVERIFY2(a.redo().isEmpty(), qPrintable(QStringLiteral("round %1 redo '%2': %3").arg(round).arg(text, a.lastAbort)));
+                QCOMPARE(a.stack.index(), i + 1);
+            }
+        }
+
+        // Undo back to just after step 5 and check the server state via B.
+        for (int i = 0; i < 4; ++i)
+            QVERIFY2(a.undo().isEmpty(), qPrintable(a.lastAbort));
+        AGREE(e1, "label", "uplink");
+        AGREE(e2, "end_arrow", "diamond");
+        AGREE(n1, "bold", true);
+        AGREE(n1, "label", "n");
+        AGREE(n1, "x", 0);
+        // ... and further back past the multi-selection connector change.
+        for (int i = 0; i < 3; ++i)
+            QVERIFY2(a.undo().isEmpty(), qPrintable(a.lastAbort));
+        QTRY_VERIFY_WITH_TIMEOUT(!b.props(e2).contains(QStringLiteral("end_arrow")), 5000);
+        AGREE(e2, "style", "orthogonal");
+        AGREE(e1, "style", "orthogonal");
+    }
+
+    // Rule 3: a foreign edit after A's command blocks A's undo of it.
+    void foreignEditBlocksUndo()
+    {
+        Client a(QStringLiteral("E2E_A_") + uid().left(6));
+        Client b(QStringLiteral("E2E_B_") + uid().left(6));
+        const QString n = uid();
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {nodeRec(n, 0, 0)}, "Add")), QString());
+        QCOMPARE(a.submit(new PropertyCommand(&a.scene, n, {{"fill", QJsonValue()}}, {{"fill", "#ff0000"}}, "Fill")), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n) != nullptr, 5000);
+        QCOMPARE(b.submit(new PropertyCommand(&b.scene, n, {{"fill", "#ff0000"}}, {{"fill", "#00ff00"}}, "Fill")), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(a.props(n).value("fill"), QJsonValue("#00ff00"), 5000);
+
+        QVERIFY(!a.undo().isEmpty()); // aborted
+        QCOMPARE(a.stack.index(), 2);
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n).value("fill"), QJsonValue("#00ff00"), 5000); // B's edit survives
+    }
+
+    // Own later edits (and their undo) must not block undoing an earlier command.
+    void ownLaterEditsDoNotBlockUndo()
+    {
+        Client a(QStringLiteral("E2E_A_") + uid().left(6));
+        const QString n = uid();
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {nodeRec(n, 0, 0)}, "Add")), QString());
+        QCOMPARE(a.submit(new PropertyCommand(&a.scene, n, {{"fill", QJsonValue()}}, {{"fill", "#111111"}}, "Fill")), QString());
+        QCOMPARE(a.submit(new PropertyCommand(&a.scene, n, {{"fill", "#111111"}}, {{"fill", "#222222"}}, "Fill")), QString());
+        QCOMPARE(a.undo(), QString());
+        QCOMPARE(a.redo(), QString());
+        QCOMPARE(a.undo(), QString());
+        QCOMPARE(a.undo(), QString()); // the first Fill, after later writes by A itself
+        QVERIFY(!a.props(n).contains(QStringLiteral("fill")));
+        QCOMPARE(a.undo(), QString()); // and the create
+        QVERIFY(a.scene.node(n) == nullptr);
+    }
+
+    // Shapes library: separate history, every kind of change undoes/redoes.
+    void libraryUndoRedo()
+    {
+        const QString user = QStringLiteral("E2E_L_") + uid().left(6);
+        SyncClient sync;
+        StencilLibrary lib;
+        LibraryHistory history(&lib, &sync);
+        QObject::connect(&sync, &SyncClient::libraryReceived, &lib, &StencilLibrary::setFromJson);
+        QString lastStatus;
+        QObject::connect(&history, &LibraryHistory::statusMessage, &history,
+                         [&lastStatus](const QString& m, int) { lastStatus = m; });
+        bool ready = false;
+        QObject::connect(&sync, &SyncClient::initGraph, &sync, [&ready] { ready = true; });
+        sync.open(QUrl(qEnvironmentVariable("VISIO_E2E_URL")), user);
+        QTRY_VERIFY_WITH_TIMEOUT(ready, 10000);
+        sync.requestLibrary();
+        QTRY_VERIFY_WITH_TIMEOUT(!lib.categories().isEmpty(), 5000); // seeded defaults
+        const QJsonObject initialLibrary = [&] {
+            QJsonObject o;
+            for (const StencilCategory& c : lib.categories())
+                o.insert(c.id, history.categoryState(c.id));
+            return o;
+        }();
+
+        auto step = [&](const std::function<void()>& f) {
+            lastStatus.clear();
+            f();
+            if (!QTest::qWaitFor([&] { return !lastStatus.isEmpty(); }, 10000))
+                return QStringLiteral("timeout");
+            return lastStatus.startsWith(QStringLiteral("Saved")) ? QString() : lastStatus;
+        };
+        const QString cat = uid(), item = uid(), cat2 = uid();
+        QJsonObject catJson{{"id", cat}, {"name", "Mine"}, {"sort_order", 99}, {"items", QJsonArray()}};
+        QCOMPARE(step([&] { history.submit(new LibraryCommand(LibraryCommand::Category, cat, {}, catJson, "New Category")); }), QString());
+        StencilItem it;
+        it.id = item;
+        it.categoryId = cat;
+        it.name = QStringLiteral("Edge router");
+        QCOMPARE(step([&] { history.submit(new LibraryCommand(LibraryCommand::Item, item, {}, it.toJson(), "New Shape")); }), QString());
+        QJsonObject edited = history.itemState(item);
+        edited.insert("name", "Core router");
+        edited.insert("properties", QJsonObject{{"vendor", "acme"}});
+        QCOMPARE(step([&] { history.submit(new LibraryCommand(LibraryCommand::Item, item, history.itemState(item), edited, "Edit Shape")); }), QString());
+        QJsonObject renamed = history.categoryState(cat);
+        renamed.insert("name", "Network core");
+        QCOMPARE(step([&] { history.submit(new LibraryCommand(LibraryCommand::Category, cat, history.categoryState(cat), renamed, "Rename")); }), QString());
+        QJsonObject pasted = history.categoryState(cat);
+        pasted.insert("id", cat2);
+        QJsonArray items;
+        for (const QJsonValue& v : pasted.value("items").toArray()) {
+            QJsonObject o = v.toObject();
+            o.insert("id", uid());
+            items.append(o);
+        }
+        pasted.insert("items", items);
+        pasted.insert("name", "Network core (copy)");
+        QCOMPARE(step([&] { history.submit(new LibraryCommand(LibraryCommand::Category, cat2, {}, pasted, "Paste")); }), QString());
+        QCOMPARE(step([&] { history.submit(new LibraryCommand(LibraryCommand::Item, item, history.itemState(item), {}, "Delete Shape")); }), QString());
+        QCOMPARE(step([&] { history.submit(new LibraryCommand(LibraryCommand::Category, cat, history.categoryState(cat), {}, "Delete Category")); }), QString());
+        QCOMPARE(history.stack()->count(), 7);
+        const QJsonObject finalCat2 = history.categoryState(cat2);
+
+        for (int round = 0; round < 2; ++round) {
+            for (int i = 7; i > 0; --i)
+                QVERIFY2(step([&] { history.undo(); }).isEmpty(), qPrintable(lastStatus));
+            QVERIFY(lib.category(cat) == nullptr && lib.category(cat2) == nullptr);
+            for (auto c = initialLibrary.begin(); c != initialLibrary.end(); ++c)
+                QCOMPARE(history.categoryState(c.key()), c.value().toObject());
+            for (int i = 0; i < 7; ++i)
+                QVERIFY2(step([&] { history.redo(); }).isEmpty(), qPrintable(lastStatus));
+            QCOMPARE(history.categoryState(cat2), finalCat2);
+        }
+        // Undo back to "Edit Shape" done: the item has the edited values.
+        for (int i = 0; i < 4; ++i)
+            QVERIFY2(step([&] { history.undo(); }).isEmpty(), qPrintable(lastStatus));
+        QCOMPARE(lib.item(item)->name, QStringLiteral("Core router"));
+        QCOMPARE(lib.category(cat)->name, QStringLiteral("Mine"));
+
+        // Another session of the same user edits the item: undo must refuse.
+        SyncClient other;
+        bool otherReady = false;
+        QObject::connect(&other, &SyncClient::initGraph, &other, [&otherReady] { otherReady = true; });
+        other.open(QUrl(qEnvironmentVariable("VISIO_E2E_URL")), user);
+        QTRY_VERIFY_WITH_TIMEOUT(otherReady, 10000);
+        QJsonObject foreign = history.itemState(item);
+        foreign.insert("name", "Renamed elsewhere");
+        other.sendLibraryOp(QJsonObject{{"action", "ITEM_UPSERT"}, {"item", foreign}});
+        QTRY_COMPARE_WITH_TIMEOUT(lib.item(item)->name, QStringLiteral("Renamed elsewhere"), 5000);
+        const int index = history.stack()->index();
+        QVERIFY(!step([&] { history.undo(); }).isEmpty());
+        QCOMPARE(history.stack()->index(), index);
+        QCOMPARE(lib.item(item)->name, QStringLiteral("Renamed elsewhere"));
+
+        // Clean up what this test created.
+        sync.sendLibraryOp(QJsonObject{{"action", "CATEGORY_DELETE"}, {"id", cat}});
+        QTest::qWait(200);
+    }
+};
+
+QTEST_MAIN(TstUndoE2E)
+#include "tst_undo_e2e.moc"

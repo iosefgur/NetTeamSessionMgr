@@ -1,0 +1,325 @@
+#include "undo/GraphCommands.h"
+
+#include "canvas/VisioScene.h"
+#include "net/SyncClient.h"
+
+#include <QSet>
+
+namespace visio {
+
+namespace {
+QJsonObject posProps(const QPointF& p)
+{
+    return QJsonObject{{QStringLiteral("x"), p.x()}, {QStringLiteral("y"), p.y()}};
+}
+} // namespace
+
+GraphCommand::GraphCommand(VisioScene* scene, const QString& text)
+    : m_scene(scene)
+{
+    setText(text);
+}
+
+// ---------------------------------------------------------------------------
+// MoveNodeCommand
+// ---------------------------------------------------------------------------
+
+MoveNodeCommand::MoveNodeCommand(VisioScene* scene, const QString& id, const QPointF& from, const QPointF& to,
+                                 int versionAfter)
+    : GraphCommand(scene, QObject::tr("Move"))
+    , m_id(id)
+    , m_from(from)
+    , m_to(to)
+    , m_version(versionAfter)
+{
+}
+
+NetPlan MoveNodeCommand::plan(NetDirection direction) const
+{
+    NetPlan p;
+    if (direction == NetDirection::Do)
+        return p; // already locked/updated/unlocked by the drag protocol
+    if (!m_scene || !m_scene->containsObject(m_id)) {
+        p.blockedReason = QObject::tr("the object no longer exists");
+        return p;
+    }
+    p.lockIds = QStringList{m_id};
+    p.ownSince.append(qMakePair(m_id, m_version));
+    p.updates.append(NetPlan::Update{m_id, posProps(direction == NetDirection::Undo ? m_from : m_to)});
+    return p;
+}
+
+void MoveNodeCommand::recordVersions(NetDirection, const QHash<QString, int>& versions)
+{
+    m_version = versions.value(m_id, m_version);
+}
+
+void MoveNodeCommand::undo()
+{
+    if (m_scene)
+        m_scene->applyPropertiesLocal(m_id, posProps(m_from), m_version);
+}
+
+void MoveNodeCommand::redo()
+{
+    if (m_scene)
+        m_scene->applyPropertiesLocal(m_id, posProps(m_to), m_version);
+}
+
+// ---------------------------------------------------------------------------
+// PropertyCommand
+// ---------------------------------------------------------------------------
+
+PropertyCommand::PropertyCommand(VisioScene* scene, const QString& id, const QJsonObject& before,
+                                 const QJsonObject& after, const QString& text)
+    : GraphCommand(scene, text)
+    , m_id(id)
+    , m_before(before)
+    , m_after(after)
+{
+    // Keys absent before must be cleared on undo (server merges with ||).
+    for (auto it = m_after.constBegin(); it != m_after.constEnd(); ++it)
+        if (!m_before.contains(it.key()))
+            m_before.insert(it.key(), QJsonValue(QJsonValue::Null));
+}
+
+NetPlan PropertyCommand::plan(NetDirection direction) const
+{
+    NetPlan p;
+    if (!m_scene || !m_scene->containsObject(m_id)) {
+        p.blockedReason = QObject::tr("the object no longer exists");
+        return p;
+    }
+    p.lockIds = QStringList{m_id};
+    if (direction != NetDirection::Do)
+        p.ownSince.append(qMakePair(m_id, m_version)); // CLAUDE.md rule 3
+    p.updates.append(NetPlan::Update{m_id, direction == NetDirection::Undo ? m_before : m_after});
+    return p;
+}
+
+void PropertyCommand::recordVersions(NetDirection, const QHash<QString, int>& versions)
+{
+    m_version = versions.value(m_id, m_version);
+}
+
+void PropertyCommand::undo()
+{
+    if (m_scene)
+        m_scene->applyPropertiesLocal(m_id, m_before, m_version);
+}
+
+void PropertyCommand::redo()
+{
+    if (m_scene)
+        m_scene->applyPropertiesLocal(m_id, m_after, m_version);
+}
+
+// ---------------------------------------------------------------------------
+// MultiPropertyCommand
+// ---------------------------------------------------------------------------
+
+MultiPropertyCommand::MultiPropertyCommand(VisioScene* scene, QVector<Change> changes, const QString& text)
+    : GraphCommand(scene, text)
+    , m_changes(std::move(changes))
+{
+    for (Change& c : m_changes) {
+        // Keys absent before must be cleared on undo (server merges with ||).
+        for (auto it = c.after.constBegin(); it != c.after.constEnd(); ++it)
+            if (!c.before.contains(it.key()))
+                c.before.insert(it.key(), QJsonValue(QJsonValue::Null));
+    }
+}
+
+NetPlan MultiPropertyCommand::plan(NetDirection direction) const
+{
+    NetPlan p;
+    if (!m_scene) {
+        p.blockedReason = QObject::tr("scene unavailable");
+        return p;
+    }
+    for (const Change& c : m_changes) {
+        if (!m_scene->containsObject(c.id)) {
+            p.blockedReason = QObject::tr("an object no longer exists");
+            return p;
+        }
+        p.lockIds.append(c.id);
+        if (direction != NetDirection::Do)
+            p.ownSince.append(qMakePair(c.id, m_versions.value(c.id))); // CLAUDE.md rule 3
+        p.updates.append(NetPlan::Update{c.id, direction == NetDirection::Undo ? c.before : c.after});
+    }
+    return p;
+}
+
+void MultiPropertyCommand::recordVersions(NetDirection, const QHash<QString, int>& versions)
+{
+    for (const Change& c : m_changes)
+        if (versions.contains(c.id))
+            m_versions.insert(c.id, versions.value(c.id));
+}
+
+void MultiPropertyCommand::undo()
+{
+    if (m_scene)
+        for (const Change& c : m_changes)
+            m_scene->applyPropertiesLocal(c.id, c.before, m_versions.value(c.id));
+}
+
+void MultiPropertyCommand::redo()
+{
+    if (m_scene)
+        for (const Change& c : m_changes)
+            m_scene->applyPropertiesLocal(c.id, c.after, m_versions.value(c.id));
+}
+
+// ---------------------------------------------------------------------------
+// CreateObjectsCommand
+// ---------------------------------------------------------------------------
+
+CreateObjectsCommand::CreateObjectsCommand(VisioScene* scene, const QVector<ObjectRecord>& records,
+                                           const QString& text)
+    : GraphCommand(scene, text)
+    , m_records(records)
+{
+    for (ObjectRecord& r : m_records)
+        r.lockedBy.clear();
+}
+
+QStringList CreateObjectsCommand::ids() const
+{
+    QStringList out;
+    for (const ObjectRecord& r : m_records)
+        out.append(r.id);
+    return out;
+}
+
+NetPlan CreateObjectsCommand::plan(NetDirection direction) const
+{
+    NetPlan p;
+    if (!m_scene) {
+        p.blockedReason = QObject::tr("scene unavailable");
+        return p;
+    }
+    if (direction == NetDirection::Undo) {
+        // Undo of a create == DELETE. Refuse if anything foreign now depends on
+        // the objects (it would be cascaded away silently).
+        const QStringList mine = SyncClient::sortedUnique(ids());
+        const QStringList closure = m_scene->deleteClosure(mine);
+        if (closure != mine) {
+            p.blockedReason = QObject::tr("other objects were attached to it since it was created");
+            return p;
+        }
+        p.lockIds = closure;
+        for (const ObjectRecord& r : m_records)
+            p.ownSince.append(qMakePair(r.id, r.version)); // DELETE has no expected_version
+        p.deletes = mine;
+        return p;
+    }
+    for (const ObjectRecord& r : m_records) {
+        if (m_scene->containsObject(r.id)) {
+            p.blockedReason = QObject::tr("object %1 already exists").arg(r.id);
+            return p;
+        }
+    }
+    p.creates = m_records;
+    return p;
+}
+
+void CreateObjectsCommand::recordVersions(NetDirection direction, const QHash<QString, int>& versions)
+{
+    if (direction == NetDirection::Undo)
+        return;
+    for (ObjectRecord& r : m_records)
+        r.version = versions.value(r.id, 1);
+}
+
+void CreateObjectsCommand::undo()
+{
+    if (m_scene)
+        m_scene->removeObjectsLocal(ids());
+}
+
+void CreateObjectsCommand::redo()
+{
+    if (!m_scene)
+        return;
+    for (const ObjectRecord& r : m_records)
+        m_scene->ensureObject(r);
+}
+
+// ---------------------------------------------------------------------------
+// DeleteObjectsCommand
+// ---------------------------------------------------------------------------
+
+DeleteObjectsCommand::DeleteObjectsCommand(VisioScene* scene, const QStringList& rootIds, const QString& text)
+    : GraphCommand(scene, text)
+    , m_rootIds(SyncClient::sortedUnique(rootIds))
+{
+    if (scene)
+        m_snapshot = scene->snapshotObjects(scene->deleteClosure(m_rootIds));
+    for (ObjectRecord& r : m_snapshot)
+        r.lockedBy.clear();
+}
+
+QStringList DeleteObjectsCommand::snapshotIds() const
+{
+    QStringList out;
+    for (const ObjectRecord& r : m_snapshot)
+        out.append(r.id);
+    return SyncClient::sortedUnique(out);
+}
+
+NetPlan DeleteObjectsCommand::plan(NetDirection direction) const
+{
+    NetPlan p;
+    if (!m_scene) {
+        p.blockedReason = QObject::tr("scene unavailable");
+        return p;
+    }
+    if (direction == NetDirection::Undo) {
+        for (const ObjectRecord& r : m_snapshot) {
+            if (m_scene->containsObject(r.id)) {
+                p.blockedReason = QObject::tr("object %1 already exists").arg(r.id);
+                return p;
+            }
+        }
+        p.creates = m_snapshot;
+        return p;
+    }
+    // Do / Redo: lock the whole server-side delete closure (sorted).
+    const QStringList closure = m_scene->deleteClosure(m_rootIds);
+    if (direction == NetDirection::Redo) {
+        if (closure != snapshotIds()) {
+            p.blockedReason = QObject::tr("other objects were attached since the delete was undone");
+            return p;
+        }
+        for (const ObjectRecord& r : m_snapshot)
+            p.ownSince.append(qMakePair(r.id, r.version));
+    }
+    p.lockIds = closure;
+    p.deletes = m_rootIds;
+    return p;
+}
+
+void DeleteObjectsCommand::recordVersions(NetDirection direction, const QHash<QString, int>& versions)
+{
+    if (direction != NetDirection::Undo)
+        return;
+    for (ObjectRecord& r : m_snapshot)
+        r.version = versions.value(r.id, 1);
+}
+
+void DeleteObjectsCommand::undo()
+{
+    if (!m_scene)
+        return;
+    for (const ObjectRecord& r : m_snapshot)
+        m_scene->ensureObject(r);
+}
+
+void DeleteObjectsCommand::redo()
+{
+    if (m_scene)
+        m_scene->removeObjectsLocal(m_rootIds);
+}
+
+} // namespace visio

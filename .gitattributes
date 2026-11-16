@@ -1,0 +1,7 @@
+# Normalize line endings: LF in the repository and working tree,
+# except Windows batch files which need CRLF.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.ico binary

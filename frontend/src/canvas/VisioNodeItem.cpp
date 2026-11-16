@@ -1,0 +1,697 @@
+#include "canvas/VisioNodeItem.h"
+
+#include "canvas/TextStyle.h"
+#include "canvas/CoreAdapters.h"
+#include "canvas/VisioScene.h"
+#include "core/GuideSnap.h"
+#include "model/GraphTypes.h"
+
+#include <QFontMetricsF>
+#include <QGraphicsSceneHoverEvent>
+#include <QGraphicsSceneMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+
+#include <algorithm>
+
+namespace visio {
+
+namespace {
+
+QFont badgeFont()
+{
+    QFont f;
+    f.setPointSizeF(8.0);
+    f.setBold(true);
+    return f;
+}
+
+QColor shapeColor(const QString& shape)
+{
+    if (shape == QLatin1String("router"))
+        return QColor(0x0E, 0xA5, 0xE9);
+    if (shape == QLatin1String("switch"))
+        return QColor(0x10, 0xB9, 0x81);
+    if (shape == QLatin1String("firewall"))
+        return QColor(0xF9, 0x73, 0x16);
+    if (shape == QLatin1String("server"))
+        return QColor(0x63, 0x66, 0xF1);
+    if (shape == QLatin1String("workstation"))
+        return QColor(0x8B, 0x5C, 0xF6);
+    if (shape == QLatin1String("access_point"))
+        return QColor(0xEC, 0x48, 0x99);
+    if (shape == QLatin1String("database"))
+        return QColor(0xD9, 0x77, 0x06);
+    if (shape == QLatin1String("cloud"))
+        return QColor(0x38, 0xBD, 0xF8);
+    return QColor(0x64, 0x74, 0x8B);
+}
+
+QColor colorProp(const QJsonObject& props, const char* key, const QColor& fallback)
+{
+    const QColor c = QColor::fromString(props.value(QLatin1String(key)).toString());
+    return c.isValid() ? c : fallback;
+}
+
+// Outline of the "basic" shapes, which are drawn as the shape body itself.
+QPainterPath basicShapePath(const QString& shape, const QRectF& r)
+{
+    QPainterPath p;
+    if (shape == QLatin1String("ellipse")) {
+        p.addEllipse(r);
+    } else if (shape == QLatin1String("rounded")) {
+        const qreal rad = std::min(r.width(), r.height()) * 0.2;
+        p.addRoundedRect(r, rad, rad);
+    } else if (shape == QLatin1String("diamond")) {
+        QPolygonF poly;
+        poly << QPointF(r.center().x(), r.top()) << QPointF(r.right(), r.center().y())
+             << QPointF(r.center().x(), r.bottom()) << QPointF(r.left(), r.center().y());
+        p.addPolygon(poly);
+        p.closeSubpath();
+    } else if (shape == QLatin1String("cloud")) {
+        const qreal w = r.width(), h = r.height();
+        p.moveTo(r.left() + w * 0.25, r.bottom() - h * 0.1);
+        p.cubicTo(r.left() - w * 0.05, r.bottom() - h * 0.1, r.left() - w * 0.02, r.top() + h * 0.4,
+                  r.left() + w * 0.2, r.top() + h * 0.42);
+        p.cubicTo(r.left() + w * 0.18, r.top() + h * 0.05, r.left() + w * 0.5, r.top() - h * 0.02,
+                  r.left() + w * 0.58, r.top() + h * 0.22);
+        p.cubicTo(r.left() + w * 0.7, r.top() + h * 0.02, r.right() - w * 0.05, r.top() + h * 0.2,
+                  r.right() - w * 0.15, r.top() + h * 0.45);
+        p.cubicTo(r.right() + w * 0.05, r.top() + h * 0.5, r.right() + w * 0.02, r.bottom() - h * 0.1,
+                  r.right() - w * 0.2, r.bottom() - h * 0.1);
+        p.closeSubpath();
+    } else if (shape == QLatin1String("database")) {
+        const qreal e = std::min(r.height() * 0.3, r.width() * 0.25);
+        p.moveTo(r.left(), r.top() + e / 2);
+        p.lineTo(r.left(), r.bottom() - e / 2);
+        p.arcTo(QRectF(r.left(), r.bottom() - e, r.width(), e), 180, 180);
+        p.lineTo(r.right(), r.top() + e / 2);
+        p.arcTo(QRectF(r.left(), r.top(), r.width(), e), 0, 180);
+        p.closeSubpath();
+        p.addEllipse(QRectF(r.left(), r.top(), r.width(), e));
+    } else { // rectangle, text, unknown
+        p.addRect(r);
+    }
+    return p;
+}
+
+Qt::PenStyle penStyleFor(const QString& pattern)
+{
+    if (pattern == QLatin1String("dash"))
+        return Qt::DashLine;
+    if (pattern == QLatin1String("dot"))
+        return Qt::DotLine;
+    if (pattern == QLatin1String("dashdot"))
+        return Qt::DashDotLine;
+    return Qt::SolidLine;
+}
+
+const core::PortSide kAllPorts[4] = {core::PortSide::North, core::PortSide::South, core::PortSide::East,
+                                     core::PortSide::West};
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// LockBadgeItem
+// ---------------------------------------------------------------------------
+
+LockBadgeItem::LockBadgeItem(QGraphicsItem* parent)
+    : QGraphicsItem(parent)
+{
+    setZValue(100.0);
+    setAcceptedMouseButtons(Qt::NoButton);
+    setVisible(false);
+}
+
+void LockBadgeItem::setText(const QString& text)
+{
+    prepareGeometryChange();
+    m_text = text;
+    const QFontMetricsF fm(badgeFont());
+    const qreal w = fm.horizontalAdvance(m_text) + 12.0;
+    const qreal h = fm.height() + 4.0;
+    m_rect = QRectF(-w / 2.0, -h, w, h); // anchored at bottom-centre
+    update();
+}
+
+QRectF LockBadgeItem::boundingRect() const { return m_rect.adjusted(-1, -1, 1, 1); }
+
+void LockBadgeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QWidget*)
+{
+    painter->setRenderHint(QPainter::Antialiasing);
+    painter->setPen(Qt::NoPen);
+    painter->setBrush(QColor(0xDC, 0x26, 0x26));
+    painter->drawRoundedRect(m_rect, 4, 4);
+    painter->setPen(Qt::white);
+    painter->setFont(badgeFont());
+    painter->drawText(m_rect, Qt::AlignCenter, m_text);
+}
+
+// ---------------------------------------------------------------------------
+// VisioNodeItem
+// ---------------------------------------------------------------------------
+
+VisioNodeItem::VisioNodeItem(const QString& id, const QString& objectType, QGraphicsItem* parent)
+    : QGraphicsItem(parent)
+    , m_id(id)
+    , m_objectType(objectType)
+    , m_badge(new LockBadgeItem(this))
+{
+    setFlags(ItemIsSelectable | ItemSendsGeometryChanges | ItemSendsScenePositionChanges);
+    setAcceptHoverEvents(true);
+    setZValue(isContainer() ? -10.0 : 0.0);
+}
+
+bool VisioNodeItem::isContainer() const { return m_objectType == kTypeContainer; }
+
+VisioScene* VisioNodeItem::visioScene() const { return qobject_cast<VisioScene*>(scene()); }
+
+QString VisioNodeItem::label() const
+{
+    const QString l = m_props.value(QStringLiteral("label")).toString();
+    return l.isEmpty() ? shapeName() : l;
+}
+
+QString VisioNodeItem::shapeName() const
+{
+    const QString s = m_props.value(QStringLiteral("shape")).toString();
+    if (!s.isEmpty())
+        return s;
+    return isContainer() ? QStringLiteral("container") : QStringLiteral("router");
+}
+
+bool VisioNodeItem::isCollapsed() const
+{
+    return isContainer() && m_props.value(QStringLiteral("collapsed")).toBool(false);
+}
+
+QSizeF VisioNodeItem::defaultSize(const QString& shape)
+{
+    if (shape == QLatin1String("container"))
+        return {320.0, 220.0};
+    if (shape == QLatin1String("text"))
+        return {120.0, 40.0};
+    return {120.0, 80.0};
+}
+
+const QStringList& VisioNodeItem::knownShapes()
+{
+    static const QStringList shapes{
+        QStringLiteral("router"),   QStringLiteral("switch"),      QStringLiteral("firewall"),
+        QStringLiteral("server"),   QStringLiteral("workstation"), QStringLiteral("access_point"),
+        QStringLiteral("database"), QStringLiteral("cloud"),       QStringLiteral("rectangle"),
+        QStringLiteral("rounded"),  QStringLiteral("ellipse"),     QStringLiteral("diamond"),
+        QStringLiteral("text"),     QStringLiteral("container")};
+    return shapes;
+}
+
+bool VisioNodeItem::isBasicShape(const QString& shape)
+{
+    static const QStringList basic{QStringLiteral("rectangle"), QStringLiteral("rounded"), QStringLiteral("ellipse"),
+                                   QStringLiteral("diamond"),   QStringLiteral("text"),    QStringLiteral("cloud"),
+                                   QStringLiteral("database")};
+    return basic.contains(shape);
+}
+
+Qt::PenStyle VisioNodeItem::penStyle(const QString& pattern) { return penStyleFor(pattern); }
+
+qreal VisioNodeItem::baseZ() const
+{
+    return (isContainer() ? -10.0 : 0.0) + m_props.value(QStringLiteral("z_index")).toDouble(0.0);
+}
+
+QSizeF VisioNodeItem::size() const
+{
+    const QSizeF def = defaultSize(shapeName());
+    const qreal w = m_props.value(QStringLiteral("width")).toDouble(def.width());
+    const qreal h = m_props.value(QStringLiteral("height")).toDouble(def.height());
+    return {w > 1.0 ? w : def.width(), h > 1.0 ? h : def.height()};
+}
+
+QRectF VisioNodeItem::bodyRect() const
+{
+    const QSizeF s = size();
+    if (isCollapsed())
+        return {0.0, 0.0, s.width(), kHeaderHeight};
+    return {0.0, 0.0, s.width(), s.height()};
+}
+
+QRectF VisioNodeItem::boundingRect() const
+{
+    const qreal m = kPortRadius + 2.0;
+    return bodyRect().adjusted(-m, -m, m, m);
+}
+
+QJsonObject VisioNodeItem::geometryProperties() const
+{
+    return QJsonObject{{QStringLiteral("x"), pos().x()}, {QStringLiteral("y"), pos().y()}};
+}
+
+void VisioNodeItem::applyProperties(const QJsonObject& props)
+{
+    prepareGeometryChange();
+    const bool wasCollapsed = isCollapsed();
+    for (auto it = props.constBegin(); it != props.constEnd(); ++it) {
+        if (it.value().isNull() || it.value().isUndefined())
+            m_props.remove(it.key());
+        else
+            m_props.insert(it.key(), it.value());
+    }
+    if (props.contains(QStringLiteral("x")) || props.contains(QStringLiteral("y"))) {
+        const QPointF p(m_props.value(QStringLiteral("x")).toDouble(pos().x()),
+                        m_props.value(QStringLiteral("y")).toDouble(pos().y()));
+        m_applyingRemote = true; // server values are authoritative: no grid snap
+        setPos(p);
+        m_applyingRemote = false;
+    }
+    m_badge->setPos(size().width() / 2.0, -3.0);
+    setZValue(baseZ());
+    if (wasCollapsed != isCollapsed())
+        applyCollapsedVisibility();
+    update();
+    if (VisioScene* vs = visioScene())
+        vs->nodeGeometryChanged(this);
+}
+
+void VisioNodeItem::applyCollapsedVisibility()
+{
+    const bool collapsed = isCollapsed();
+    const QList<QGraphicsItem*> kids = childItems();
+    for (QGraphicsItem* child : kids) {
+        if (child->type() == VisioNodeItem::Type)
+            child->setVisible(!collapsed);
+    }
+    if (VisioScene* vs = visioScene())
+        vs->scheduleFullReroute();
+}
+
+void VisioNodeItem::setLockState(const QString& lockedBy, bool local)
+{
+    m_lockedBy = lockedBy;
+    m_hasLocalLock = local && !lockedBy.isEmpty();
+    const bool showBadge = isLockedByOther();
+    if (showBadge)
+        m_badge->setText(QStringLiteral("Locked: %1").arg(m_lockedBy));
+    m_badge->setPos(size().width() / 2.0, -3.0);
+    m_badge->setVisible(showBadge);
+    update();
+}
+
+QPointF VisioNodeItem::portScenePos(core::PortSide side) const
+{
+    const QRectF r = bodyRect();
+    QPointF local;
+    switch (side) {
+    case core::PortSide::North: local = QPointF(r.center().x(), r.top()); break;
+    case core::PortSide::South: local = QPointF(r.center().x(), r.bottom()); break;
+    case core::PortSide::East: local = QPointF(r.right(), r.center().y()); break;
+    case core::PortSide::West: local = QPointF(r.left(), r.center().y()); break;
+    }
+    return mapToScene(local);
+}
+
+bool VisioNodeItem::portAt(const QPointF& scenePos, qreal radius, core::PortSide* side) const
+{
+    qreal best = radius;
+    bool found = false;
+    for (core::PortSide s : kAllPorts) {
+        const QPointF d = portScenePos(s) - scenePos;
+        const qreal dist = std::hypot(d.x(), d.y());
+        if (dist <= best) {
+            best = dist;
+            found = true;
+            if (side)
+                *side = s;
+        }
+    }
+    return found;
+}
+
+bool VisioNodeItem::isAncestorOf(const VisioNodeItem* other) const
+{
+    for (const QGraphicsItem* p = other ? other->parentItem() : nullptr; p; p = p->parentItem())
+        if (p == this)
+            return true;
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// Painting
+// ---------------------------------------------------------------------------
+
+void VisioNodeItem::paintGlyph(QPainter* painter, const QString& shape, const QRectF& rect)
+{
+    const QColor c = shapeColor(shape);
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing);
+    QPen pen(c.darker(130), 1.6);
+    pen.setCapStyle(Qt::RoundCap);
+    painter->setPen(pen);
+    const QRectF r = rect.adjusted(2, 2, -2, -2);
+
+    if (shape == QLatin1String("router")) {
+        painter->setBrush(c.lighter(160));
+        painter->drawEllipse(r);
+        const QPointF ctr = r.center();
+        const qreal a = r.width() * 0.28;
+        painter->drawLine(QPointF(ctr.x() - a, ctr.y()), QPointF(ctr.x() + a, ctr.y()));
+        painter->drawLine(QPointF(ctr.x(), ctr.y() - a), QPointF(ctr.x(), ctr.y() + a));
+        const qreal t = a * 0.35;
+        painter->drawLine(QPointF(ctr.x() + a, ctr.y()), QPointF(ctr.x() + a - t, ctr.y() - t));
+        painter->drawLine(QPointF(ctr.x() - a, ctr.y()), QPointF(ctr.x() - a + t, ctr.y() + t));
+        painter->drawLine(QPointF(ctr.x(), ctr.y() - a), QPointF(ctr.x() + t, ctr.y() - a + t));
+        painter->drawLine(QPointF(ctr.x(), ctr.y() + a), QPointF(ctr.x() - t, ctr.y() + a - t));
+    } else if (shape == QLatin1String("switch")) {
+        const QRectF box(r.left(), r.center().y() - r.height() * 0.3, r.width(), r.height() * 0.6);
+        painter->setBrush(c.lighter(160));
+        painter->drawRoundedRect(box, 3, 3);
+        const qreal y1 = box.top() + box.height() / 3.0;
+        const qreal y2 = box.top() + 2.0 * box.height() / 3.0;
+        const qreal l = box.left() + 4, rr = box.right() - 4;
+        painter->drawLine(QPointF(l, y1), QPointF(rr, y1));
+        painter->drawLine(QPointF(rr, y1), QPointF(rr - 4, y1 - 3));
+        painter->drawLine(QPointF(l, y2), QPointF(rr, y2));
+        painter->drawLine(QPointF(l, y2), QPointF(l + 4, y2 + 3));
+    } else if (shape == QLatin1String("firewall")) {
+        painter->setBrush(c.lighter(150));
+        painter->drawRect(r);
+        const int rows = 3;
+        const qreal rh = r.height() / rows;
+        for (int i = 1; i < rows; ++i)
+            painter->drawLine(QPointF(r.left(), r.top() + i * rh), QPointF(r.right(), r.top() + i * rh));
+        for (int i = 0; i < rows; ++i) {
+            const qreal off = (i % 2 == 0) ? r.width() / 2.0 : r.width() / 4.0;
+            for (qreal x = r.left() + off; x < r.right() - 1; x += r.width() / 2.0)
+                painter->drawLine(QPointF(x, r.top() + i * rh), QPointF(x, r.top() + (i + 1) * rh));
+        }
+    } else if (shape == QLatin1String("server")) {
+        const QRectF tower(r.center().x() - r.width() * 0.3, r.top(), r.width() * 0.6, r.height());
+        painter->setBrush(c.lighter(160));
+        painter->drawRoundedRect(tower, 2, 2);
+        for (int i = 1; i <= 3; ++i) {
+            const qreal y = tower.top() + i * tower.height() / 4.5;
+            painter->drawLine(QPointF(tower.left() + 3, y), QPointF(tower.right() - 3, y));
+        }
+        painter->setBrush(c.darker(120));
+        painter->drawEllipse(QPointF(tower.center().x(), tower.bottom() - tower.height() * 0.12), 1.5, 1.5);
+    } else if (shape == QLatin1String("workstation")) {
+        const QRectF screen(r.left() + r.width() * 0.1, r.top() + r.height() * 0.08, r.width() * 0.8,
+                            r.height() * 0.55);
+        painter->setBrush(c.lighter(160));
+        painter->drawRoundedRect(screen, 2, 2);
+        painter->drawLine(QPointF(r.center().x(), screen.bottom()),
+                          QPointF(r.center().x(), r.bottom() - r.height() * 0.15));
+        painter->drawLine(QPointF(r.left() + r.width() * 0.25, r.bottom() - r.height() * 0.12),
+                          QPointF(r.right() - r.width() * 0.25, r.bottom() - r.height() * 0.12));
+    } else if (shape == QLatin1String("access_point")) {
+        const QPointF base(r.center().x(), r.bottom() - r.height() * 0.15);
+        painter->setBrush(c.lighter(160));
+        painter->drawEllipse(base, r.width() * 0.08, r.width() * 0.08);
+        painter->setBrush(Qt::NoBrush);
+        for (int i = 1; i <= 3; ++i) {
+            const qreal rad = r.width() * 0.15 * i;
+            painter->drawArc(QRectF(base.x() - rad, base.y() - rad, rad * 2, rad * 2), 45 * 16, 90 * 16);
+        }
+    } else if (shape != QLatin1String("container")) { // basic shapes, database, cloud, unknown
+        if (shape == QLatin1String("text")) {
+            painter->drawText(r, Qt::AlignCenter, QStringLiteral("Abc"));
+        } else {
+            painter->setBrush(c.lighter(170));
+            const bool full = shape == QLatin1String("database") || shape == QLatin1String("cloud");
+            const QRectF inner = full ? r : r.adjusted(0, r.height() * 0.15, 0, -r.height() * 0.15);
+            painter->drawPath(basicShapePath(shape, inner));
+        }
+    } else { // container
+        QPen dashed = pen;
+        dashed.setStyle(Qt::DashLine);
+        painter->setPen(dashed);
+        painter->setBrush(c.lighter(185));
+        painter->drawRect(r);
+        painter->setPen(pen);
+        painter->setBrush(c.lighter(150));
+        painter->drawRect(QRectF(r.left(), r.top(), r.width(), r.height() * 0.25));
+    }
+    painter->restore();
+}
+
+void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QWidget*)
+{
+    painter->setRenderHint(QPainter::Antialiasing);
+    const QRectF body = bodyRect();
+    const QString shape = shapeName();
+    const QColor accent = shapeColor(shape);
+
+    QPen border(colorProp(m_props, "line_color", accent.darker(120)),
+                m_props.value(QStringLiteral("line_width")).toDouble(1.2),
+                penStyleFor(m_props.value(QStringLiteral("line_pattern")).toString()));
+    if (isLockedByOther()) {
+        border = QPen(QColor(0xDC, 0x26, 0x26), 2.0, Qt::DashLine);
+    } else if (m_hasLocalLock) {
+        border = QPen(QColor(0x25, 0x63, 0xEB), 2.0);
+    } else if (isSelected()) {
+        border = QPen(QColor(0x25, 0x63, 0xEB), 1.6, Qt::DotLine);
+    }
+
+    if (isContainer()) {
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(0xF8, 0xFA, 0xFC, 220));
+        painter->drawRect(body);
+        const QRectF header(body.left(), body.top(), body.width(), kHeaderHeight);
+        painter->setBrush(QColor(0xE2, 0xE8, 0xF0));
+        painter->drawRect(header);
+        if (!isLockedByOther() && !m_hasLocalLock && !isSelected())
+            border.setStyle(Qt::DashLine);
+        painter->setPen(border);
+        painter->setBrush(Qt::NoBrush);
+        painter->drawRect(body);
+        painter->setPen(textColorFromProperties(m_props, QColor(0x1E, 0x29, 0x3B)));
+        painter->setFont(fontFromProperties(m_props, painter->font()));
+        const QString marker = isCollapsed() ? QStringLiteral("[+] ") : QStringLiteral("[-] ");
+        const QRectF textRect = header.adjusted(8, 0, -8, 0);
+        painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
+                          painter->fontMetrics().elidedText(marker + label(), Qt::ElideRight,
+                                                            static_cast<int>(textRect.width())));
+    } else {
+        const bool basic = isBasicShape(shape);
+        const bool textOnly = shape == QLatin1String("text");
+        const QColor fill =
+            colorProp(m_props, "fill", basic && !textOnly ? accent.lighter(175) : QColor(0xFF, 0xFF, 0xFF));
+        const QColor textColor = textColorFromProperties(m_props, QColor(0x1E, 0x29, 0x3B));
+        painter->setFont(fontFromProperties(m_props, painter->font()));
+
+        if (basic) {
+            if (!textOnly || isSelected() || m_hasLocalLock || isLockedByOther()) {
+                painter->setPen(textOnly && !isLockedByOther() ? QPen(border.color(), 1.0, Qt::DotLine) : border);
+                painter->setBrush(textOnly ? QBrush(Qt::NoBrush) : QBrush(fill));
+                painter->drawPath(basicShapePath(textOnly ? QStringLiteral("rectangle") : shape, body));
+            }
+            painter->setPen(textColor);
+            painter->drawText(body.adjusted(6, 4, -6, -4), Qt::AlignCenter | Qt::TextWordWrap, label());
+        } else {
+            painter->setPen(border);
+            painter->setBrush(fill);
+            painter->drawRoundedRect(body, 6, 6);
+            const qreal icon = std::min(body.height() - 16.0, 48.0);
+            const QRectF iconRect(body.left() + 8.0, body.center().y() - icon / 2.0, icon, icon);
+            paintGlyph(painter, shape, iconRect);
+            painter->setPen(textColor);
+            const QRectF textRect(iconRect.right() + 6.0, body.top() + 4.0, body.right() - iconRect.right() - 12.0,
+                                  body.height() - 8.0);
+            painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextWordWrap, label());
+        }
+    }
+
+    // Magnetic ports: visible on hover, while a connector is being drawn, or when selected.
+    const VisioScene* vs = visioScene();
+    const bool showPorts = m_hovered || isSelected() || (vs && vs->isConnecting());
+    if (showPorts) {
+        for (core::PortSide s : kAllPorts) {
+            const QPointF p = mapFromScene(portScenePos(s));
+            const bool hot = vs && vs->isHighlightedPort(this, s);
+            painter->setPen(QPen(QColor(0x25, 0x63, 0xEB), 1.2));
+            painter->setBrush(hot ? QColor(0x25, 0x63, 0xEB) : QColor(0xFF, 0xFF, 0xFF));
+            painter->drawEllipse(p, hot ? kPortRadius + 1.5 : kPortRadius, hot ? kPortRadius + 1.5 : kPortRadius);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snap-to-grid + scene notifications
+// ---------------------------------------------------------------------------
+
+QVariant VisioNodeItem::itemChange(GraphicsItemChange change, const QVariant& value)
+{
+    if (change == ItemPositionChange && scene() && !m_applyingRemote) {
+        QPointF p = value.toPointF();
+        if (const VisioScene* snapScene = visioScene(); snapScene && !snapScene->snapToGrid())
+            return p;
+        if (!m_guideHoldX)
+            p.setX(core::snapToGrid(p.x(), VisioScene::kGridSize));
+        if (!m_guideHoldY)
+            p.setY(core::snapToGrid(p.y(), VisioScene::kGridSize));
+        return p;
+    }
+    if (change == ItemScenePositionHasChanged) {
+        if (VisioScene* vs = visioScene())
+            vs->nodeGeometryChanged(this);
+    }
+    return QGraphicsItem::itemChange(change, value);
+}
+
+// ---------------------------------------------------------------------------
+// Mouse: lock-on-press drag, port connector drag
+// ---------------------------------------------------------------------------
+
+void VisioNodeItem::mousePressEvent(QGraphicsSceneMouseEvent* event)
+{
+    VisioScene* vs = visioScene();
+    if (!vs || event->button() != Qt::LeftButton) {
+        QGraphicsItem::mousePressEvent(event);
+        return;
+    }
+
+    core::PortSide side = core::PortSide::East;
+    if (vs->connectorTool() && !isContainer() && !portAt(event->scenePos(), kPortHitRadius, &side)) {
+        // Connector tool: start from the port nearest to the click.
+        qreal best = 1e18;
+        for (core::PortSide s : kAllPorts) {
+            const qreal d = QLineF(portScenePos(s), event->scenePos()).length();
+            if (d < best) {
+                best = d;
+                side = s;
+            }
+        }
+        m_mode = Mode::Connecting;
+        vs->beginConnection(this, side);
+        event->accept();
+        return;
+    }
+    if (portAt(event->scenePos(), kPortHitRadius, &side)) {
+        m_mode = Mode::Connecting;
+        vs->beginConnection(this, side);
+        event->accept();
+        return;
+    }
+
+    QGraphicsItem::mousePressEvent(event); // selection handling
+    event->accept();
+
+    if (isLockedByOther()) {
+        m_mode = Mode::None;
+        vs->showStatus(QObject::tr("\"%1\" is locked by %2").arg(label(), m_lockedBy));
+        return;
+    }
+    if (m_hasLocalLock) {
+        // Held by an in-flight undo/redo or delete; do not interfere with it.
+        m_mode = Mode::None;
+        vs->showStatus(QObject::tr("\"%1\" is busy, try again").arg(label()));
+        return;
+    }
+
+    m_mode = Mode::Dragging;
+    m_moved = false;
+    m_awaitingLock = true;
+    m_pressScenePos = event->scenePos();
+    m_pressPos = pos();
+    vs->requestDragLock(this); // LOCK; movement starts only after LOCK_ACK success
+}
+
+bool VisioNodeItem::acceptDragLock(const QStringList& ids)
+{
+    if (m_mode != Mode::Dragging || !m_awaitingLock)
+        return false;
+    m_awaitingLock = false;
+    m_dragLockIds = ids;
+    m_pressPos = pos(); // may have changed remotely between press and ACK
+    m_throttle.start();
+    return true;
+}
+
+void VisioNodeItem::dragLockDenied()
+{
+    if (m_mode == Mode::Dragging) {
+        m_mode = Mode::None;
+        m_awaitingLock = false;
+    }
+}
+
+void VisioNodeItem::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
+{
+    VisioScene* vs = visioScene();
+    if (!vs)
+        return;
+    if (m_mode == Mode::Connecting) {
+        vs->updateConnection(event->scenePos());
+        return;
+    }
+    if (m_mode != Mode::Dragging || m_awaitingLock || !m_hasLocalLock)
+        return; // no drag before LOCK_ACK
+
+    const QPointF raw = m_pressPos + (event->scenePos() - m_pressScenePos);
+    const QPointF parentOrigin = parentItem() ? parentItem()->scenePos() : QPointF();
+    const QRectF body = bodyRect();
+    const core::Rect rawRect = toCore(QRectF(parentOrigin + raw + body.topLeft(), body.size()));
+
+    const std::vector<core::Rect> others = vs->guideCandidates(this);
+    const core::GuideSnapResult snap = core::computeGuideSnap(rawRect, others, core::kGuideSnapThreshold);
+
+    QPointF target = raw;
+    if (snap.snappedX)
+        target.rx() += snap.dx;
+    if (snap.snappedY)
+        target.ry() += snap.dy;
+    m_guideHoldX = snap.snappedX; // the guide wins over the grid on that axis
+    m_guideHoldY = snap.snappedY;
+    setPos(target);
+    m_guideHoldX = m_guideHoldY = false;
+
+    vs->setGuideLines(toQtLines(core::alignmentGuides(toCore(bodySceneRect()), others)));
+
+    if (pos() != m_pressPos)
+        m_moved = true;
+    if (m_moved && m_throttle.elapsed() >= VisioScene::kUpdateThrottleMs) {
+        vs->sendLiveGeometry(this);
+        m_throttle.restart();
+    }
+}
+
+void VisioNodeItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
+{
+    VisioScene* vs = visioScene();
+    if (m_mode == Mode::Connecting) {
+        m_mode = Mode::None;
+        if (vs)
+            vs->finishConnection(event->scenePos());
+        return;
+    }
+    QGraphicsItem::mouseReleaseEvent(event);
+    if (m_mode != Mode::Dragging)
+        return;
+
+    const bool held = !m_awaitingLock && m_hasLocalLock && !m_dragLockIds.isEmpty();
+    const QStringList lockIds = m_dragLockIds;
+    m_mode = Mode::None;
+    m_awaitingLock = false; // a late LOCK_ACK will be released by the scene
+    m_dragLockIds.clear();
+    if (vs) {
+        vs->clearGuideLines();
+        if (held)
+            vs->commitNodeDrag(this, m_pressPos, m_moved, lockIds); // final UPDATE + UNLOCK
+    }
+}
+
+void VisioNodeItem::hoverEnterEvent(QGraphicsSceneHoverEvent* event)
+{
+    m_hovered = true;
+    update();
+    QGraphicsItem::hoverEnterEvent(event);
+}
+
+void VisioNodeItem::hoverLeaveEvent(QGraphicsSceneHoverEvent* event)
+{
+    m_hovered = false;
+    update();
+    QGraphicsItem::hoverLeaveEvent(event);
+}
+
+} // namespace visio

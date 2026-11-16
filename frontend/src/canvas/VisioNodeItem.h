@@ -1,0 +1,130 @@
+#pragma once
+// Network node / container shape.
+//  - pos() == properties {x, y} (relative to the parent container if parent_id is set)
+//  - snap-to-grid (20px) in itemChange, except on axes held by a smart guide
+//  - 4 magnetic ports (NORTH/SOUTH/EAST/WEST); dragging from a port draws a connector
+//  - lock-on-press: movement is only allowed after a successful LOCK_ACK
+//  - locked by another user: dashed red border + "Locked: <user>" badge, not movable
+
+#include "core/Geometry.h"
+
+#include <QElapsedTimer>
+#include <QGraphicsItem>
+#include <QJsonObject>
+#include <QStringList>
+
+namespace visio {
+
+class VisioScene;
+
+class LockBadgeItem : public QGraphicsItem {
+public:
+    explicit LockBadgeItem(QGraphicsItem* parent);
+    void setText(const QString& text);
+    QRectF boundingRect() const override;
+    void paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget* widget) override;
+
+private:
+    QString m_text;
+    QRectF m_rect;
+};
+
+class VisioNodeItem : public QGraphicsItem {
+public:
+    enum { Type = UserType + 1 };
+    int type() const override { return Type; }
+
+    static constexpr qreal kPortRadius = 5.0;
+    static constexpr qreal kPortHitRadius = 9.0;
+    static constexpr qreal kHeaderHeight = 26.0;
+
+    VisioNodeItem(const QString& id, const QString& objectType, QGraphicsItem* parent = nullptr);
+
+    QString id() const { return m_id; }
+    QString objectType() const { return m_objectType; }
+    bool isContainer() const;
+    QString parentObjectId() const { return m_parentId; }
+    void setParentObjectId(const QString& id) { m_parentId = id; }
+
+    // ---- properties / versioning ----
+    void applyProperties(const QJsonObject& props); // shallow merge, null removes a key; no snapping
+    QJsonObject properties() const { return m_props; }
+    QJsonObject geometryProperties() const;
+    QJsonObject confirmedProperties() const { return m_confirmedProps; }
+    void setConfirmedProperties(const QJsonObject& props) { m_confirmedProps = props; }
+    int version() const { return m_version; }
+    void setVersion(int v) { m_version = v; }
+    QString label() const;
+    QString shapeName() const;
+    bool isCollapsed() const;
+
+    // ---- locking ----
+    QString lockedBy() const { return m_lockedBy; }
+    bool hasLocalLock() const { return m_hasLocalLock; }
+    bool isLockedByOther() const { return !m_lockedBy.isEmpty() && !m_hasLocalLock; }
+    void setLockState(const QString& lockedBy, bool local);
+
+    // ---- geometry ----
+    QSizeF size() const;
+    QRectF bodyRect() const; // local; collapsed containers shrink to the header
+    QRectF bodySceneRect() const { return mapRectToScene(bodyRect()); }
+    QPointF portScenePos(core::PortSide side) const;
+    bool portAt(const QPointF& scenePos, qreal radius, core::PortSide* side) const;
+    bool isAncestorOf(const VisioNodeItem* other) const;
+
+    // ---- drag protocol hooks (called by VisioScene) ----
+    bool isDragging() const { return m_mode == Mode::Dragging; }
+    bool acceptDragLock(const QStringList& ids); // false => drag already ended, caller unlocks
+    void dragLockDenied();
+
+    QRectF boundingRect() const override;
+    void paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget* widget) override;
+
+    // Shared with the stencil palette so icons match the canvas.
+    static void paintGlyph(QPainter* painter, const QString& shape, const QRectF& rect);
+    static QSizeF defaultSize(const QString& shape);
+    static const QStringList& knownShapes();
+    // Basic shapes draw the body as the shape outline with centred text.
+    static bool isBasicShape(const QString& shape);
+    static Qt::PenStyle penStyle(const QString& pattern); // solid | dash | dot | dashdot
+    qreal baseZ() const; // container offset + properties.z_index
+
+protected:
+    QVariant itemChange(GraphicsItemChange change, const QVariant& value) override;
+    void mousePressEvent(QGraphicsSceneMouseEvent* event) override;
+    void mouseMoveEvent(QGraphicsSceneMouseEvent* event) override;
+    void mouseReleaseEvent(QGraphicsSceneMouseEvent* event) override;
+    void hoverEnterEvent(QGraphicsSceneHoverEvent* event) override;
+    void hoverLeaveEvent(QGraphicsSceneHoverEvent* event) override;
+
+private:
+    enum class Mode { None, Dragging, Connecting };
+
+    VisioScene* visioScene() const;
+    void applyCollapsedVisibility();
+
+    QString m_id;
+    QString m_objectType;
+    QString m_parentId;
+    QJsonObject m_props;
+    QJsonObject m_confirmedProps; // last server-confirmed state (revert target)
+    int m_version = 0;
+
+    QString m_lockedBy;
+    bool m_hasLocalLock = false;
+    LockBadgeItem* m_badge = nullptr; // child item (Qt parent ownership)
+
+    Mode m_mode = Mode::None;
+    bool m_awaitingLock = false;
+    bool m_moved = false;
+    bool m_applyingRemote = false;
+    bool m_guideHoldX = false;
+    bool m_guideHoldY = false;
+    bool m_hovered = false;
+    QPointF m_pressScenePos;
+    QPointF m_pressPos;
+    QStringList m_dragLockIds;
+    QElapsedTimer m_throttle; // 50ms UPDATE throttle (CLAUDE.md rule 4)
+};
+
+} // namespace visio

@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cmake *)",
+      "Bash(ctest *)",
+      "Bash(pytest *)",
+      "Bash(docker-compose up *)",
+      "Bash(docker-compose ps)",
+      "Bash(docker-compose logs *)",
+      "Bash(uvicorn *)"
+    ],
+    "deny": [
+      "Bash(rm -rf /)",
+      "Bash(docker-compose down -v)"
+    ]
+  }
+}

@@ -1,0 +1,1200 @@
+#include "ui/MainWindow.h"
+
+#include "canvas/VisioEdgeItem.h"
+#include "canvas/VisioNodeItem.h"
+#include "canvas/VisioScene.h"
+#include "canvas/CoreAdapters.h"
+#include "core/GuideSnap.h"
+#include "model/StencilLibrary.h"
+#include "net/SyncClient.h"
+#include "ui/CanvasView.h"
+#include "canvas/TextStyle.h"
+#include "model/LibraryHistory.h"
+#include "model/ObjectSearch.h"
+#include "ui/FindPane.h"
+#include "ui/FormatDialogs.h"
+#include "ui/Icons.h"
+#include "ui/PropertyTable.h"
+#include "ui/Ribbon.h"
+#include "ui/StencilPalette.h"
+#include "undo/GraphCommands.h"
+#include "undo/UndoCoordinator.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QActionGroup>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QFontComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDockWidget>
+#include <QFormLayout>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QKeySequence>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QMenuBar>
+#include <QSignalBlocker>
+#include <QTimer>
+#include <QSlider>
+#include <QStatusBar>
+#include <QTabBar>
+#include <QToolButton>
+#include <QToolBar>
+#include <QUndoStack>
+#include <QUuid>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <memory>
+#include <tuple>
+
+namespace visio {
+
+namespace {
+QString newUuid() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+
+QString displayName(const QString& shape)
+{
+    if (shape.isEmpty())
+        return shape;
+    return shape.left(1).toUpper() + shape.mid(1);
+}
+} // namespace
+
+MainWindow::MainWindow(QWidget* parent)
+    : QMainWindow(parent)
+    , m_sync(new SyncClient(this))
+    , m_undoStack(new QUndoStack(this))
+{
+    m_scene = new VisioScene(m_sync, this);
+    // Central area: drawing page + Visio-style page tabs underneath.
+    auto* central = new QWidget(this);
+    auto* centralLayout = new QVBoxLayout(central);
+    centralLayout->setContentsMargins(0, 0, 0, 0);
+    centralLayout->setSpacing(0);
+    m_view = new CanvasView(m_scene, central);
+    centralLayout->addWidget(m_view, 1);
+    auto* pageTabs = new QTabBar(central);
+    pageTabs->setShape(QTabBar::RoundedSouth);
+    pageTabs->setDrawBase(false);
+    pageTabs->addTab(tr("Page-1"));
+    centralLayout->addWidget(pageTabs, 0, Qt::AlignLeft);
+    setCentralWidget(central);
+
+    auto* dock = new QDockWidget(tr("Shapes"), this);
+    dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
+    m_library = new StencilLibrary(this);
+    m_palette = new StencilPalette(m_library, m_sync, dock);
+    dock->setWidget(m_palette);
+    addDockWidget(Qt::LeftDockWidgetArea, dock);
+
+    m_findDock = new QDockWidget(tr("Find"), this);
+    m_findDock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable |
+                            QDockWidget::DockWidgetFloatable);
+    m_findPane = new FindPane(m_scene, m_findDock);
+    m_findDock->setWidget(m_findPane);
+    addDockWidget(Qt::RightDockWidgetArea, m_findDock);
+    m_findDock->hide();
+    connect(m_findPane, &FindPane::hitsChanged, m_scene, &VisioScene::setSearchHits);
+    connect(m_findPane, &FindPane::selectRequested, this, &MainWindow::selectObjects);
+    connect(m_findPane, &FindPane::editRequested, this, &MainWindow::editFoundObject);
+    connect(m_findDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+        m_scene->setSearchHits(visible ? m_findPane->hitIds() : QStringList());
+    });
+    // Keep results current while objects change (local edits, undo, other users).
+    auto* findRefresh = new QTimer(this);
+    findRefresh->setSingleShot(true);
+    findRefresh->setInterval(300);
+    connect(findRefresh, &QTimer::timeout, m_findPane, &FindPane::refresh);
+    // Model signals only: never QGraphicsScene::changed (see VisioScene::objectsChanged).
+    auto scheduleFindRefresh = [this, findRefresh] {
+        if (m_findDock->isVisible() && !findRefresh->isActive())
+            findRefresh->start();
+    };
+    connect(m_scene, &VisioScene::objectChanged, findRefresh, scheduleFindRefresh);
+    connect(m_scene, &VisioScene::objectsChanged, findRefresh, scheduleFindRefresh);
+    connect(m_scene, &VisioScene::graphReset, findRefresh, scheduleFindRefresh);
+
+    m_coordinator = new UndoCoordinator(m_undoStack, m_scene, m_sync, this);
+
+    buildActions();
+    buildStatusBar();
+
+    connect(m_view, &CanvasView::stencilDropped, this, &MainWindow::onStencilDropped);
+    connect(m_view, &CanvasView::contextMenuRequestedFor, this, &MainWindow::onContextMenu);
+    connect(m_view, &CanvasView::objectDoubleClicked, this, &MainWindow::onObjectDoubleClicked);
+
+    connect(m_scene, &VisioScene::statusMessage, this, &MainWindow::showStatus);
+    connect(m_scene, &VisioScene::moveCommitted, this, &MainWindow::onMoveCommitted);
+    connect(m_scene, &VisioScene::connectionRequested, this, &MainWindow::onConnectionRequested);
+    connect(m_scene, &VisioScene::graphReset, m_coordinator, &UndoCoordinator::reset);
+    connect(m_scene, &QGraphicsScene::selectionChanged, this, &MainWindow::updateActions);
+
+    connect(m_coordinator, &UndoCoordinator::statusMessage, this, &MainWindow::showStatus);
+    connect(m_coordinator, &UndoCoordinator::availabilityChanged, this, &MainWindow::updateActions);
+
+    connect(m_sync, &SyncClient::libraryReceived, m_library, &StencilLibrary::setFromJson);
+    connect(m_palette->history(), &LibraryHistory::statusMessage, this, &MainWindow::showStatus);
+    connect(m_sync, &SyncClient::connected, this, [this] {
+        m_connLabel->setText(tr("Connected as %1").arg(m_userId));
+        m_ribbon->setUserText(m_userId);
+        m_sync->requestLibrary();
+        m_palette->history()->clear(); // the library may have changed while we were away
+        m_palette->updateActions();
+    });
+    connect(m_sync, &SyncClient::disconnected, this, [this] {
+        m_connLabel->setText(tr("Disconnected (retrying)"));
+        m_ribbon->setUserText(tr("%1 (offline)").arg(m_userId));
+        m_palette->updateActions();
+    });
+    connect(m_sync, &SyncClient::connectionError, this,
+            [this](const QString& msg) { showStatus(tr("Connection error: %1").arg(msg), 5000); });
+    connect(m_sync, &SyncClient::serverError, this, [this](const QString& code, const QString& msg, const QStringList&) {
+        showStatus(tr("Server error %1: %2").arg(code, msg), 6000);
+    });
+
+    resize(1280, 800);
+    setWindowTitle(tr("Network Designer"));
+    m_ribbon->setDocumentTitle(tr("Drawing1 - Network Designer"));
+    updateActions();
+}
+
+MainWindow::~MainWindow()
+{
+    // Qt would delete our children in creation order (SyncClient first) and only
+    // after this destructor has run, so the scene's selectionChanged etc. would call
+    // slots on a half-destroyed MainWindow. Cut every signal into this window, then
+    // destroy dependents before their dependencies.
+    for (QObject* src : {static_cast<QObject*>(m_sync), static_cast<QObject*>(m_scene),
+                         static_cast<QObject*>(m_coordinator), static_cast<QObject*>(m_undoStack),
+                         static_cast<QObject*>(m_view), static_cast<QObject*>(m_library),
+                         static_cast<QObject*>(m_findPane), static_cast<QObject*>(m_findDock)})
+        if (src)
+            src->disconnect(this);
+
+    delete m_palette; // references library and sync
+    m_palette = nullptr;
+    delete m_findDock; // the find pane references the scene
+    m_findDock = nullptr;
+    m_findPane = nullptr;
+    delete m_coordinator; // references stack, scene and sync
+    m_coordinator = nullptr;
+    if (m_view)
+        m_view->setScene(nullptr);
+    delete m_scene; // items reference the sync client
+    m_scene = nullptr;
+    delete m_undoStack;
+    m_undoStack = nullptr;
+    delete m_sync;
+    m_sync = nullptr;
+}
+
+QAction* MainWindow::makeAction(const QString& icon, const QString& text, const QString& tip)
+{
+    auto* a = new QAction(visioIcon(icon), text, this);
+    if (!tip.isEmpty())
+        a->setToolTip(tip);
+    addAction(a); // window-wide shortcuts (there is no menu bar)
+    return a;
+}
+
+void MainWindow::buildActions()
+{
+    m_ribbon = new Ribbon(this);
+    setMenuWidget(m_ribbon);
+
+    // ---- File ----
+    QMenu* fileMenu = m_ribbon->fileMenu();
+    QAction* connectAct = fileMenu->addAction(tr("&Connect..."));
+    connect(connectAct, &QAction::triggered, this, &MainWindow::showConnectDialog);
+    fileMenu->addSeparator();
+    QAction* quitAct = fileMenu->addAction(tr("E&xit"));
+    quitAct->setShortcut(QKeySequence::Quit);
+    addAction(quitAct);
+    connect(quitAct, &QAction::triggered, this, &QWidget::close);
+
+    // ---- Quick Access Toolbar: Undo / Redo arrows ----
+    // Not QUndoStack::createUndoAction(): that would call undo() synchronously
+    // and bypass the lock/version round-trip.
+    // The arrows always act on the drawing. The keyboard shortcuts act on the
+    // Shapes library instead while the Shapes pane has the focus (its own,
+    // separate history).
+    m_undoAction = makeAction(QStringLiteral("undo"), tr("Undo"));
+    connect(m_undoAction, &QAction::triggered, m_coordinator, &UndoCoordinator::requestUndo);
+    m_redoAction = makeAction(QStringLiteral("redo"), tr("Redo"));
+    connect(m_redoAction, &QAction::triggered, m_coordinator, &UndoCoordinator::requestRedo);
+    auto paletteHasFocus = [this] {
+        QWidget* f = QApplication::focusWidget();
+        return f && m_palette && (f == m_palette || m_palette->isAncestorOf(f));
+    };
+    QAction* undoKey = makeAction(QStringLiteral("undo"), tr("Undo"));
+    undoKey->setShortcut(QKeySequence::Undo);
+    connect(undoKey, &QAction::triggered, this, [this, paletteHasFocus] {
+        if (paletteHasFocus())
+            m_palette->undoLibrary();
+        else if (m_coordinator->canUndo())
+            m_coordinator->requestUndo();
+    });
+    QAction* redoKey = makeAction(QStringLiteral("redo"), tr("Redo"));
+    redoKey->setShortcuts({QKeySequence(Qt::CTRL | Qt::Key_Y), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Z)});
+    connect(redoKey, &QAction::triggered, this, [this, paletteHasFocus] {
+        if (paletteHasFocus())
+            m_palette->redoLibrary();
+        else if (m_coordinator->canRedo())
+            m_coordinator->requestRedo();
+    });
+    m_ribbon->addQuickAccessAction(m_undoAction);
+    m_ribbon->addQuickAccessAction(m_redoAction);
+
+    // ================= Home =================
+    const int home = m_ribbon->addTab(tr("Home"));
+
+    m_deleteAction = makeAction(QStringLiteral("delete"), tr("Delete"), tr("Delete (Del)"));
+    m_deleteAction->setShortcut(QKeySequence::Delete);
+    connect(m_deleteAction, &QAction::triggered, this, &MainWindow::deleteSelection);
+    QAction* findAct = makeAction(QStringLiteral("find"), tr("Find"), tr("Find shapes and connectors (Ctrl+F)"));
+    findAct->setShortcut(QKeySequence::Find);
+    connect(findAct, &QAction::triggered, this, &MainWindow::showFind);
+    RibbonGroup* editing = m_ribbon->addGroup(home, tr("Editing"));
+    editing->addLargeAction(findAct);
+    editing->addLargeAction(m_deleteAction);
+
+    // Font: family + size on top, B I U / colour / dialog launcher underneath.
+    auto toggleFont = [this](QAction* act, const char* key, const QString& on, const QString& off) {
+        act->setCheckable(true);
+        connect(act, &QAction::triggered, this, [this, key, on, off](bool checked) {
+            applyToSelection(QJsonObject{{QLatin1String(key), checked}}, checked ? on : off);
+        });
+    };
+    m_boldAction = makeAction(QStringLiteral("bold"), tr("Bold"), tr("Bold (Ctrl+B)"));
+    m_boldAction->setShortcut(QKeySequence::Bold);
+    toggleFont(m_boldAction, "bold", tr("Bold"), tr("Not Bold"));
+    m_italicAction = makeAction(QStringLiteral("italic"), tr("Italic"), tr("Italic (Ctrl+I)"));
+    m_italicAction->setShortcut(QKeySequence::Italic);
+    toggleFont(m_italicAction, "italic", tr("Italic"), tr("Not Italic"));
+    m_underlineAction = makeAction(QStringLiteral("underline"), tr("Underline"), tr("Underline (Ctrl+U)"));
+    m_underlineAction->setShortcut(QKeySequence::Underline);
+    toggleFont(m_underlineAction, "underline", tr("Underline"), tr("No Underline"));
+    QAction* textColor = makeAction(QStringLiteral("text_color"), tr("Font Color"));
+    connect(textColor, &QAction::triggered, this, [this] { pickSelectionColor("text_color", tr("Font Color")); });
+    QAction* fontDialog = makeAction(QStringLiteral("text"), tr("Font..."), tr("Font settings for the selection"));
+    connect(fontDialog, &QAction::triggered, this, &MainWindow::showFontDialog);
+
+    m_fontFamily = new QFontComboBox(this);
+    m_fontFamily->setFixedWidth(150);
+    m_fontFamily->setToolTip(tr("Font"));
+    connect(m_fontFamily, &QFontComboBox::activated, this, [this] {
+        applyToSelection(QJsonObject{{QStringLiteral("font_family"), m_fontFamily->currentFont().family()}},
+                         tr("Font"));
+    });
+    m_fontSize = new QComboBox(this);
+    m_fontSize->setEditable(true);
+    m_fontSize->setFixedWidth(56);
+    m_fontSize->setToolTip(tr("Font Size"));
+    for (int pt : {6, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36, 48, 72})
+        m_fontSize->addItem(QString::number(pt));
+    auto applySize = [this] {
+        bool ok = false;
+        const double pt = m_fontSize->currentText().toDouble(&ok);
+        if (ok && pt >= 4.0 && pt <= 144.0)
+            applyToSelection(QJsonObject{{QStringLiteral("font_size"), pt}}, tr("Font Size"));
+        else
+            syncFontControls();
+    };
+    connect(m_fontSize, &QComboBox::activated, this, applySize);
+    connect(m_fontSize->lineEdit(), &QLineEdit::returnPressed, this, applySize);
+
+    RibbonGroup* font = m_ribbon->addGroup(home, tr("Font"));
+    font->addRows({{m_fontFamily, m_fontSize},
+                   {RibbonGroup::iconButton(m_boldAction, font), RibbonGroup::iconButton(m_italicAction, font),
+                    RibbonGroup::iconButton(m_underlineAction, font), RibbonGroup::iconButton(textColor, font),
+                    RibbonGroup::iconButton(fontDialog, font)}});
+    m_needsSelection << m_boldAction << m_italicAction << m_underlineAction << textColor << fontDialog;
+    m_needsSelectionWidgets << m_fontFamily << m_fontSize;
+
+    // Shape Styles
+    QAction* fill = makeAction(QStringLiteral("fill"), tr("Fill"));
+    connect(fill, &QAction::triggered, this, [this] {
+        const QJsonObject first = firstSelectedProperties(ApplyTo::Shapes);
+        const QColor initial = QColor::fromString(first.value(QStringLiteral("fill")).toString());
+        const QColor c = QColorDialog::getColor(initial.isValid() ? initial : QColor(Qt::white), this, tr("Fill"));
+        if (c.isValid())
+            applyToSelection(QJsonObject{{QStringLiteral("fill"), c.name()}}, tr("Fill"), ApplyTo::Shapes);
+    });
+    QAction* line = makeAction(QStringLiteral("line_color"), tr("Line"));
+    connect(line, &QAction::triggered, this, [this] { pickSelectionColor("line_color", tr("Line Color")); });
+    auto* weightMenu = new QMenu(this);
+    for (double w : {0.75, 1.0, 1.5, 2.25, 3.0, 4.5, 6.0})
+        connect(weightMenu->addAction(tr("%1 pt").arg(w)), &QAction::triggered, this, [this, w] {
+            applyToSelection(QJsonObject{{QStringLiteral("line_width"), w}}, tr("Line Weight"));
+        });
+    auto* patternMenu = new QMenu(this);
+    const QList<QPair<QString, QString>> patterns{{QStringLiteral("solid"), tr("Solid")},
+                                                  {QStringLiteral("dash"), tr("Dash")},
+                                                  {QStringLiteral("dot"), tr("Dot")},
+                                                  {QStringLiteral("dashdot"), tr("Dash Dot")}};
+    for (const auto& pat : patterns)
+        connect(patternMenu->addAction(pat.second), &QAction::triggered, this, [this, key = pat.first] {
+            applyToSelection(QJsonObject{{QStringLiteral("line_pattern"), key}}, tr("Line Pattern"));
+        });
+    RibbonGroup* styles = m_ribbon->addGroup(home, tr("Shape Styles"));
+    styles->addSmallActions({fill, line});
+    QToolButton* weightBtn = styles->addLargeMenu(visioIcon(QStringLiteral("line_weight")), tr("Weight"), weightMenu);
+    QToolButton* patternBtn =
+        styles->addLargeMenu(visioIcon(QStringLiteral("line_pattern")), tr("Dashes"), patternMenu);
+    m_needsSelection << fill << line;
+    m_needsSelectionWidgets << weightBtn << patternBtn;
+
+    // Tools
+    m_pointerAction = makeAction(QStringLiteral("pointer"), tr("Pointer Tool"));
+    m_connectorAction = makeAction(QStringLiteral("connector"), tr("Connector"),
+                                   tr("Connector: drag from one shape to another to connect them"));
+    m_moveAction = makeAction(QStringLiteral("pan"), tr("Move"),
+                              tr("Move: drag to pan the page (shapes stay put)"));
+    auto* tools = new QActionGroup(this);
+    for (QAction* a : {m_pointerAction, m_moveAction, m_connectorAction}) {
+        a->setCheckable(true);
+        tools->addAction(a);
+    }
+    m_pointerAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_1));
+    m_moveAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_2));
+    m_connectorAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_3));
+    connect(m_pointerAction, &QAction::triggered, this, [this] { setTool(Tool::Pointer); });
+    connect(m_moveAction, &QAction::triggered, this, [this] { setTool(Tool::Move); });
+    connect(m_connectorAction, &QAction::triggered, this, [this] { setTool(Tool::Connector); });
+    RibbonGroup* toolsGroup = m_ribbon->addGroup(home, tr("Tools"));
+    toolsGroup->addLargeAction(m_pointerAction);
+    toolsGroup->addLargeAction(m_moveAction);
+    toolsGroup->addLargeAction(m_connectorAction);
+    setTool(m_scene->connectorTool() ? Tool::Connector : Tool::Pointer);
+
+    // Connector: routing style, arrows, full properties dialog (connectors only).
+    auto* routingMenu = new QMenu(this);
+    for (const char* style : {"orthogonal", "straight", "curved"}) {
+        const QString key = QLatin1String(style);
+        QAction* a = routingMenu->addAction(visioIcon(QStringLiteral("route_") + key),
+                                            ConnectorDialog::routingTitle(key));
+        connect(a, &QAction::triggered, this, [this, key] {
+            applyToSelection(QJsonObject{{QStringLiteral("style"), key}}, tr("Routing Style"), ApplyTo::Connectors);
+        });
+    }
+    auto arrowMenu = [this](const char* propKey, const QString& undoText) {
+        auto* m = new QMenu(this);
+        for (const QString& kind : VisioEdgeItem::arrowKinds())
+            connect(m->addAction(ConnectorDialog::arrowTitle(kind)), &QAction::triggered, this,
+                    [this, propKey, kind, undoText] {
+                        applyToSelection(QJsonObject{{QLatin1String(propKey), kind}}, undoText, ApplyTo::Connectors);
+                    });
+        return m;
+    };
+    QAction* connProps = makeAction(QStringLiteral("connect"), tr("Properties"), tr("Connector Properties..."));
+    connect(connProps, &QAction::triggered, this, &MainWindow::showConnectorDialog);
+    m_needsConnector << connProps;
+    RibbonGroup* connGroup = m_ribbon->addGroup(home, tr("Connector"));
+    m_needsConnectorWidgets
+        << connGroup->addLargeMenu(visioIcon(QStringLiteral("route_orthogonal")), tr("Routing"), routingMenu)
+        << connGroup->addLargeMenu(visioIcon(QStringLiteral("arrow_begin")), tr("Begin"),
+                                   arrowMenu("begin_arrow", tr("Begin Arrow")))
+        << connGroup->addLargeMenu(visioIcon(QStringLiteral("arrow_end")), tr("End"),
+                                   arrowMenu("end_arrow", tr("End Arrow")));
+    connGroup->addLargeAction(connProps);
+
+    // Arrange
+    auto* alignMenu = new QMenu(this);
+    const QList<std::tuple<QString, QString, core::Align>> aligns{
+        {QStringLiteral("align_left"), tr("Align Left"), core::Align::Left},
+        {QStringLiteral("align_center"), tr("Align Center"), core::Align::Center},
+        {QStringLiteral("align_right"), tr("Align Right"), core::Align::Right},
+        {QStringLiteral("align_top"), tr("Align Top"), core::Align::Top},
+        {QStringLiteral("align_middle"), tr("Align Middle"), core::Align::Middle},
+        {QStringLiteral("align_bottom"), tr("Align Bottom"), core::Align::Bottom}};
+    for (const auto& entry : aligns) {
+        const core::Align how = std::get<2>(entry);
+        if (how == core::Align::Top)
+            alignMenu->addSeparator();
+        QAction* a = alignMenu->addAction(visioIcon(std::get<0>(entry)), std::get<1>(entry));
+        connect(a, &QAction::triggered, this, [this, how] { alignSelection(how); });
+        m_needsTwo << a;
+    }
+    QAction* distH = makeAction(QStringLiteral("distribute_h"), tr("Distribute Horizontally"));
+    connect(distH, &QAction::triggered, this, [this] { distributeSelection(core::Distribute::Horizontal); });
+    QAction* distV = makeAction(QStringLiteral("distribute_v"), tr("Distribute Vertically"));
+    connect(distV, &QAction::triggered, this, [this] { distributeSelection(core::Distribute::Vertical); });
+    auto* positionMenu = new QMenu(this);
+    positionMenu->addAction(distH);
+    positionMenu->addAction(distV);
+    m_needsThree << distH << distV;
+    QAction* front = makeAction(QStringLiteral("front"), tr("Bring to Front"), tr("Bring to Front (Ctrl+Shift+F)"));
+    front->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F));
+    connect(front, &QAction::triggered, this, [this] { reorderSelection(true); });
+    QAction* back = makeAction(QStringLiteral("back"), tr("Send to Back"), tr("Send to Back (Ctrl+Shift+B)"));
+    back->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_B));
+    connect(back, &QAction::triggered, this, [this] { reorderSelection(false); });
+    m_needsSelection << front << back;
+    RibbonGroup* arrange = m_ribbon->addGroup(home, tr("Arrange"));
+    QToolButton* alignBtn = arrange->addLargeMenu(visioIcon(QStringLiteral("align_center")), tr("Align"), alignMenu);
+    QToolButton* positionBtn =
+        arrange->addLargeMenu(visioIcon(QStringLiteral("distribute_h")), tr("Position"), positionMenu);
+    arrange->addSmallActions({front, back});
+    m_needsSelectionWidgets << alignBtn << positionBtn;
+
+    // ================= View =================
+    const int view = m_ribbon->addTab(tr("View"));
+    QAction* zoomIn = makeAction(QStringLiteral("zoom_in"), tr("Zoom In"));
+    zoomIn->setShortcut(QKeySequence::ZoomIn);
+    connect(zoomIn, &QAction::triggered, this, [this] { m_view->zoomBy(1.2); });
+    QAction* zoomOut = makeAction(QStringLiteral("zoom_out"), tr("Zoom Out"));
+    zoomOut->setShortcut(QKeySequence::ZoomOut);
+    connect(zoomOut, &QAction::triggered, this, [this] { m_view->zoomBy(1 / 1.2); });
+    QAction* zoom100 = makeAction(QStringLiteral("zoom_100"), tr("100%"));
+    connect(zoom100, &QAction::triggered, this, [this] { m_view->setZoom(1.0); });
+    QAction* fit = makeAction(QStringLiteral("zoom_fit"), tr("Fit to Window"), tr("Fit to Window (Ctrl+Shift+W)"));
+    fit->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_W));
+    connect(fit, &QAction::triggered, m_view, &CanvasView::zoomToFit);
+    RibbonGroup* zoomGroup = m_ribbon->addGroup(view, tr("Zoom"));
+    zoomGroup->addLargeAction(fit);
+    zoomGroup->addSmallActions({zoomIn, zoomOut, zoom100});
+
+    QAction* grid = makeAction(QStringLiteral("grid"), tr("Grid"));
+    grid->setCheckable(true);
+    grid->setChecked(m_scene->showGrid());
+    connect(grid, &QAction::toggled, m_scene, &VisioScene::setShowGrid);
+    QAction* snap = makeAction(QStringLiteral("snap"), tr("Snap"));
+    snap->setCheckable(true);
+    snap->setChecked(m_scene->snapToGrid());
+    connect(snap, &QAction::toggled, m_scene, &VisioScene::setSnapToGrid);
+    QAction* guides = makeAction(QStringLiteral("guides"), tr("Dynamic Grid"), tr("Smart alignment guides while dragging"));
+    guides->setCheckable(true);
+    guides->setChecked(m_scene->smartGuides());
+    connect(guides, &QAction::toggled, m_scene, &VisioScene::setSmartGuides);
+    m_ribbon->addGroup(view, tr("Visual Aids"))->addSmallActions({grid, snap, guides});
+}
+
+void MainWindow::buildStatusBar()
+{
+    QStatusBar* sb = statusBar();
+    sb->addWidget(new QLabel(tr("Page 1 of 1"), sb));
+    m_connLabel = new QLabel(tr("Disconnected"), sb);
+    sb->addWidget(m_connLabel);
+
+    auto* zoomOutBtn = new QToolButton(sb);
+    zoomOutBtn->setText(QStringLiteral("-"));
+    zoomOutBtn->setAutoRaise(true);
+    m_zoomSlider = new QSlider(Qt::Horizontal, sb);
+    m_zoomSlider->setRange(int(CanvasView::kMinZoom * 100), int(CanvasView::kMaxZoom * 100));
+    m_zoomSlider->setValue(100);
+    m_zoomSlider->setFixedWidth(130);
+    auto* zoomInBtn = new QToolButton(sb);
+    zoomInBtn->setText(QStringLiteral("+"));
+    zoomInBtn->setAutoRaise(true);
+    m_zoomLabel = new QLabel(QStringLiteral("100%"), sb);
+    m_zoomLabel->setMinimumWidth(40);
+    auto* fitBtn = new QToolButton(sb);
+    fitBtn->setIcon(visioIcon(QStringLiteral("zoom_fit")));
+    fitBtn->setToolTip(tr("Fit page to current window"));
+    fitBtn->setAutoRaise(true);
+    sb->addPermanentWidget(zoomOutBtn);
+    sb->addPermanentWidget(m_zoomSlider);
+    sb->addPermanentWidget(zoomInBtn);
+    sb->addPermanentWidget(m_zoomLabel);
+    sb->addPermanentWidget(fitBtn);
+
+    connect(zoomOutBtn, &QToolButton::clicked, m_view, [this] { m_view->zoomBy(1 / 1.2); });
+    connect(zoomInBtn, &QToolButton::clicked, m_view, [this] { m_view->zoomBy(1.2); });
+    connect(fitBtn, &QToolButton::clicked, m_view, &CanvasView::zoomToFit);
+    connect(m_zoomSlider, &QSlider::valueChanged, m_view, [this](int pct) { m_view->setZoom(pct / 100.0); });
+    connect(m_view, &CanvasView::zoomChanged, this, [this](qreal f) {
+        const QSignalBlocker block(m_zoomSlider);
+        m_zoomSlider->setValue(qRound(f * 100));
+        m_zoomLabel->setText(QStringLiteral("%1%").arg(qRound(f * 100)));
+    });
+}
+
+void MainWindow::connectTo(const QUrl& serverBase, const QString& userId)
+{
+    m_serverBase = serverBase;
+    m_userId = userId;
+    setWindowTitle(tr("Network Designer - %1 @ %2").arg(userId, serverBase.toString()));
+    m_ribbon->setDocumentTitle(tr("%1 - Network Designer").arg(serverBase.toString()));
+    m_ribbon->setUserText(userId);
+    m_connLabel->setText(tr("Connecting..."));
+    m_coordinator->reset();
+    m_sync->open(serverBase, userId);
+}
+
+void MainWindow::showConnectDialog()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Connect to server"));
+    auto* form = new QFormLayout(&dlg);
+    auto* serverEdit = new QLineEdit(m_serverBase.isEmpty() ? QStringLiteral("ws://localhost:8000")
+                                                            : m_serverBase.toString(),
+                                     &dlg);
+    auto* userEdit = new QLineEdit(m_userId, &dlg);
+    userEdit->setMaxLength(64); // server limit
+    userEdit->setPlaceholderText(tr("e.g. User_A"));
+    form->addRow(tr("Server URL:"), serverEdit);
+    form->addRow(tr("User id:"), userEdit);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const QString user = userEdit->text().trimmed();
+    const QUrl url = QUrl::fromUserInput(serverEdit->text().trimmed());
+    if (user.isEmpty() || !url.isValid()) {
+        showStatus(tr("A server URL and a user id are required"), 5000);
+        return;
+    }
+    connectTo(url, user);
+}
+
+void MainWindow::showStatus(const QString& message, int timeoutMs) { statusBar()->showMessage(message, timeoutMs); }
+
+void MainWindow::updateActions()
+{
+    m_undoAction->setEnabled(m_coordinator->canUndo());
+    m_redoAction->setEnabled(m_coordinator->canRedo());
+    m_undoAction->setText(m_undoStack->canUndo() ? tr("Undo %1").arg(m_undoStack->undoText()) : tr("Undo"));
+    m_redoAction->setText(m_undoStack->canRedo() ? tr("Redo %1").arg(m_undoStack->redoText()) : tr("Redo"));
+    m_undoAction->setToolTip(tr("%1 (Ctrl+Z)").arg(m_undoAction->text()));
+    m_redoAction->setToolTip(tr("%1 (Ctrl+Y)").arg(m_redoAction->text()));
+    m_deleteAction->setEnabled(!m_scene->selectedItems().isEmpty());
+
+    const QList<VisioNodeItem*> nodes = m_scene->selectedNodes();
+    const bool anyEdge = !m_scene->selectedEdges().isEmpty();
+    const bool anything = !nodes.isEmpty() || anyEdge;
+    const int targets = int(arrangeTargets().size());
+    for (QAction* a : std::as_const(m_needsSelection))
+        a->setEnabled(anything);
+    for (QWidget* w : std::as_const(m_needsSelectionWidgets))
+        w->setEnabled(anything);
+    for (QAction* a : std::as_const(m_needsConnector))
+        a->setEnabled(anyEdge);
+    for (QWidget* w : std::as_const(m_needsConnectorWidgets))
+        w->setEnabled(anyEdge);
+    for (QAction* a : std::as_const(m_needsTwo))
+        a->setEnabled(targets >= 2);
+    for (QAction* a : std::as_const(m_needsThree))
+        a->setEnabled(targets >= 3);
+    syncFontControls();
+}
+
+// Ribbon font controls show the first selected object's font; B / I / U are
+// checked only when every selected object has that style.
+void MainWindow::syncFontControls()
+{
+    QList<QJsonObject> all;
+    for (VisioNodeItem* n : m_scene->selectedNodes())
+        all.append(n->properties());
+    for (VisioEdgeItem* e : m_scene->selectedEdges())
+        all.append(e->properties());
+    auto allHave = [&all](const char* key) {
+        if (all.isEmpty())
+            return false;
+        for (const QJsonObject& o : std::as_const(all))
+            if (!o.value(QLatin1String(key)).toBool(false))
+                return false;
+        return true;
+    };
+    m_boldAction->setChecked(allHave("bold"));
+    m_italicAction->setChecked(allHave("italic"));
+    m_underlineAction->setChecked(allHave("underline"));
+
+    const QFont f = fontFromProperties(all.isEmpty() ? QJsonObject() : all.first(), font());
+    const QSignalBlocker b1(m_fontFamily);
+    const QSignalBlocker b2(m_fontSize);
+    m_fontFamily->setCurrentFont(f);
+    m_fontSize->setEditText(QString::number(f.pointSizeF() > 0 ? f.pointSizeF() : 9.0));
+}
+
+QJsonObject MainWindow::firstSelectedProperties(ApplyTo to) const
+{
+    if (to != ApplyTo::Connectors) {
+        const QList<VisioNodeItem*> nodes = m_scene->selectedNodes();
+        if (!nodes.isEmpty())
+            return nodes.first()->properties();
+    }
+    if (to != ApplyTo::Shapes) {
+        const QList<VisioEdgeItem*> edges = m_scene->selectedEdges();
+        if (!edges.isEmpty())
+            return edges.first()->properties();
+    }
+    return {};
+}
+
+void MainWindow::showFontDialog()
+{
+    if (m_scene->selectedNodes().isEmpty() && m_scene->selectedEdges().isEmpty())
+        return;
+    FontDialog dlg(firstSelectedProperties(ApplyTo::Both), this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const QJsonObject changes = dlg.changes();
+    if (!changes.isEmpty()) // the selection is re-read after the modal dialog
+        applyToSelection(changes, tr("Font"));
+}
+
+void MainWindow::showConnectorDialog()
+{
+    if (m_scene->selectedEdges().isEmpty())
+        return;
+    ConnectorDialog dlg(firstSelectedProperties(ApplyTo::Connectors), this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const QJsonObject changes = dlg.changes();
+    if (!changes.isEmpty())
+        applyToSelection(changes, tr("Connector Properties"), ApplyTo::Connectors);
+}
+
+void MainWindow::setTool(Tool tool)
+{
+    m_scene->setConnectorTool(tool == Tool::Connector);
+    // Move pans the page with the hand cursor; items ignore the mouse meanwhile.
+    m_view->setInteractive(tool != Tool::Move);
+    m_view->setDragMode(tool == Tool::Move ? QGraphicsView::ScrollHandDrag : QGraphicsView::RubberBandDrag);
+    QAction* act = tool == Tool::Move ? m_moveAction : (tool == Tool::Connector ? m_connectorAction : m_pointerAction);
+    act->setChecked(true);
+}
+
+void MainWindow::showFind()
+{
+    m_findDock->show();
+    m_findDock->raise();
+    m_findPane->focusSearch();
+}
+
+void MainWindow::selectObjects(const QStringList& ids, bool scrollTo)
+{
+    QList<QGraphicsItem*> items;
+    for (const QString& id : ids) {
+        if (VisioNodeItem* n = m_scene->node(id))
+            items.append(n);
+        else if (VisioEdgeItem* e = m_scene->edge(id))
+            items.append(e);
+    }
+    if (items.isEmpty())
+        return;
+    if (m_moveAction->isChecked())
+        setTool(Tool::Pointer); // selected objects are meant to be edited
+    m_scene->clearSelection();
+    for (QGraphicsItem* it : std::as_const(items))
+        it->setSelected(true);
+    if (scrollTo) {
+        QRectF bounds;
+        for (QGraphicsItem* it : std::as_const(items))
+            if (it->isVisible())
+                bounds = bounds.united(it->sceneBoundingRect());
+        if (!bounds.isEmpty())
+            m_view->ensureVisible(bounds, 40, 40);
+    }
+}
+
+void MainWindow::editFoundObject(const QString& id, const QString& field)
+{
+    selectObjects({id}, true);
+    const SearchMatch match{field, QString()};
+    const bool fontField = fontPropertyKeys().contains(field);
+    if (VisioNodeItem* n = m_scene->node(id)) {
+        if (match.isName()) {
+            renameObject(id);
+        } else if (fontField) {
+            showFontDialog();
+        } else if (const QString key = match.shapeDataKey(); !key.isEmpty()) {
+            const QJsonValue v = n->properties().value(QStringLiteral("data")).toObject().value(key);
+            if (v.isString() || v.isDouble())
+                editShapeDataValue(id, key); // one value
+            else
+                editShapeDataTable(id); // booleans / nested values
+        } else {
+            editShapeDataTable(id);
+        }
+    } else if (m_scene->edge(id)) {
+        if (match.isName() || field == QLatin1String("label"))
+            editConnectorLabel(id);
+        else if (fontField)
+            showFontDialog();
+        else
+            showConnectorDialog();
+    }
+}
+
+void MainWindow::editConnectorLabel(const QString& edgeId)
+{
+    VisioEdgeItem* e = m_scene->edge(edgeId);
+    if (!e)
+        return;
+    const QString oldLabel = e->properties().value(QStringLiteral("label")).toString();
+    bool ok = false;
+    const QString newLabel =
+        QInputDialog::getText(this, tr("Connector Text"), tr("Text:"), QLineEdit::Normal, oldLabel, &ok).trimmed();
+    if (!ok || newLabel == oldLabel || !m_scene->edge(edgeId))
+        return;
+    m_coordinator->submit(std::make_unique<PropertyCommand>(
+        m_scene, edgeId, QJsonObject{{QStringLiteral("label"), oldLabel}},
+        QJsonObject{{QStringLiteral("label"), newLabel}}, tr("Edit Text")));
+}
+
+// ---------------------------------------------------------------------------
+// Ribbon: format / arrange the selection. Each is one MultiPropertyCommand,
+// which locks all ids (sorted) and checks versions before applying.
+// ---------------------------------------------------------------------------
+
+QList<VisioNodeItem*> MainWindow::arrangeTargets() const
+{
+    const QList<VisioNodeItem*> selected = m_scene->selectedNodes();
+    QList<VisioNodeItem*> out;
+    for (VisioNodeItem* n : selected) {
+        bool insideSelected = false;
+        for (VisioNodeItem* other : selected)
+            insideSelected = insideSelected || (other != n && other->isAncestorOf(n));
+        if (!insideSelected) // moving the container already moves its children
+            out.append(n);
+    }
+    return out;
+}
+
+void MainWindow::applyToSelection(const QJsonObject& props, const QString& text, ApplyTo to)
+{
+    QVector<QPair<QString, QJsonObject>> targets; // id -> current properties
+    if (to != ApplyTo::Connectors)
+        for (VisioNodeItem* n : m_scene->selectedNodes())
+            targets.append({n->id(), n->properties()});
+    if (to != ApplyTo::Shapes)
+        for (VisioEdgeItem* e : m_scene->selectedEdges())
+            targets.append({e->id(), e->properties()});
+
+    QVector<MultiPropertyCommand::Change> changes;
+    for (const auto& [id, current] : std::as_const(targets)) {
+        QJsonObject before;
+        QJsonObject after;
+        for (auto it = props.begin(); it != props.end(); ++it) {
+            if (current.value(it.key()) == it.value())
+                continue;
+            // A key the shape never had is restored as null (= default look) on undo.
+            before.insert(it.key(), current.contains(it.key()) ? current.value(it.key()) : QJsonValue());
+            after.insert(it.key(), it.value());
+        }
+        if (!after.isEmpty())
+            changes.append({id, before, after});
+    }
+    if (changes.isEmpty()) {
+        updateActions(); // resync checkable buttons / font combos
+        return;
+    }
+    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, text));
+}
+
+void MainWindow::pickSelectionColor(const char* key, const QString& title)
+{
+    const QJsonObject first = firstSelectedProperties(ApplyTo::Both);
+    if (first.isEmpty())
+        return;
+    const QColor initial = QColor::fromString(first.value(QLatin1String(key)).toString());
+    const QColor c = QColorDialog::getColor(initial.isValid() ? initial : QColor(Qt::white), this, title);
+    if (c.isValid()) // the selection is re-read after the modal dialog
+        applyToSelection(QJsonObject{{QLatin1String(key), c.name()}}, title);
+}
+
+void MainWindow::moveByDeltas(const QList<VisioNodeItem*>& nodes, const std::vector<core::Point>& deltas,
+                              const QString& text)
+{
+    QVector<MultiPropertyCommand::Change> changes;
+    for (int i = 0; i < nodes.size() && size_t(i) < deltas.size(); ++i) {
+        const core::Point d = deltas[size_t(i)];
+        if (core::nearlyEqual(d.x, 0.0) && core::nearlyEqual(d.y, 0.0))
+            continue;
+        // x / y are container-relative, but a translation is the same in both spaces.
+        const QJsonObject p = nodes[i]->properties();
+        const double x = p.value(QStringLiteral("x")).toDouble();
+        const double y = p.value(QStringLiteral("y")).toDouble();
+        changes.append({nodes[i]->id(), QJsonObject{{QStringLiteral("x"), x}, {QStringLiteral("y"), y}},
+                        QJsonObject{{QStringLiteral("x"), x + d.x}, {QStringLiteral("y"), y + d.y}}});
+    }
+    if (!changes.isEmpty())
+        m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, text));
+}
+
+void MainWindow::alignSelection(core::Align how)
+{
+    const QList<VisioNodeItem*> nodes = arrangeTargets();
+    if (nodes.size() < 2)
+        return;
+    std::vector<core::Rect> rects;
+    for (VisioNodeItem* n : nodes)
+        rects.push_back(toCore(n->bodySceneRect()));
+    moveByDeltas(nodes, core::alignDeltas(rects, how), tr("Align Shapes"));
+}
+
+void MainWindow::distributeSelection(core::Distribute how)
+{
+    const QList<VisioNodeItem*> nodes = arrangeTargets();
+    if (nodes.size() < 3)
+        return;
+    std::vector<core::Rect> rects;
+    for (VisioNodeItem* n : nodes)
+        rects.push_back(toCore(n->bodySceneRect()));
+    moveByDeltas(nodes, core::distributeDeltas(rects, how), tr("Distribute Shapes"));
+}
+
+void MainWindow::reorderSelection(bool toFront)
+{
+    const QList<VisioNodeItem*> selected = m_scene->selectedNodes();
+    if (selected.isEmpty())
+        return;
+    auto zOf = [](const VisioNodeItem* n) { return n->properties().value(QStringLiteral("z_index")).toDouble(0.0); };
+    // New z just beyond every other shape's, keeping the selection's own relative order.
+    double extreme = 0.0;
+    const QList<QGraphicsItem*> all = m_scene->items();
+    for (QGraphicsItem* it : all) {
+        if (it->type() != VisioNodeItem::Type || it->isSelected())
+            continue;
+        const double z = zOf(static_cast<VisioNodeItem*>(it));
+        extreme = toFront ? qMax(extreme, z) : qMin(extreme, z);
+    }
+    QList<VisioNodeItem*> ordered = selected;
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [&zOf](const VisioNodeItem* a, const VisioNodeItem* b) { return zOf(a) < zOf(b); });
+    QVector<MultiPropertyCommand::Change> changes;
+    for (int i = 0; i < ordered.size(); ++i) {
+        const double z = toFront ? extreme + 1 + i : extreme - ordered.size() + i;
+        if (qFuzzyCompare(z + 1.0, zOf(ordered[i]) + 1.0))
+            continue;
+        changes.append({ordered[i]->id(), QJsonObject{{QStringLiteral("z_index"), zOf(ordered[i])}},
+                        QJsonObject{{QStringLiteral("z_index"), z}}});
+    }
+    if (!changes.isEmpty())
+        m_coordinator->submit(std::make_unique<MultiPropertyCommand>(
+            m_scene, changes, toFront ? tr("Bring to Front") : tr("Send to Back")));
+}
+
+// ---------------------------------------------------------------------------
+// Creation
+// ---------------------------------------------------------------------------
+
+void MainWindow::onStencilDropped(const QJsonObject& item, const QPointF& scenePos)
+{
+    const QString shape = item.value(QStringLiteral("shape")).toString(QStringLiteral("rectangle"));
+    const bool isContainer = shape == QLatin1String("container");
+    const QSizeF fallback = VisioNodeItem::defaultSize(shape);
+    const double w = item.value(QStringLiteral("width")).toDouble(0.0);
+    const double h = item.value(QStringLiteral("height")).toDouble(0.0);
+    const QSizeF size(w > 0.0 ? w : fallback.width(), h > 0.0 ? h : fallback.height());
+    QString label = item.value(QStringLiteral("name")).toString().trimmed();
+    if (label.isEmpty())
+        label = displayName(shape);
+    QPointF topLeft = scenePos - QPointF(size.width() / 2.0, size.height() / 2.0);
+
+    ObjectRecord rec;
+    rec.id = newUuid();
+    rec.objectType = isContainer ? kTypeContainer : kTypeNode;
+    if (!isContainer) {
+        if (VisioNodeItem* container = m_scene->containerAt(scenePos)) {
+            rec.parentId = container->id();
+            topLeft -= container->scenePos(); // child coordinates are container-relative
+        }
+    }
+    topLeft = QPointF(core::snapToGrid(topLeft.x(), VisioScene::kGridSize),
+                      core::snapToGrid(topLeft.y(), VisioScene::kGridSize));
+    rec.properties = QJsonObject{{QStringLiteral("x"), topLeft.x()},
+                                 {QStringLiteral("y"), topLeft.y()},
+                                 {QStringLiteral("width"), size.width()},
+                                 {QStringLiteral("height"), size.height()},
+                                 {QStringLiteral("label"), label},
+                                 {QStringLiteral("shape"), shape}};
+    // Default style keys (fill, line_color, ...) are flat node properties.
+    const QJsonObject style = item.value(QStringLiteral("style")).toObject();
+    for (auto it = style.begin(); it != style.end(); ++it)
+        rec.properties.insert(it.key(), it.value());
+    // The item's custom properties become the shape's Shape Data.
+    const QJsonObject shapeData = item.value(QStringLiteral("properties")).toObject();
+    if (!shapeData.isEmpty())
+        rec.properties.insert(QStringLiteral("data"), shapeData);
+    m_coordinator->submit(std::make_unique<CreateObjectsCommand>(m_scene, QVector<ObjectRecord>{rec},
+                                                                 tr("Add %1").arg(label)));
+}
+
+void MainWindow::onConnectionRequested(const QString& sourceId, const QString& sourcePort, const QString& targetId,
+                                       const QString& targetPort)
+{
+    ObjectRecord rec;
+    rec.id = newUuid();
+    rec.objectType = kTypeEdge;
+    rec.properties = QJsonObject{{QStringLiteral("waypoints"), QJsonArray()},
+                                 {QStringLiteral("style"), QStringLiteral("orthogonal")}};
+    rec.endpoints.sourceNodeId = sourceId;
+    rec.endpoints.targetNodeId = targetId;
+    rec.endpoints.sourcePort = sourcePort;
+    rec.endpoints.targetPort = targetPort;
+    m_coordinator->submit(
+        std::make_unique<CreateObjectsCommand>(m_scene, QVector<ObjectRecord>{rec}, tr("Connect")));
+}
+
+void MainWindow::onMoveCommitted(const QString& id, const QPointF& from, const QPointF& to, int version)
+{
+    m_coordinator->submit(std::make_unique<MoveNodeCommand>(m_scene, id, from, to, version));
+}
+
+// ---------------------------------------------------------------------------
+// Editing
+// ---------------------------------------------------------------------------
+
+void MainWindow::deleteSelection()
+{
+    QStringList ids;
+    const QList<QGraphicsItem*> selected = m_scene->selectedItems();
+    for (QGraphicsItem* it : selected) {
+        if (it->type() == VisioNodeItem::Type)
+            ids.append(static_cast<VisioNodeItem*>(it)->id());
+        else if (it->type() == VisioEdgeItem::Type)
+            ids.append(static_cast<VisioEdgeItem*>(it)->id());
+    }
+    if (ids.isEmpty())
+        return;
+    auto cmd = std::make_unique<DeleteObjectsCommand>(m_scene, ids, tr("Delete"));
+    if (!cmd->isValid())
+        return;
+    m_coordinator->submit(std::move(cmd));
+}
+
+void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
+{
+    QMenu menu(this);
+    QAction* renameAct = nullptr;
+    QAction* collapseAct = nullptr;
+    QAction* resetAct = nullptr;
+    QAction* freezeAct = nullptr;
+    QAction* editDataAct = nullptr;
+    QAction* fontAct = nullptr;
+    QAction* connPropsAct = nullptr;
+    QAction* connTextAct = nullptr;
+    QHash<QAction*, QString> dataValueActs; // action -> property key
+
+    // Like Visio, right-clicking an unselected object makes it the selection,
+    // so Font... / Connector Properties... act on what the user clicked.
+    QGraphicsItem* clicked = nullptr;
+    if (VisioNodeItem* n = m_scene->node(objectId))
+        clicked = n;
+    else if (VisioEdgeItem* e = m_scene->edge(objectId))
+        clicked = e;
+    if (clicked && !clicked->isSelected()) {
+        m_scene->clearSelection();
+        clicked->setSelected(true);
+    }
+
+    if (VisioNodeItem* n = m_scene->node(objectId)) {
+        renameAct = menu.addAction(tr("Rename..."));
+        if (n->isContainer())
+            collapseAct = menu.addAction(n->isCollapsed() ? tr("Expand") : tr("Collapse"));
+
+        QMenu* dataMenu = menu.addMenu(tr("Shape Data"));
+        const QJsonObject shapeData = n->properties().value(QStringLiteral("data")).toObject();
+        for (auto it = shapeData.begin(); it != shapeData.end(); ++it) {
+            QAction* a = nullptr;
+            if (it.value().isBool()) {
+                a = dataMenu->addAction(it.key());
+                a->setCheckable(true);
+                a->setChecked(it.value().toBool());
+            } else {
+                QString shown = it.value().isDouble() ? QString::number(it.value().toDouble())
+                                                      : it.value().toVariant().toString();
+                if (shown.size() > 40)
+                    shown = shown.left(37) + QStringLiteral("...");
+                a = dataMenu->addAction(tr("%1: %2...").arg(it.key(), shown));
+            }
+            dataValueActs.insert(a, it.key());
+        }
+        if (shapeData.isEmpty())
+            dataMenu->addAction(tr("(no properties)"))->setEnabled(false);
+        dataMenu->addSeparator();
+        editDataAct = dataMenu->addAction(tr("Edit All..."));
+        fontAct = menu.addAction(visioIcon(QStringLiteral("text")), tr("Font..."));
+    } else if (VisioEdgeItem* e = m_scene->edge(objectId)) {
+        connTextAct = menu.addAction(tr("Edit Text..."));
+        fontAct = menu.addAction(visioIcon(QStringLiteral("text")), tr("Font..."));
+        connPropsAct = menu.addAction(visioIcon(QStringLiteral("connect")), tr("Connector Properties..."));
+        menu.addSeparator();
+        resetAct = menu.addAction(tr("Reset Routing"));
+        resetAct->setEnabled(e->hasManualWaypoints());
+        freezeAct = menu.addAction(tr("Freeze Route as Waypoints"));
+        freezeAct->setEnabled(!e->hasManualWaypoints());
+    } else {
+        return;
+    }
+    menu.addSeparator();
+    QAction* deleteAct = menu.addAction(tr("Delete"));
+
+    QAction* chosen = menu.exec(globalPos); // nested loop: re-resolve ids afterwards
+    if (!chosen || !m_scene->containsObject(objectId))
+        return;
+    if (chosen == renameAct) {
+        renameObject(objectId);
+    } else if (dataValueActs.contains(chosen)) {
+        if (chosen->isCheckable())
+            setShapeDataBool(objectId, dataValueActs.value(chosen), chosen->isChecked());
+        else
+            editShapeDataValue(objectId, dataValueActs.value(chosen));
+    } else if (chosen == editDataAct) {
+        editShapeDataTable(objectId);
+    } else if (chosen == fontAct) {
+        showFontDialog();
+    } else if (chosen == connPropsAct) {
+        showConnectorDialog();
+    } else if (chosen == connTextAct) {
+        editConnectorLabel(objectId);
+    } else if (chosen == collapseAct) {
+        toggleCollapse(objectId);
+    } else if (chosen == resetAct) {
+        resetRouting(objectId);
+    } else if (chosen == freezeAct) {
+        freezeRouting(objectId);
+    } else if (chosen == deleteAct) {
+        auto cmd = std::make_unique<DeleteObjectsCommand>(m_scene, QStringList{objectId}, tr("Delete"));
+        if (cmd->isValid())
+            m_coordinator->submit(std::move(cmd));
+    }
+}
+
+void MainWindow::onObjectDoubleClicked(const QString& objectId)
+{
+    if (VisioNodeItem* n = m_scene->node(objectId)) {
+        if (n->isContainer())
+            toggleCollapse(objectId);
+        else
+            renameObject(objectId);
+    } else if (m_scene->edge(objectId)) {
+        editConnectorLabel(objectId);
+    }
+}
+
+void MainWindow::renameObject(const QString& id)
+{
+    VisioNodeItem* n = m_scene->node(id);
+    if (!n)
+        return;
+    const QString oldLabel = n->properties().value(QStringLiteral("label")).toString();
+    bool ok = false;
+    const QString newLabel =
+        QInputDialog::getText(this, tr("Rename"), tr("Label:"), QLineEdit::Normal, oldLabel, &ok).trimmed();
+    if (!ok || newLabel == oldLabel || !m_scene->node(id)) // node may have been deleted meanwhile
+        return;
+    m_coordinator->submit(std::make_unique<PropertyCommand>(
+        m_scene, id, QJsonObject{{QStringLiteral("label"), oldLabel}},
+        QJsonObject{{QStringLiteral("label"), newLabel}}, tr("Rename")));
+}
+
+void MainWindow::submitShapeData(const QString& id, const QJsonObject& newData, const QString& text)
+{
+    VisioNodeItem* n = m_scene->node(id); // may have been deleted while a dialog was open
+    if (!n)
+        return;
+    const QJsonObject before = n->properties().value(QStringLiteral("data")).toObject();
+    if (before == newData)
+        return;
+    // Properties merge shallowly (client applyProperties and server `properties || delta`),
+    // so the whole "data" object is the delta. Always send an object, never null: the
+    // server's || would store a JSON null while the client would drop the key.
+    const QJsonObject& after = newData;
+    m_coordinator->submit(std::make_unique<PropertyCommand>(m_scene, id, QJsonObject{{QStringLiteral("data"), before}},
+                                                            QJsonObject{{QStringLiteral("data"), after}}, text));
+}
+
+void MainWindow::setShapeDataBool(const QString& id, const QString& key, bool value)
+{
+    VisioNodeItem* n = m_scene->node(id);
+    if (!n)
+        return;
+    QJsonObject shapeData = n->properties().value(QStringLiteral("data")).toObject();
+    shapeData.insert(key, value);
+    submitShapeData(id, shapeData, tr("Set %1").arg(key));
+}
+
+void MainWindow::editShapeDataValue(const QString& id, const QString& key)
+{
+    VisioNodeItem* n = m_scene->node(id);
+    if (!n)
+        return;
+    const QJsonValue oldValue = n->properties().value(QStringLiteral("data")).toObject().value(key);
+    bool ok = false;
+    QJsonValue newValue;
+    if (oldValue.isDouble()) {
+        const double v = QInputDialog::getDouble(this, tr("Shape Data"), tr("%1:").arg(key), oldValue.toDouble(),
+                                                 -1e12, 1e12, 6, &ok);
+        newValue = v;
+    } else {
+        const QString v = QInputDialog::getText(this, tr("Shape Data"), tr("%1:").arg(key), QLineEdit::Normal,
+                                                oldValue.toVariant().toString(), &ok);
+        newValue = v;
+    }
+    if (!ok || newValue == oldValue)
+        return;
+    n = m_scene->node(id); // re-resolve after the modal dialog
+    if (!n)
+        return;
+    QJsonObject shapeData = n->properties().value(QStringLiteral("data")).toObject();
+    shapeData.insert(key, newValue);
+    submitShapeData(id, shapeData, tr("Set %1").arg(key));
+}
+
+void MainWindow::editShapeDataTable(const QString& id)
+{
+    VisioNodeItem* n = m_scene->node(id);
+    if (!n)
+        return;
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Shape Data - %1").arg(n->properties().value(QStringLiteral("label")).toString()));
+    auto* layout = new QVBoxLayout(&dlg);
+    auto* table = new PropertyTable(&dlg);
+    table->setProperties(n->properties().value(QStringLiteral("data")).toObject());
+    layout->addWidget(table);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    layout->addWidget(buttons);
+    dlg.resize(460, 320);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    submitShapeData(id, table->properties(), tr("Edit Shape Data"));
+}
+
+void MainWindow::toggleCollapse(const QString& id)
+{
+    VisioNodeItem* n = m_scene->node(id);
+    if (!n || !n->isContainer())
+        return;
+    const bool collapsed = n->isCollapsed();
+    m_coordinator->submit(std::make_unique<PropertyCommand>(
+        m_scene, id, QJsonObject{{QStringLiteral("collapsed"), collapsed}},
+        QJsonObject{{QStringLiteral("collapsed"), !collapsed}}, collapsed ? tr("Expand") : tr("Collapse")));
+}
+
+void MainWindow::resetRouting(const QString& edgeId)
+{
+    VisioEdgeItem* e = m_scene->edge(edgeId);
+    if (!e)
+        return;
+    m_coordinator->submit(std::make_unique<PropertyCommand>(
+        m_scene, edgeId, QJsonObject{{QStringLiteral("waypoints"), e->properties().value(QStringLiteral("waypoints"))}},
+        QJsonObject{{QStringLiteral("waypoints"), QJsonArray()}}, tr("Reset Routing")));
+}
+
+void MainWindow::freezeRouting(const QString& edgeId)
+{
+    VisioEdgeItem* e = m_scene->edge(edgeId);
+    if (!e)
+        return;
+    const QPolygonF interior = e->currentInteriorPoints();
+    if (interior.isEmpty())
+        return;
+    m_coordinator->submit(std::make_unique<PropertyCommand>(
+        m_scene, edgeId, QJsonObject{{QStringLiteral("waypoints"), e->properties().value(QStringLiteral("waypoints"))}},
+        QJsonObject{{QStringLiteral("waypoints"), VisioEdgeItem::waypointsToJson(interior)}},
+        tr("Freeze Routing")));
+}
+
+} // namespace visio

@@ -1,0 +1,191 @@
+#pragma once
+// QGraphicsScene that mirrors the server graph:
+//  - 20px grid background, smart guides in drawForeground (1px dashed #EC4899)
+//  - applies INIT_GRAPH / OBJECT_* events (idempotently, version-gated)
+//  - owns all node/edge items (Qt scene ownership) and re-routes edges
+//  - runs the node drag protocol: LOCK -> throttled UPDATE -> final UPDATE -> UNLOCK
+//  - connector creation by dragging from a magnetic port
+
+#include "core/Geometry.h"
+#include "model/GraphTypes.h"
+
+#include <QGraphicsScene>
+#include <QHash>
+#include <QLineF>
+#include <QPointer>
+#include <QPolygonF>
+#include <QStringList>
+#include <QVector>
+
+#include <optional>
+#include <vector>
+
+class QGraphicsPathItem;
+class QTimer;
+
+namespace visio {
+
+class SyncClient;
+class VisioNodeItem;
+class VisioEdgeItem;
+
+class VisioScene : public QGraphicsScene {
+    Q_OBJECT
+public:
+    static constexpr qreal kGridSize = 20.0;
+    static constexpr int kUpdateThrottleMs = 50;   // CLAUDE.md rule 4
+    static constexpr int kLockHeartbeatMs = 10000; // < 30s server TTL
+    static constexpr qreal kMagnetRadius = 24.0;
+
+    VisioScene(SyncClient* sync, QObject* parent = nullptr);
+    ~VisioScene() override;
+
+    SyncClient* sync() const { return m_sync; }
+    QString localUser() const;
+
+    // ---- model lookup ----
+    VisioNodeItem* node(const QString& id) const { return m_nodes.value(id, nullptr); }
+    VisioEdgeItem* edge(const QString& id) const { return m_edges.value(id, nullptr); }
+    bool containsObject(const QString& id) const { return m_nodes.contains(id) || m_edges.contains(id); }
+    QList<VisioNodeItem*> allNodes() const { return m_nodes.values(); }
+    QList<VisioEdgeItem*> allEdges() const { return m_edges.values(); }
+    int knownVersion(const QString& id) const; // 0 if unknown
+    // Highest version of `id` written by another user (or of unknown origin, e.g.
+    // the INIT_GRAPH snapshot); 0 if every write we saw was our own. Undo/redo of
+    // a command that produced version v is safe iff lastForeignVersion(id) <= v.
+    int lastForeignVersion(const QString& id) const { return m_foreignVersion.value(id, 0); }
+    QStringList descendantIds(const QString& id) const;
+    QList<VisioEdgeItem*> edgesAttachedTo(const QString& nodeId) const;
+    // Server DELETE closure: ids + container descendants + attached edges (sorted).
+    QStringList deleteClosure(const QStringList& ids) const;
+    // Snapshot for undo (parents before children, nodes before edges).
+    QVector<ObjectRecord> snapshotObjects(const QStringList& ids) const;
+    std::optional<ObjectRecord> snapshotObject(const QString& id) const;
+    QJsonObject currentProperties(const QString& id) const;
+    VisioNodeItem* containerAt(const QPointF& scenePos) const;
+
+    // ---- local application (idempotent; used by server events and undo commands) ----
+    void ensureObject(const ObjectRecord& record);
+    void removeObjectsLocal(const QStringList& ids);
+    void applyPropertiesLocal(const QString& id, const QJsonObject& props, int version = 0);
+
+    // ---- lock bookkeeping ----
+    void markLocalLocks(const QStringList& ids);
+    void unlockObjects(const QStringList& ids); // clears local flags + sends UNLOCK
+
+    // ---- smart guides ----
+    void setGuideLines(const QVector<QLineF>& lines);
+    void clearGuideLines();
+    const QVector<QLineF>& guideLines() const { return m_guides; }
+
+    // ---- Find pane: hits are outlined in drawForeground (ids that vanish are skipped) ----
+    void setSearchHits(const QStringList& ids);
+    void repaintViews(); // full repaint of every attached view
+    const QStringList& searchHits() const { return m_searchHits; }
+    QRectF visibleSceneRect() const;
+    std::vector<core::Rect> guideCandidates(const VisioNodeItem* moving) const;
+
+    // ---- drag protocol (called by VisioNodeItem) ----
+    void requestDragLock(VisioNodeItem* node);
+    void sendLiveGeometry(VisioNodeItem* node);
+    void commitNodeDrag(VisioNodeItem* node, const QPointF& fromPos, bool moved, const QStringList& lockIds);
+    bool hasActiveInteraction() const;
+
+    // ---- connector creation (called by VisioNodeItem) ----
+    void beginConnection(VisioNodeItem* source, core::PortSide side);
+    void updateConnection(const QPointF& scenePos);
+    void finishConnection(const QPointF& scenePos);
+    bool isConnecting() const { return !m_connectSourceId.isEmpty(); }
+    bool isHighlightedPort(const VisioNodeItem* node, core::PortSide side) const;
+
+    // ---- routing ----
+    void nodeGeometryChanged(VisioNodeItem* node);
+    void rerouteEdge(VisioEdgeItem* edge);
+    void rerouteAll();
+    void scheduleFullReroute();
+    VisioNodeItem* effectiveEndpoint(const QString& nodeId) const;
+
+    void showStatus(const QString& message, int timeoutMs = 4000) { emit statusMessage(message, timeoutMs); }
+
+    // ---- View options (ribbon "View" tab) ----
+    bool showGrid() const { return m_showGrid; }
+    bool snapToGrid() const { return m_snapToGrid; }
+    bool smartGuides() const { return m_smartGuides; }
+    bool connectorTool() const { return m_connectorTool; }
+    void setShowGrid(bool on);
+    void setSnapToGrid(bool on) { m_snapToGrid = on; }
+    void setSmartGuides(bool on) { m_smartGuides = on; }
+    void setConnectorTool(bool on) { m_connectorTool = on; }
+
+    // Selection helpers.
+    QList<VisioNodeItem*> selectedNodes() const;
+    QList<VisioEdgeItem*> selectedEdges() const;
+
+public slots:
+    void loadSnapshot(const QJsonArray& objects, const QJsonArray& edges);
+    void onObjectCreated(const QJsonObject& object, const QJsonObject& edge, const QString& createdBy);
+    void onObjectsDeleted(const QStringList& ids, const QString& deletedBy);
+    void onObjectUpdated(const QString& id, const QJsonObject& props, int version, const QString& updatedBy);
+    void onObjectsLocked(const QStringList& ids, const QString& lockedBy);
+    void onObjectsUnlocked(const QStringList& ids);
+    void onConflict(const QString& id, int currentVersion, const QJsonObject& currentProperties);
+
+signals:
+    void statusMessage(const QString& message, int timeoutMs);
+    // A drag finished and the server confirmed the final UPDATE at `version`.
+    void moveCommitted(const QString& id, const QPointF& from, const QPointF& to, int version);
+    void connectionRequested(const QString& sourceId, const QString& sourcePort, const QString& targetId,
+                             const QString& targetPort);
+    void graphReset();
+    // Properties of `id` changed (local apply or remote update) -> refresh panels.
+    void objectChanged(const QString& id);
+    // Objects were created or removed -> refresh panels that list objects.
+    // (Use these instead of QGraphicsScene::changed: connecting to that signal
+    // switches Qt to a compatibility repaint path that does not repaint a moved
+    // item's children at their old position, leaving lock-badge trails.)
+    void objectsChanged();
+
+protected:
+    void drawBackground(QPainter* painter, const QRectF& rect) override;
+    void drawForeground(QPainter* painter, const QRectF& rect) override;
+
+private:
+    void clearGraph();
+    void reparentPending();
+    void attachToParent(VisioNodeItem* node, const QString& parentId);
+    void setLockState(const QString& id, const QString& lockedBy, bool local);
+    void heartbeatLocks();
+    QVector<VisioNodeItem*> nodesDeepestFirst(const QStringList& ids) const;
+    bool findMagneticPort(const QPointF& scenePos, VisioNodeItem** node, core::PortSide* side) const;
+    QPolygonF computeRoute(VisioNodeItem* source, core::PortSide sourceSide, VisioNodeItem* target,
+                           core::PortSide targetSide) const;
+    void cancelConnection();
+    int depthOf(const QString& nodeId) const;
+
+    SyncClient* m_sync = nullptr; // not owned (sibling child of MainWindow)
+    bool m_destroying = false;
+    bool m_showGrid = true;
+    bool m_snapToGrid = true;
+    bool m_smartGuides = true;
+    bool m_connectorTool = false;
+    QHash<QString, VisioNodeItem*> m_nodes;
+    QHash<QString, VisioEdgeItem*> m_edges;
+    QHash<QString, QString> m_pendingParent; // child id -> parent id not yet known
+    QVector<QLineF> m_guides;
+    QStringList m_searchHits;
+    QHash<QString, int> m_foreignVersion; // see lastForeignVersion()
+
+    // Drag bookkeeping for lock heartbeats.
+    QHash<QString, QStringList> m_dragLocks; // node id -> locked ids
+    QTimer* m_heartbeat = nullptr;            // child of this
+    QTimer* m_rerouteTimer = nullptr;         // child of this
+
+    // Connector creation state.
+    QString m_connectSourceId;
+    core::PortSide m_connectSide = core::PortSide::East;
+    QString m_hoverTargetId;
+    core::PortSide m_hoverTargetSide = core::PortSide::West;
+    QGraphicsPathItem* m_preview = nullptr; // owned by the scene while connecting
+};
+
+} // namespace visio

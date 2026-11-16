@@ -1,0 +1,821 @@
+"""Real-time collaborative graph backend (FastAPI + asyncpg).
+
+Implements the WebSocket protocol defined in ``.claude/skills/sync-protocol/SKILL.md``.
+
+Concurrency rules enforced here:
+* Every multi-row lock is taken inside ``async with conn.transaction()`` with
+  ``SELECT ... FOR UPDATE`` over an id list that is sorted lexicographically
+  (canonical lowercase UUID strings; this is identical to PostgreSQL's ``uuid``
+  ordering, so ``ORDER BY id`` locks rows in the same order).
+* Lock checks use ``clock_timestamp()`` (not ``now()``, which is frozen at the
+  start of the transaction and would be stale after waiting on a row lock).
+* Broadcasts are emitted only after the transaction has committed.
+"""
+
+import asyncio
+import contextlib
+import datetime as dt
+import json
+import logging
+import os
+import uuid
+from collections.abc import AsyncIterator, Iterable, Sequence
+from typing import Annotated, Any, Literal, Union
+
+import asyncpg
+from fastapi import FastAPI, WebSocket
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
+from starlette.websockets import WebSocketState
+
+import library
+from library import CategoryIn, ItemIn, LibraryError
+
+logger = logging.getLogger("visio.backend")
+
+DEFAULT_DATABASE_URL = "postgresql://visio_user:visio_password@localhost:5432/visio_graph"
+
+# Read at call time (module globals) so tests can monkeypatch them.
+LOCK_TTL_SECONDS: float = float(os.environ.get("LOCK_TTL_SECONDS", "30"))
+SWEEP_INTERVAL_SECONDS: float = float(os.environ.get("LOCK_SWEEP_INTERVAL_SECONDS", "5"))
+# Postgres lock_timeout guard so a pathological wait can never hang a handler forever.
+DB_LOCK_TIMEOUT_MS: int = int(os.environ.get("DB_LOCK_TIMEOUT_MS", "5000"))
+MAX_IDS_PER_MESSAGE = 1000
+MAX_USER_ID_LEN = 64  # graph_objects.locked_by is VARCHAR(64)
+CLOSURE_RETRIES = 3
+OUTBOUND_QUEUE_MAX = 5000
+
+
+# ---------------------------------------------------------------------------
+# Pydantic v2 models for client -> server messages
+# ---------------------------------------------------------------------------
+
+ReqId = int | str | None
+IdList = Annotated[list[uuid.UUID], Field(min_length=1, max_length=MAX_IDS_PER_MESSAGE)]
+PortName = Annotated[str, Field(min_length=1, max_length=20)]
+
+
+class _Msg(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    req_id: ReqId = None
+
+
+class LockMsg(_Msg):
+    action: Literal["LOCK"]
+    ids: IdList
+
+
+class CreateMsg(_Msg):
+    action: Literal["CREATE"]
+    id: uuid.UUID
+    object_type: Literal["NODE", "CONTAINER", "EDGE"]
+    parent_id: uuid.UUID | None = None
+    properties: dict[str, Any] = Field(default_factory=dict)
+    # EDGE-only fields (protocol addition, see SKILL.md)
+    source_node_id: uuid.UUID | None = None
+    target_node_id: uuid.UUID | None = None
+    source_port: PortName = "EAST"
+    target_port: PortName = "WEST"
+
+    @model_validator(mode="after")
+    def _check_edge_fields(self) -> "CreateMsg":
+        if self.object_type == "EDGE":
+            if self.source_node_id is None or self.target_node_id is None:
+                raise ValueError("EDGE requires source_node_id and target_node_id")
+            if self.id in (self.source_node_id, self.target_node_id):
+                raise ValueError("EDGE cannot reference itself")
+        elif self.source_node_id is not None or self.target_node_id is not None:
+            raise ValueError("source_node_id/target_node_id are only valid for EDGE")
+        if self.parent_id == self.id:
+            raise ValueError("object cannot be its own parent")
+        return self
+
+
+class UpdateMsg(_Msg):
+    action: Literal["UPDATE"]
+    id: uuid.UUID
+    properties: dict[str, Any]
+    expected_version: int | None = None
+
+
+class DeleteMsg(_Msg):
+    action: Literal["DELETE"]
+    ids: IdList
+
+
+class UnlockMsg(_Msg):
+    action: Literal["UNLOCK"]
+    ids: IdList
+
+
+# ---- per-user stencil library (protocol v1.2, see SKILL.md) ----
+class LibraryGetMsg(_Msg):
+    action: Literal["LIBRARY_GET"]
+
+
+class CategoryUpsertMsg(_Msg):
+    action: Literal["CATEGORY_UPSERT"]
+    category: CategoryIn
+    expected_version: int | None = None
+
+
+class CategoryDeleteMsg(_Msg):
+    action: Literal["CATEGORY_DELETE"]
+    id: uuid.UUID
+
+
+class ItemUpsertMsg(_Msg):
+    action: Literal["ITEM_UPSERT"]
+    item: ItemIn
+    expected_version: int | None = None
+
+
+class ItemDeleteMsg(_Msg):
+    action: Literal["ITEM_DELETE"]
+    id: uuid.UUID
+
+
+ClientMessage = Annotated[
+    Union[LockMsg, CreateMsg, UpdateMsg, DeleteMsg, UnlockMsg,
+          LibraryGetMsg, CategoryUpsertMsg, CategoryDeleteMsg, ItemUpsertMsg, ItemDeleteMsg],
+    Field(discriminator="action"),
+]
+client_message_adapter: TypeAdapter[ClientMessage] = TypeAdapter(ClientMessage)
+
+
+# ---------------------------------------------------------------------------
+# JSON helpers
+# ---------------------------------------------------------------------------
+
+def _json_default(value: Any) -> Any:
+    if isinstance(value, uuid.UUID):  # asyncpg's UUID subclasses uuid.UUID
+        return str(value)
+    if isinstance(value, (dt.datetime, dt.date)):
+        return value.isoformat()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+def dumps(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, default=_json_default, separators=(",", ":"))
+
+
+def sorted_ids(ids: Iterable[Any]) -> list[str]:
+    """Canonical lowercase UUID strings, de-duplicated and sorted lexicographically.
+
+    CLAUDE.md rule 1: every multi-row ``FOR UPDATE`` must use this order.
+    """
+    return sorted({str(uuid.UUID(str(i))) for i in ids})
+
+
+def error_event(
+    code: str,
+    message: str,
+    *,
+    action: str | None = None,
+    req_id: ReqId = None,
+    ids: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "event": "ERROR",
+        "code": code,
+        "message": message,
+        "action": action,
+        "req_id": req_id,
+        "ids": list(ids) if ids is not None else [],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Connection / room manager
+# ---------------------------------------------------------------------------
+
+class Client:
+    """One WebSocket connection. Outbound messages go through a queue drained by
+    a single writer task, so concurrent producers (handler, sweeper, other
+    users' handlers) never interleave sends and per-connection order is kept."""
+
+    def __init__(self, websocket: WebSocket, user_id: str) -> None:
+        self.websocket = websocket
+        self.user_id = user_id
+        self.queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=OUTBOUND_QUEUE_MAX)
+        self._writer: asyncio.Task[None] | None = None
+        self.closed = False
+
+    def enqueue(self, text: str) -> None:
+        if self.closed:
+            return
+        try:
+            self.queue.put_nowait(text)
+        except asyncio.QueueFull:
+            logger.warning("outbound queue full for %s; dropping connection", self.user_id)
+            self.closed = True
+            asyncio.get_running_loop().create_task(self._force_close())
+
+    async def _force_close(self) -> None:
+        with contextlib.suppress(Exception):
+            await self.websocket.close(code=1013)
+
+    def start_writer(self) -> None:
+        self._writer = asyncio.create_task(self._writer_loop(), name=f"ws-writer-{self.user_id}")
+
+    async def _writer_loop(self) -> None:
+        try:
+            while True:
+                text = await self.queue.get()
+                if text is None:
+                    return
+                await self.websocket.send_text(text)
+        except Exception:  # connection gone; the reader side will clean up
+            self.closed = True
+
+    async def stop(self) -> None:
+        self.closed = True
+        if self._writer is not None:
+            self._writer.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._writer
+
+
+class ConnectionManager:
+    """Single shared room (one graph document)."""
+
+    def __init__(self) -> None:
+        self.clients: set[Client] = set()
+
+    def register(self, client: Client) -> None:
+        self.clients.add(client)
+
+    def unregister(self, client: Client) -> None:
+        self.clients.discard(client)
+
+    def user_connected(self, user_id: str) -> bool:
+        return any(c.user_id == user_id for c in self.clients)
+
+    def unicast(self, client: Client, payload: dict[str, Any]) -> None:
+        client.enqueue(dumps(payload))
+
+    def send_to_user(self, user_id: str, payload: dict[str, Any], exclude: Client | None = None) -> None:
+        text = dumps(payload)
+        for c in list(self.clients):
+            if c.user_id == user_id and c is not exclude:
+                c.enqueue(text)
+
+    def broadcast(self, payload: dict[str, Any], exclude: Client | None = None) -> None:
+        text = dumps(payload)
+        for c in list(self.clients):
+            if c is not exclude:
+                c.enqueue(text)
+
+
+# ---------------------------------------------------------------------------
+# Database helpers
+# ---------------------------------------------------------------------------
+
+async def _init_connection(conn: asyncpg.Connection) -> None:
+    for typename in ("jsonb", "json"):
+        await conn.set_type_codec(
+            typename, encoder=json.dumps, decoder=json.loads, schema="pg_catalog"
+        )
+
+
+async def create_pool(dsn: str) -> asyncpg.Pool:
+    return await asyncpg.create_pool(
+        dsn,
+        min_size=1,
+        max_size=int(os.environ.get("DB_POOL_MAX", "10")),
+        init=_init_connection,
+        server_settings={
+            "application_name": "visio-backend",
+            "lock_timeout": str(DB_LOCK_TIMEOUT_MS),
+        },
+    )
+
+
+OBJECT_COLUMNS = """
+    id, object_type, parent_id, properties, version,
+    CASE WHEN lock_expires_at > clock_timestamp() THEN locked_by END AS locked_by,
+    CASE WHEN lock_expires_at > clock_timestamp() THEN lock_expires_at END AS lock_expires_at
+"""
+
+
+def object_row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
+    return {
+        "id": str(row["id"]),
+        "object_type": row["object_type"],
+        "parent_id": str(row["parent_id"]) if row["parent_id"] is not None else None,
+        "properties": row["properties"],
+        "locked_by": row["locked_by"],
+        "lock_expires_at": row["lock_expires_at"],
+        "version": row["version"],
+    }
+
+
+def edge_row_to_dict(row: asyncpg.Record) -> dict[str, Any]:
+    return {
+        "edge_id": str(row["edge_id"]),
+        "source_node_id": str(row["source_node_id"]),
+        "target_node_id": str(row["target_node_id"]),
+        "source_port": row["source_port"],
+        "target_port": row["target_port"],
+    }
+
+
+async def load_snapshot(pool: asyncpg.Pool) -> dict[str, Any]:
+    async with pool.acquire() as conn:
+        # One consistent snapshot for both tables.
+        async with conn.transaction(isolation="repeatable_read", readonly=True):
+            objects = await conn.fetch(f"SELECT {OBJECT_COLUMNS} FROM graph_objects ORDER BY id")
+            edges = await conn.fetch(
+                "SELECT edge_id, source_node_id, target_node_id, source_port, target_port "
+                "FROM graph_edges ORDER BY edge_id"
+            )
+    return {
+        "event": "INIT_GRAPH",
+        "objects": [object_row_to_dict(r) for r in objects],
+        "edges": [edge_row_to_dict(r) for r in edges],
+    }
+
+
+DESCENDANTS_SQL = """
+WITH RECURSIVE tree AS (
+    SELECT id FROM graph_objects WHERE id = ANY($1::uuid[])
+    UNION
+    SELECT c.id FROM graph_objects c JOIN tree t ON c.parent_id = t.id
+)
+SELECT id FROM tree
+"""
+
+DELETE_CLOSURE_SQL = """
+WITH RECURSIVE tree AS (
+    SELECT id FROM graph_objects WHERE id = ANY($1::uuid[])
+    UNION
+    SELECT c.id FROM graph_objects c JOIN tree t ON c.parent_id = t.id
+)
+SELECT id FROM tree
+UNION
+SELECT e.edge_id FROM graph_edges e
+WHERE e.source_node_id IN (SELECT id FROM tree) OR e.target_node_id IN (SELECT id FROM tree)
+"""
+
+LOCK_ROWS_SQL = """
+SELECT id, locked_by, lock_expires_at,
+       (lock_expires_at IS NOT NULL AND lock_expires_at > clock_timestamp()) AS lock_active
+FROM graph_objects
+WHERE id = ANY($1::uuid[])
+ORDER BY id
+FOR UPDATE
+"""
+
+
+class _ClosureChanged(Exception):
+    """The descendant/edge closure changed between computing it and locking it."""
+
+
+async def _closure(conn: asyncpg.Connection, sql: str, ids: Sequence[str]) -> list[str]:
+    rows = await conn.fetch(sql, list(ids))
+    return sorted_ids(r["id"] for r in rows)
+
+
+def _held_by(row: asyncpg.Record, user_id: str) -> bool:
+    return bool(row["lock_active"]) and row["locked_by"] == user_id
+
+
+# ---------------------------------------------------------------------------
+# Action handlers
+# ---------------------------------------------------------------------------
+
+async def handle_lock(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: LockMsg) -> None:
+    user = client.user_id
+    requested = sorted_ids(msg.ids)
+
+    def fail(reason: str, holder: str | None, message: str) -> None:
+        mgr.unicast(client, {
+            "event": "LOCK_ACK", "req_id": msg.req_id, "success": False,
+            "ids": requested, "locked_by": holder, "reason": reason, "message": message,
+        })
+
+    for _attempt in range(CLOSURE_RETRIES):
+        try:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    closure = await _closure(conn, DESCENDANTS_SQL, requested)
+                    missing = sorted(set(requested) - set(closure))
+                    if missing:
+                        fail("NOT_FOUND", None, f"unknown ids: {missing}")
+                        return
+                    rows = await conn.fetch(LOCK_ROWS_SQL, closure)  # sorted FOR UPDATE
+                    # With the rows locked, no child/edge can be attached to them;
+                    # re-check the closure in case one was attached before we locked.
+                    if await _closure(conn, DESCENDANTS_SQL, requested) != closure:
+                        raise _ClosureChanged
+                    if len(rows) != len(closure):
+                        fail("NOT_FOUND", None, "objects were deleted concurrently")
+                        return
+                    for row in rows:
+                        if row["lock_active"] and row["locked_by"] != user:
+                            fail("LOCKED", row["locked_by"],
+                                 f"{row['id']} is locked by {row['locked_by']}")
+                            return  # rollback: all-or-nothing
+                    await conn.execute(
+                        "UPDATE graph_objects SET locked_by = $2, "
+                        "lock_expires_at = clock_timestamp() + make_interval(secs => $3) "
+                        "WHERE id = ANY($1::uuid[])",
+                        closure, user, float(LOCK_TTL_SECONDS),
+                    )
+        except _ClosureChanged:
+            continue
+        except asyncpg.LockNotAvailableError:
+            fail("BUSY", None, "timed out waiting for row locks")
+            return
+        mgr.unicast(client, {
+            "event": "LOCK_ACK", "req_id": msg.req_id, "success": True,
+            "ids": closure, "locked_by": user,
+        })
+        mgr.broadcast({"event": "OBJECT_LOCKED", "ids": closure, "locked_by": user}, exclude=client)
+        return
+    fail("BUSY", None, "graph changed repeatedly while locking; retry")
+
+
+async def handle_update(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: UpdateMsg) -> None:
+    oid = str(msg.id)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT version, properties, locked_by, "
+                "(lock_expires_at IS NOT NULL AND lock_expires_at > clock_timestamp()) AS lock_active "
+                "FROM graph_objects WHERE id = $1 FOR UPDATE",
+                oid,
+            )
+            if row is None:
+                mgr.unicast(client, error_event("NOT_FOUND", f"{oid} does not exist",
+                                                action="UPDATE", req_id=msg.req_id, ids=[oid]))
+                return
+            if not _held_by(row, client.user_id):
+                mgr.unicast(client, error_event(
+                    "LOCK_REQUIRED", f"you must hold an active lock on {oid} to update it",
+                    action="UPDATE", req_id=msg.req_id, ids=[oid]))
+                return
+            if msg.expected_version is not None and msg.expected_version != row["version"]:
+                mgr.unicast(client, {
+                    "event": "CONFLICT", "id": oid, "req_id": msg.req_id,
+                    "expected_version": msg.expected_version,
+                    "current_version": row["version"],
+                    "current_properties": row["properties"],
+                })
+                return
+            updated = await conn.fetchrow(
+                "UPDATE graph_objects SET properties = properties || $2::jsonb, "
+                "version = version + 1, updated_at = now(), "
+                "lock_expires_at = clock_timestamp() + make_interval(secs => $3) "
+                "WHERE id = $1 RETURNING properties, version",
+                oid, msg.properties, float(LOCK_TTL_SECONDS),
+            )
+    mgr.broadcast({
+        "event": "OBJECT_UPDATED", "id": oid,
+        "properties": updated["properties"], "version": updated["version"],
+        "updated_by": client.user_id,
+    })
+
+
+async def handle_create(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: CreateMsg) -> None:
+    oid = str(msg.id)
+    refs = [r for r in (msg.parent_id, msg.source_node_id, msg.target_node_id) if r is not None]
+    ref_ids = sorted_ids(refs)
+    try:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                if ref_ids:
+                    # Take the FK KEY SHARE locks ourselves, in sorted order, so the
+                    # implicit FK checks cannot deadlock with a sorted DELETE.
+                    ref_rows = await conn.fetch(
+                        "SELECT id, object_type FROM graph_objects WHERE id = ANY($1::uuid[]) "
+                        "ORDER BY id FOR KEY SHARE",
+                        ref_ids,
+                    )
+                    types = {str(r["id"]): r["object_type"] for r in ref_rows}
+                    missing = [r for r in ref_ids if r not in types]
+                    if missing:
+                        mgr.unicast(client, error_event(
+                            "INVALID_REFERENCE", "referenced objects do not exist",
+                            action="CREATE", req_id=msg.req_id, ids=missing))
+                        return
+                    if msg.parent_id is not None and types[str(msg.parent_id)] != "CONTAINER":
+                        mgr.unicast(client, error_event(
+                            "INVALID_REFERENCE", "parent_id must reference a CONTAINER",
+                            action="CREATE", req_id=msg.req_id, ids=[str(msg.parent_id)]))
+                        return
+                    for end in (msg.source_node_id, msg.target_node_id):
+                        if end is not None and types[str(end)] == "EDGE":
+                            mgr.unicast(client, error_event(
+                                "INVALID_REFERENCE", "edge endpoints must be NODE or CONTAINER",
+                                action="CREATE", req_id=msg.req_id, ids=[str(end)]))
+                            return
+                obj = await conn.fetchrow(
+                    "INSERT INTO graph_objects (id, object_type, parent_id, properties) "
+                    "VALUES ($1, $2, $3, $4::jsonb) "
+                    f"RETURNING {OBJECT_COLUMNS}",
+                    oid, msg.object_type,
+                    str(msg.parent_id) if msg.parent_id else None, msg.properties,
+                )
+                edge = None
+                if msg.object_type == "EDGE":
+                    edge = await conn.fetchrow(
+                        "INSERT INTO graph_edges (edge_id, source_node_id, target_node_id, "
+                        "source_port, target_port) VALUES ($1, $2, $3, $4, $5) "
+                        "RETURNING edge_id, source_node_id, target_node_id, source_port, target_port",
+                        oid, str(msg.source_node_id), str(msg.target_node_id),
+                        msg.source_port, msg.target_port,
+                    )
+    except asyncpg.UniqueViolationError:
+        mgr.unicast(client, error_event("ALREADY_EXISTS", f"{oid} already exists",
+                                        action="CREATE", req_id=msg.req_id, ids=[oid]))
+        return
+    except asyncpg.ForeignKeyViolationError as exc:
+        mgr.unicast(client, error_event("INVALID_REFERENCE", str(exc),
+                                        action="CREATE", req_id=msg.req_id, ids=[oid]))
+        return
+    mgr.broadcast({
+        "event": "OBJECT_CREATED", "req_id": msg.req_id, "created_by": client.user_id,
+        "object": object_row_to_dict(obj),
+        "edge": edge_row_to_dict(edge) if edge is not None else None,
+    })
+
+
+async def handle_delete(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: DeleteMsg) -> None:
+    user = client.user_id
+    requested = sorted_ids(msg.ids)
+
+    def err(code: str, message: str, ids: Sequence[str]) -> None:
+        mgr.unicast(client, error_event(code, message, action="DELETE", req_id=msg.req_id, ids=ids))
+
+    for _attempt in range(CLOSURE_RETRIES):
+        try:
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    closure = await _closure(conn, DELETE_CLOSURE_SQL, requested)
+                    missing = sorted(set(requested) - set(closure))
+                    if missing:
+                        err("NOT_FOUND", "some ids do not exist", missing)
+                        return
+                    rows = await conn.fetch(LOCK_ROWS_SQL, closure)  # sorted FOR UPDATE
+                    # FOR UPDATE blocks new FK references (children/edges) to these
+                    # rows, so the re-computed closure is now stable.
+                    if await _closure(conn, DELETE_CLOSURE_SQL, requested) != closure:
+                        raise _ClosureChanged
+                    not_held = sorted(str(r["id"]) for r in rows if not _held_by(r, user))
+                    if len(rows) != len(closure):
+                        err("NOT_FOUND", "objects were deleted concurrently", requested)
+                        return
+                    if not_held:
+                        err("LOCK_REQUIRED",
+                            "DELETE requires your active lock on every target, every "
+                            "descendant, and every attached edge", not_held)
+                        return
+                    await conn.execute("DELETE FROM graph_objects WHERE id = ANY($1::uuid[])", closure)
+        except _ClosureChanged:
+            continue
+        except asyncpg.LockNotAvailableError:
+            err("BUSY", "timed out waiting for row locks", requested)
+            return
+        mgr.broadcast({"event": "OBJECT_DELETED", "ids": closure, "deleted_by": user})
+        return
+    err("BUSY", "graph changed repeatedly while deleting; retry", requested)
+
+
+async def release_locks(
+    pool: asyncpg.Pool, user_id: str, ids: Sequence[str] | None = None
+) -> list[str]:
+    """Release locks held by ``user_id`` (all of them when ``ids`` is None).
+
+    Rows are locked in sorted order first, then updated, to stay consistent
+    with the global lock ordering."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            if ids is None:
+                rows = await conn.fetch(
+                    "SELECT id FROM graph_objects WHERE locked_by = $1 ORDER BY id FOR UPDATE",
+                    user_id,
+                )
+            else:
+                targets = await _closure(conn, DESCENDANTS_SQL, sorted_ids(ids))
+                rows = await conn.fetch(
+                    "SELECT id FROM graph_objects WHERE id = ANY($1::uuid[]) AND locked_by = $2 "
+                    "ORDER BY id FOR UPDATE",
+                    targets, user_id,
+                )
+            released = sorted_ids(r["id"] for r in rows)
+            if released:
+                await conn.execute(
+                    "UPDATE graph_objects SET locked_by = NULL, lock_expires_at = NULL "
+                    "WHERE id = ANY($1::uuid[]) AND locked_by = $2",
+                    released, user_id,
+                )
+    return released
+
+
+async def handle_unlock(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: UnlockMsg) -> None:
+    released = await release_locks(pool, client.user_id, [str(i) for i in msg.ids])
+    if released:
+        mgr.broadcast({"event": "OBJECT_UNLOCKED", "ids": released})
+
+
+async def sweep_expired_locks(pool: asyncpg.Pool, mgr: ConnectionManager) -> list[str]:
+    """Release every lock whose TTL has elapsed; broadcast OBJECT_UNLOCKED."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            rows = await conn.fetch(
+                "SELECT id FROM graph_objects "
+                "WHERE locked_by IS NOT NULL AND lock_expires_at <= clock_timestamp() "
+                "ORDER BY id FOR UPDATE SKIP LOCKED"
+            )
+            ids = sorted_ids(r["id"] for r in rows)
+            if ids:
+                await conn.execute(
+                    "UPDATE graph_objects SET locked_by = NULL, lock_expires_at = NULL "
+                    "WHERE id = ANY($1::uuid[])",
+                    ids,
+                )
+    if ids:
+        mgr.broadcast({"event": "OBJECT_UNLOCKED", "ids": ids})
+    return ids
+
+
+async def _sweeper_loop(pool: asyncpg.Pool, mgr: ConnectionManager) -> None:
+    while True:
+        await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
+        try:
+            await sweep_expired_locks(pool, mgr)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("lock sweeper iteration failed")
+
+
+# ---------------------------------------------------------------------------
+# Stencil library (per-user customization)
+# ---------------------------------------------------------------------------
+
+async def library_event(pool: asyncpg.Pool, user_id: str, req_id: ReqId = None) -> dict[str, Any]:
+    return {"event": "LIBRARY", "req_id": req_id, "categories": await library.load_library(pool, user_id)}
+
+
+async def _library_op(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: _Msg, op: Any) -> None:
+    """Runs one library mutation, then pushes the user's full library to every
+    connection of that user (the requester's copy carries its req_id)."""
+    action = getattr(msg, "action", None)
+    try:
+        await op()
+    except LibraryError as exc:
+        mgr.unicast(client, error_event(exc.code, exc.message, action=action, req_id=msg.req_id, ids=exc.ids))
+        if exc.code == "CONFLICT":  # resync the stale client
+            mgr.unicast(client, await library_event(pool, client.user_id, msg.req_id))
+        return
+    event = await library_event(pool, client.user_id)
+    mgr.send_to_user(client.user_id, event, exclude=client)
+    mgr.unicast(client, {**event, "req_id": msg.req_id})
+
+
+async def handle_library_get(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: LibraryGetMsg) -> None:
+    await library.ensure_seeded(pool, client.user_id)
+    mgr.unicast(client, await library_event(pool, client.user_id, msg.req_id))
+
+
+async def handle_category_upsert(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client,
+                                 msg: CategoryUpsertMsg) -> None:
+    await _library_op(pool, mgr, client, msg, lambda: library.upsert_category(
+        pool, client.user_id, msg.category, msg.expected_version))
+
+
+async def handle_category_delete(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client,
+                                 msg: CategoryDeleteMsg) -> None:
+    await _library_op(pool, mgr, client, msg, lambda: library.delete_category(pool, client.user_id, msg.id))
+
+
+async def handle_item_upsert(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: ItemUpsertMsg) -> None:
+    await _library_op(pool, mgr, client, msg, lambda: library.upsert_item(
+        pool, client.user_id, msg.item, msg.expected_version))
+
+
+async def handle_item_delete(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: ItemDeleteMsg) -> None:
+    await _library_op(pool, mgr, client, msg, lambda: library.delete_item(pool, client.user_id, msg.id))
+
+
+HANDLERS = {
+    "LIBRARY_GET": handle_library_get,
+    "CATEGORY_UPSERT": handle_category_upsert,
+    "CATEGORY_DELETE": handle_category_delete,
+    "ITEM_UPSERT": handle_item_upsert,
+    "ITEM_DELETE": handle_item_delete,
+    "LOCK": handle_lock,
+    "CREATE": handle_create,
+    "UPDATE": handle_update,
+    "DELETE": handle_delete,
+    "UNLOCK": handle_unlock,
+}
+
+
+async def dispatch(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, raw: str) -> None:
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        mgr.unicast(client, error_event("INVALID_JSON", f"malformed JSON: {exc}"))
+        return
+    action = data.get("action") if isinstance(data, dict) else None
+    req_id = data.get("req_id") if isinstance(data, dict) else None
+    if not isinstance(req_id, (int, str)):
+        req_id = None
+    try:
+        msg = client_message_adapter.validate_python(data)
+    except ValidationError as exc:
+        mgr.unicast(client, error_event(
+            "INVALID_MESSAGE", exc.json(include_url=False),
+            action=action if isinstance(action, str) else None, req_id=req_id))
+        return
+    try:
+        await HANDLERS[msg.action](pool, mgr, client, msg)
+    except asyncpg.DeadlockDetectedError:
+        # Should be impossible given sorted locking; surfaced loudly if it ever happens.
+        logger.error("deadlock detected handling %s for %s", msg.action, client.user_id)
+        mgr.unicast(client, error_event("DEADLOCK", "database deadlock detected; retry",
+                                        action=msg.action, req_id=msg.req_id))
+    except Exception:
+        logger.exception("error handling %s for %s", msg.action, client.user_id)
+        mgr.unicast(client, error_event("INTERNAL_ERROR", "internal server error",
+                                        action=msg.action, req_id=msg.req_id))
+
+
+# ---------------------------------------------------------------------------
+# App wiring
+# ---------------------------------------------------------------------------
+
+@contextlib.asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    dsn = os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
+    pool = await create_pool(dsn)
+    await library.ensure_schema(pool)  # idempotent; upgrades databases created before 002
+    manager = ConnectionManager()
+    app.state.pool = pool
+    app.state.manager = manager
+    sweeper = asyncio.create_task(_sweeper_loop(pool, manager), name="lock-sweeper")
+    try:
+        yield
+    finally:
+        sweeper.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await sweeper
+        await pool.close()
+
+
+app = FastAPI(title="Visio Graph Collaboration Backend", lifespan=lifespan)
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.websocket("/ws/{user_id}")
+async def ws_endpoint(websocket: WebSocket, user_id: str) -> None:
+    if not user_id or len(user_id) > MAX_USER_ID_LEN:
+        await websocket.close(code=1008, reason="user_id must be 1-64 characters")
+        return
+    pool: asyncpg.Pool = websocket.app.state.pool
+    mgr: ConnectionManager = websocket.app.state.manager
+    await websocket.accept()
+    client = Client(websocket, user_id)
+    # Register before snapshotting so no broadcast between snapshot and
+    # registration is lost; they are queued and delivered after INIT_GRAPH
+    # (clients must ignore OBJECT_UPDATED whose version <= the known version).
+    mgr.register(client)
+    try:
+        snapshot = await load_snapshot(pool)
+        await websocket.send_text(dumps(snapshot))
+        await library.ensure_seeded(pool, user_id)
+        await websocket.send_text(dumps(await library_event(pool, user_id)))
+        client.start_writer()
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+            raw = message.get("text")
+            if raw is None and message.get("bytes") is not None:
+                raw = message["bytes"].decode("utf-8", errors="replace")
+            if raw is None:
+                continue
+            await dispatch(pool, mgr, client, raw)
+    except Exception as exc:  # abrupt network errors on receive/send
+        logger.debug("websocket %s ended: %r", user_id, exc)
+    finally:
+        mgr.unregister(client)
+        await client.stop()
+        # Locks are per user_id; only release when the user's last connection is gone.
+        if not mgr.user_connected(user_id):
+            try:
+                released = await release_locks(pool, user_id)
+            except Exception:
+                logger.exception("failed to release locks for %s on disconnect", user_id)
+                released = []
+            if released:
+                mgr.broadcast({"event": "OBJECT_UNLOCKED", "ids": released})
+        if websocket.client_state == WebSocketState.CONNECTED:
+            with contextlib.suppress(Exception):
+                await websocket.close()

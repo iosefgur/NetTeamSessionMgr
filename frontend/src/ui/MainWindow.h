@@ -1,0 +1,130 @@
+#pragma once
+
+#include <QJsonObject>
+#include <QMainWindow>
+#include <QUrl>
+
+#include "core/Arrange.h"
+
+#include <vector>
+
+class QAction;
+class QLabel;
+class QComboBox;
+class QFontComboBox;
+class QSlider;
+class QUndoStack;
+
+namespace visio {
+
+class CanvasView;
+class FindPane;
+class Ribbon;
+class VisioNodeItem;
+class StencilLibrary;
+class StencilPalette;
+class SyncClient;
+class UndoCoordinator;
+class VisioScene;
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    explicit MainWindow(QWidget* parent = nullptr);
+    ~MainWindow() override;
+
+    // Connects (asynchronously) to <serverBase>/ws/<userId>.
+    void connectTo(const QUrl& serverBase, const QString& userId);
+
+    VisioScene* scene() const { return m_scene; }
+
+public slots:
+    void showConnectDialog();
+
+private slots:
+    void onStencilDropped(const QJsonObject& item, const QPointF& scenePos);
+    void onConnectionRequested(const QString& sourceId, const QString& sourcePort, const QString& targetId,
+                               const QString& targetPort);
+    void onMoveCommitted(const QString& id, const QPointF& from, const QPointF& to, int version);
+    void onContextMenu(const QString& objectId, const QPoint& globalPos);
+    void onObjectDoubleClicked(const QString& objectId);
+    void deleteSelection();
+    void updateActions();
+    void showStatus(const QString& message, int timeoutMs);
+
+private:
+    void buildActions();
+    void buildStatusBar();
+    QAction* makeAction(const QString& icon, const QString& text, const QString& tip = QString());
+
+    // Ribbon "Home" commands on the selected shapes (one locked, undoable step each).
+    QList<VisioNodeItem*> arrangeTargets() const; // selected nodes minus those inside a selected container
+    enum class ApplyTo { Shapes, Connectors, Both };
+    void applyToSelection(const QJsonObject& props, const QString& text, ApplyTo to = ApplyTo::Both);
+    QJsonObject firstSelectedProperties(ApplyTo to) const; // seeds the format dialogs
+    void showFontDialog();
+    void showConnectorDialog();
+    void editConnectorLabel(const QString& edgeId);
+    void syncFontControls();
+
+    // Tools (ribbon Home > Tools): Pointer, Move (pan the page), Connector.
+    enum class Tool { Pointer, Move, Connector };
+    void setTool(Tool tool);
+
+    // Find pane
+    void showFind();
+    void selectObjects(const QStringList& ids, bool scrollTo);
+    void editFoundObject(const QString& id, const QString& field);
+    void pickSelectionColor(const char* key, const QString& title);
+    void moveByDeltas(const QList<VisioNodeItem*>& nodes, const std::vector<core::Point>& deltas,
+                      const QString& text);
+    void alignSelection(core::Align how);
+    void distributeSelection(core::Distribute how);
+    void reorderSelection(bool toFront);
+    void renameObject(const QString& id);
+    // Shape Data ("data" property): edit one value, or the whole table.
+    void editShapeDataValue(const QString& id, const QString& key);
+    void setShapeDataBool(const QString& id, const QString& key, bool value);
+    void editShapeDataTable(const QString& id);
+    void submitShapeData(const QString& id, const QJsonObject& newData, const QString& text);
+    void toggleCollapse(const QString& id);
+    void resetRouting(const QString& edgeId);
+    void freezeRouting(const QString& edgeId);
+
+    SyncClient* m_sync = nullptr;           // child of this
+    VisioScene* m_scene = nullptr;          // child of this
+    CanvasView* m_view = nullptr;           // central widget
+    StencilLibrary* m_library = nullptr;    // child of this
+    StencilPalette* m_palette = nullptr;    // inside a dock
+    QUndoStack* m_undoStack = nullptr;      // child of this
+    UndoCoordinator* m_coordinator = nullptr; // child of this
+    QLabel* m_connLabel = nullptr;
+    Ribbon* m_ribbon = nullptr;             // menu widget
+    QSlider* m_zoomSlider = nullptr;        // status bar
+    QLabel* m_zoomLabel = nullptr;          // status bar
+
+    QAction* m_undoAction = nullptr;
+    QAction* m_redoAction = nullptr;
+    QAction* m_deleteAction = nullptr;
+    QAction* m_boldAction = nullptr;
+    QAction* m_italicAction = nullptr;
+    QAction* m_underlineAction = nullptr;
+    QFontComboBox* m_fontFamily = nullptr; // ribbon Font group
+    QComboBox* m_fontSize = nullptr;       // ribbon Font group (editable)
+    QList<QAction*> m_needsConnector;        // enabled when >= 1 connector is selected
+    QList<QWidget*> m_needsConnectorWidgets;
+    QAction* m_pointerAction = nullptr;
+    QAction* m_connectorAction = nullptr;
+    QAction* m_moveAction = nullptr;
+    FindPane* m_findPane = nullptr;       // inside a dock
+    class QDockWidget* m_findDock = nullptr;
+    QList<QAction*> m_needsSelection;        // enabled when >= 1 shape is selected
+    QList<QAction*> m_needsTwo;              // align: >= 2 shapes
+    QList<QAction*> m_needsThree;            // distribute: >= 3 shapes
+    QList<QWidget*> m_needsSelectionWidgets; // drop-down buttons (Align, Weight, ...)
+
+    QUrl m_serverBase;
+    QString m_userId;
+};
+
+} // namespace visio

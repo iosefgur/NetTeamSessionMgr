@@ -1,0 +1,88 @@
+---
+name: sync-protocol
+description: Canonical JSON WebSocket message contract, PostgreSQL schema, and locking/versioning rules shared between the C++ client and Python server. Load whenever modifying network communication or database schemas.
+---
+
+# WebSocket Synchronization & Locking Protocol
+
+## Endpoint
+`ws://<host>:8000/ws/{user_id}`
+
+## Database Schema (`graph_objects` & `graph_edges`)
+- `graph_objects`: `id (UUID PK)`, `object_type ('NODE'|'CONTAINER'|'EDGE')`, `parent_id (UUID NULL)`, `properties (JSONB)`, `locked_by (VARCHAR NULL)`, `lock_expires_at (TIMESTAMPTZ NULL)`, `version (INT DEFAULT 1)`.
+- `graph_edges`: `edge_id (UUID PK FK)`, `source_node_id (UUID FK)`, `target_node_id (UUID FK)`, `source_port (VARCHAR)`, `target_port (VARCHAR)`.
+
+## Client -> Server Messages
+1. **Acquire Lock(s)** (Must sort `ids` before DB query):
+   `{"action": "LOCK", "req_id": 101, "ids": ["uuid-1", "uuid-2"]}`
+2. **Create Object** (Broadcasts immediately):
+   `{"action": "CREATE", "id": "uuid-3", "object_type": "NODE", "parent_id": null, "properties": {"x": 100, "y": 100, "label": "Router"}}`
+3. **Update Properties** (Requires active lock; `expected_version` is optional, used during Undo/Redo):
+   `{"action": "UPDATE", "id": "uuid-1", "properties": {"x": 240, "y": 180}, "expected_version": 4}`
+4. **Delete Object(s)** (Requires lock on target object AND all connected edges):
+   `{"action": "DELETE", "ids": ["uuid-1", "edge-uuid-9"]}`
+5. **Release Lock(s)**:
+   `{"action": "UNLOCK", "ids": ["uuid-1", "uuid-2"]}`
+
+## Server -> Client Events
+1. **Initial Snapshot** (Sent on connect):
+   `{"event": "INIT_GRAPH", "objects": [...], "edges": [...]}`
+2. **Lock Acknowledgement** (Unicast to requester):
+   `{"event": "LOCK_ACK", "req_id": 101, "success": true, "ids": ["uuid-1", "uuid-2"], "locked_by": "User_A"}`
+3. **Lock Broadcast** (Broadcast to other clients):
+   `{"event": "OBJECT_LOCKED", "ids": ["uuid-1", "uuid-2"], "locked_by": "User_A"}`
+4. **Update Broadcast**:
+   `{"event": "OBJECT_UPDATED", "id": "uuid-1", "properties": {...}, "version": 5}`
+5. **Optimistic Version Conflict** (Unicast when `expected_version != db.version` during Undo/Redo):
+   `{"event": "CONFLICT", "id": "uuid-1", "current_version": 6, "current_properties": {...}}`
+6. **Unlock Broadcast** (Sent on explicit `UNLOCK`, disconnect, or 30s TTL expiry):
+   `{"event": "OBJECT_UNLOCKED", "ids": ["uuid-1"]}`
+
+## Protocol Additions (v1.1, implemented in `backend/server.py`; frontend must match)
+
+### Common
+- Every client message MAY carry `"req_id"` (int or string). It is echoed in `LOCK_ACK`, `CONFLICT`, `ERROR` and `OBJECT_CREATED`.
+- All UUIDs are emitted as canonical lowercase strings. Id lists in server events are sorted lexicographically.
+- Locks belong to the `user_id` in the URL (max 64 chars; longer ids are rejected with close code 1008). A user's locks are released when that user's **last** connection closes.
+- Lock TTL is 30 s. A successful `UPDATE` refreshes the TTL of that object; re-sending `LOCK` for ids you already hold refreshes them too (use this as a heartbeat during long edits).
+
+### Snapshot shapes (`INIT_GRAPH`, `OBJECT_CREATED`)
+- Object: `{"id", "object_type", "parent_id", "properties", "locked_by", "lock_expires_at", "version"}` (`locked_by`/`lock_expires_at` are `null` when unlocked or expired; `lock_expires_at` is ISO-8601).
+- Edge: `{"edge_id", "source_node_id", "target_node_id", "source_port", "target_port"}`.
+- Events broadcast while `INIT_GRAPH` is being built are delivered right after it and may already be reflected in it: clients MUST ignore `OBJECT_UPDATED` whose `version` <= their known version, and treat create/delete idempotently.
+
+### LOCK semantics
+- All-or-nothing. Succeeds only if every row is unlocked, expired, or already held by the caller.
+- Locking a `CONTAINER` also locks all of its descendants (recursive). The success `LOCK_ACK.ids` and `OBJECT_LOCKED.ids` contain the **full expanded set** (sorted).
+- Failure: `{"event": "LOCK_ACK", "req_id": 101, "success": false, "ids": [<requested, sorted>], "locked_by": "User_B" | null, "reason": "LOCKED" | "NOT_FOUND" | "BUSY", "message": "..."}` (`locked_by` = current holder when `reason == "LOCKED"`).
+- `UNLOCK` of a container also releases descendants held by the caller. Ids not held by the caller are silently ignored; `OBJECT_UNLOCKED` is broadcast (to everyone) only for ids actually released.
+
+### CREATE for edges
+`{"action": "CREATE", "id": "edge-uuid", "object_type": "EDGE", "parent_id": null, "properties": {"waypoints": [], "style": "orthogonal"}, "source_node_id": "uuid-1", "target_node_id": "uuid-2", "source_port": "EAST", "target_port": "WEST"}`
+- `source_node_id`/`target_node_id` are required for `EDGE` and forbidden otherwise; they must reference existing `NODE`/`CONTAINER` objects. Ports default to `EAST`/`WEST` (max 20 chars).
+- `parent_id`, if given, must reference an existing `CONTAINER`. No lock is required to create; the new object starts unlocked at `version` 1.
+
+### UPDATE / CONFLICT
+- `UPDATE` requires the caller's **unexpired** lock, else `ERROR` with `code: "LOCK_REQUIRED"`. `properties` is shallow-merged into the stored JSON (`properties || patch`).
+- `OBJECT_UPDATED` is broadcast to **all** clients including the sender (the sender learns the new `version` for its undo stack) and carries `"updated_by": "<user_id>"`; `properties` is the full merged object.
+- `CONFLICT` additionally carries `"req_id"` and `"expected_version"`. No write happens.
+
+### DELETE semantics
+- The delete set = requested ids + all descendants of any container in it + every edge attached (as source or target) to any object in that set.
+- The caller must hold an unexpired lock on **every** id in that set, else `ERROR` `LOCK_REQUIRED` whose `ids` lists the ids missing a lock (the client can LOCK them and retry). Unknown ids -> `ERROR` `NOT_FOUND`.
+
+### New Server -> Client events
+7. **Object Created** (broadcast to all, including the creator):
+   `{"event": "OBJECT_CREATED", "req_id": 5, "created_by": "User_A", "object": {<object>}, "edge": {<edge>} | null}`
+8. **Object(s) Deleted** (broadcast to all; includes cascaded descendants and edges):
+   `{"event": "OBJECT_DELETED", "ids": ["edge-uuid-9", "uuid-1"], "deleted_by": "User_A"}`
+9. **Error** (unicast to the sender; the connection stays open):
+   `{"event": "ERROR", "code": "LOCK_REQUIRED", "message": "...", "action": "UPDATE" | null, "req_id": 7 | null, "ids": ["uuid-1"]}`
+   Codes: `INVALID_JSON`, `INVALID_MESSAGE` (Pydantic validation failure; `message` holds the error JSON), `LOCK_REQUIRED`, `NOT_FOUND`, `ALREADY_EXISTS`, `INVALID_REFERENCE`, `BUSY` (row-lock wait timed out; retry), `DEADLOCK` (should never occur), `INTERNAL_ERROR`.
+
+## Client Conventions (v1.1, frontend)
+- **Coordinates**: `properties.x`/`y` of an object with a non-null `parent_id` are **relative to its container's** top-left; top-level objects use scene coordinates.
+- **Property keys** read/written by the Qt client: `x`, `y`, `width`, `height`, `label`, `shape`, `collapsed` (containers), `waypoints` (`[{"x":..,"y":..}]`; `[[x,y]]` also accepted), `style`. A `null` value in an UPDATE patch clears the key client-side.
+- **DELETE has no `expected_version`**: undo/redo of deletes verifies versions client-side after `LOCK_ACK` (small known race).
+- **DELETE `LOCK_REQUIRED`**: the client does NOT auto-lock the extra ids and retry (that could cascade-delete edges another user just attached, which undo can't restore); it aborts and asks the user to retry.
+- **Reconnect**: receiving `INIT_GRAPH` clears the local undo stack.
