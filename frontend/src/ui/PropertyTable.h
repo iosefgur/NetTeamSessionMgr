@@ -4,6 +4,7 @@
 // Values are typed: Text -> JSON string, Number -> JSON number, Yes/No -> JSON bool.
 
 #include <QJsonObject>
+#include <QStringList>
 #include <QWidget>
 
 class QTableWidget;
@@ -16,7 +17,8 @@ class PropertyTable : public QWidget {
 public:
     explicit PropertyTable(QWidget* parent = nullptr);
 
-    void setProperties(const QJsonObject& props); // does not emit edited()
+    // Does not emit edited(). Rows follow `keyOrder` (keys not listed go after, A-Z).
+    void setProperties(const QJsonObject& props, const QStringList& keyOrder = {});
     QJsonObject properties() const;               // rows with an empty name are skipped
     void setReadOnly(bool readOnly);
 

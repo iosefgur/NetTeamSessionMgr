@@ -16,6 +16,8 @@ import json
 import os
 import pathlib
 import socket
+import urllib.error
+import urllib.request
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -30,6 +32,9 @@ import server
 MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "migrations" / "001_init.sql"
 LIBRARY_MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "migrations" / "002_stencil_library.sql"
 LIBRARY_TABLES = "stencil_items, stencil_categories, stencil_library_seeded"
+USERS_MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "migrations" / "003_users.sql"
+USER_TABLES = "user_sessions, users"
+TEST_PASSWORD = "test-password-123"
 SEED_NODE_1 = "11111111-1111-1111-1111-111111111111"
 SEED_NODE_2 = "22222222-2222-2222-2222-222222222222"
 SEED_EDGE = "33333333-3333-3333-3333-333333333333"
@@ -55,9 +60,10 @@ async def _provision(base_url: str, explicit: bool) -> str:
             await admin.close()
     conn = await asyncpg.connect(test_url, timeout=5)
     try:
-        await conn.execute(f"DROP TABLE IF EXISTS graph_edges, graph_objects, {LIBRARY_TABLES} CASCADE")
+        await conn.execute(f"DROP TABLE IF EXISTS graph_edges, graph_objects, {LIBRARY_TABLES}, {USER_TABLES} CASCADE")
         await conn.execute(MIGRATION.read_text(encoding="utf-8"))
         await conn.execute(LIBRARY_MIGRATION.read_text(encoding="utf-8"))
+        await conn.execute(USERS_MIGRATION.read_text(encoding="utf-8"))
     finally:
         await conn.close()
     return test_url
@@ -83,7 +89,8 @@ async def db(database_url: str) -> AsyncIterator[asyncpg.Connection]:
     """Direct DB connection with the seed data restored before each test."""
     conn = await asyncpg.connect(database_url)
     await server._init_connection(conn)
-    await conn.execute(f"TRUNCATE graph_edges, graph_objects, {LIBRARY_TABLES} CASCADE")
+    await conn.execute(f"TRUNCATE graph_edges, graph_objects, {LIBRARY_TABLES}, {USER_TABLES} CASCADE")
+    server.login_throttle.reset()
     seed = MIGRATION.read_text(encoding="utf-8").split("-- Seed", 1)[1].split("\n", 1)[1]
     await conn.execute(seed)
     try:
@@ -154,13 +161,46 @@ class WSClient:
         await self._reader
 
 
+def _post_json(url: str, body: dict[str, Any], headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
 class LiveServer:
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, stub: bool = False) -> None:
         self.port = port
+        self.stub = stub  # stub server: the token is simply the user id
         self.clients: list[WSClient] = []
+        self.tokens: dict[str, str] = {}
+
+    async def post(self, path: str, body: dict[str, Any],
+                   headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+        return await asyncio.to_thread(_post_json, f"http://127.0.0.1:{self.port}{path}", body, headers)
+
+    async def token_for(self, user_id: str, password: str = TEST_PASSWORD) -> str:
+        """Session token for ``user_id``: signs up on first use, else logs in."""
+        if self.stub:
+            return user_id
+        if user_id not in self.tokens:
+            creds = {"user_id": user_id, "password": password}
+            status, body = await self.post("/auth/register", creds)
+            if status == 409:
+                status, body = await self.post("/auth/login", creds)
+            assert status == 200, (status, body)
+            self.tokens[user_id] = body["token"]
+        return self.tokens[user_id]
+
+    async def open_ws(self, user_id: str, token: str | None) -> websockets.ClientConnection:
+        headers = {"Authorization": f"Bearer {token}"} if token else None
+        return await websockets.connect(f"ws://127.0.0.1:{self.port}/ws/{user_id}", additional_headers=headers)
 
     async def connect(self, user_id: str) -> WSClient:
-        ws = await websockets.connect(f"ws://127.0.0.1:{self.port}/ws/{user_id}")
+        ws = await self.open_ws(user_id, await self.token_for(user_id))
         client = WSClient(ws, user_id)
         await client.wait_for("INIT_GRAPH")
         self.clients.append(client)
@@ -174,7 +214,7 @@ def _free_port() -> int:
 
 
 @contextlib.asynccontextmanager
-async def run_uvicorn(app: Any, lifespan: str = "on") -> AsyncIterator[LiveServer]:
+async def run_uvicorn(app: Any, lifespan: str = "on", stub: bool = False) -> AsyncIterator[LiveServer]:
     port = _free_port()
     config = uvicorn.Config(app, host="127.0.0.1", port=port, lifespan=lifespan,
                             log_level="warning", timeout_graceful_shutdown=2)
@@ -189,7 +229,7 @@ async def run_uvicorn(app: Any, lifespan: str = "on") -> AsyncIterator[LiveServe
         await asyncio.sleep(0.025)
     else:
         raise RuntimeError("uvicorn did not start")
-    live = LiveServer(port)
+    live = LiveServer(port, stub=stub)
     try:
         yield live
     finally:
@@ -233,10 +273,14 @@ async def stub_server(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[LiveServ
     async def empty_library(pool: Any, owner: str) -> list[dict[str, Any]]:
         return []
 
+    async def token_is_user(pool: Any, token: str) -> str:
+        return token
+
     monkeypatch.setattr(server, "load_snapshot", empty_snapshot)
+    monkeypatch.setattr(server.auth, "session_user", token_is_user)
     monkeypatch.setattr(server.library, "ensure_seeded", no_seed)
     monkeypatch.setattr(server.library, "load_library", empty_library)
     server.app.state.pool = None
     server.app.state.manager = server.ConnectionManager()
-    async with run_uvicorn(server.app, lifespan="off") as live:
+    async with run_uvicorn(server.app, lifespan="off", stub=True) as live:
         yield live

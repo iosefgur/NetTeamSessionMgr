@@ -17,6 +17,7 @@
 #include "model/GraphTypes.h"
 
 #include <QHash>
+#include <QNetworkRequest>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
@@ -58,8 +59,9 @@ public:
     explicit SyncClient(QObject* parent = nullptr);
     ~SyncClient() override;
 
-    // serverBase e.g. ws://localhost:8000 ; connects to <base>/ws/<userId>.
-    void open(const QUrl& serverBase, const QString& userId);
+    // serverBase e.g. ws://localhost:8000 ; connects to <base>/ws/<userId>
+    // authenticated with a session token from AuthClient (Authorization: Bearer).
+    void open(const QUrl& serverBase, const QString& userId, const QString& token);
     void close();
     bool isConnected() const;
     QString userId() const { return m_userId; }
@@ -90,6 +92,10 @@ signals:
     void connected();
     void disconnected();
     void connectionError(const QString& message);
+    // The server refused the session: 4401 not logged in / expired, 4409 the user is
+    // already connected from another client, 4000 replaced by a newer connection of
+    // this login. Log in again; no auto-reconnect. `reason` is user-readable.
+    void authenticationRequired(const QString& reason);
 
     void initGraph(const QJsonArray& objects, const QJsonArray& edges);
     void objectsLocked(const QStringList& ids, const QString& lockedBy);
@@ -103,6 +109,7 @@ signals:
     void serverError(const QString& code, const QString& message, const QStringList& ids);
 
 private:
+    QNetworkRequest request() const; // m_url + Authorization header
     enum class OpKind { Create, Update, Delete, Library };
     struct PendingLock {
         QPointer<QObject> context;
@@ -144,6 +151,7 @@ private:
     QWebSocket* m_socket = nullptr; // child of this
     QUrl m_url;
     QString m_userId;
+    QString m_token; // session token (bearer); never logged
     bool m_wantOpen = false;
     int m_reconnectDelayMs = 1000;
     int m_nextReqId = 1;

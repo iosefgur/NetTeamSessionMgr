@@ -23,10 +23,12 @@ from collections.abc import AsyncIterator, Iterable, Sequence
 from typing import Annotated, Any, Literal, Union
 
 import asyncpg
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, Header, WebSocket
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 from starlette.websockets import WebSocketState
 
+import auth
 import library
 from library import CategoryIn, ItemIn, LibraryError
 
@@ -41,6 +43,9 @@ SWEEP_INTERVAL_SECONDS: float = float(os.environ.get("LOCK_SWEEP_INTERVAL_SECOND
 DB_LOCK_TIMEOUT_MS: int = int(os.environ.get("DB_LOCK_TIMEOUT_MS", "5000"))
 MAX_IDS_PER_MESSAGE = 1000
 MAX_USER_ID_LEN = 64  # graph_objects.locked_by is VARCHAR(64)
+WS_CLOSE_UNAUTHORIZED = 4401  # WebSocket close code: not logged in / session invalid
+WS_CLOSE_ALREADY_CONNECTED = 4409  # the user is already connected from another client
+WS_CLOSE_REPLACED = 4000  # this client reconnected; the stale connection is closed
 CLOSURE_RETRIES = 3
 OUTBOUND_QUEUE_MAX = 5000
 
@@ -203,9 +208,10 @@ class Client:
     a single writer task, so concurrent producers (handler, sweeper, other
     users' handlers) never interleave sends and per-connection order is kept."""
 
-    def __init__(self, websocket: WebSocket, user_id: str) -> None:
+    def __init__(self, websocket: WebSocket, user_id: str, session: str = "") -> None:
         self.websocket = websocket
         self.user_id = user_id
+        self.session = session  # auth.token_hash of the login session this connection uses
         self.queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=OUTBOUND_QUEUE_MAX)
         self._writer: asyncio.Task[None] | None = None
         self.closed = False
@@ -220,9 +226,14 @@ class Client:
             self.closed = True
             asyncio.get_running_loop().create_task(self._force_close())
 
-    async def _force_close(self) -> None:
+    async def _force_close(self, code: int = 1013, reason: str = "") -> None:
         with contextlib.suppress(Exception):
-            await self.websocket.close(code=1013)
+            await self.websocket.close(code=code, reason=reason)
+
+    def kick(self, code: int, reason: str) -> None:
+        """Close this connection from another task (e.g. replaced by a reconnect)."""
+        self.closed = True
+        asyncio.get_running_loop().create_task(self._force_close(code, reason))
 
     def start_writer(self) -> None:
         self._writer = asyncio.create_task(self._writer_loop(), name=f"ws-writer-{self.user_id}")
@@ -259,6 +270,9 @@ class ConnectionManager:
 
     def user_connected(self, user_id: str) -> bool:
         return any(c.user_id == user_id for c in self.clients)
+
+    def user_clients(self, user_id: str) -> list[Client]:
+        return [c for c in self.clients if c.user_id == user_id]
 
     def unicast(self, client: Client, payload: dict[str, Any]) -> None:
         client.enqueue(dumps(payload))
@@ -779,6 +793,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     dsn = os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
     pool = await create_pool(dsn)
     await library.ensure_schema(pool)  # idempotent; upgrades databases created before 002
+    await auth.ensure_schema(pool)  # idempotent; upgrades databases created before 003
     manager = ConnectionManager()
     app.state.pool = pool
     app.state.manager = manager
@@ -800,6 +815,90 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+# ---------------------------------------------------------------------------
+# Accounts (HTTP): sign up, log in, log out. See auth.py and the sync-protocol
+# skill ("Authentication"). Errors are {"code": ..., "message": ...}.
+# ---------------------------------------------------------------------------
+
+class Credentials(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    user_id: str = Field(max_length=MAX_USER_ID_LEN)
+    password: str = Field(max_length=auth.MAX_PASSWORD_LEN)
+
+
+AUTH_STATUS = {
+    "INVALID_USER_ID": 400, "WEAK_PASSWORD": 400, "INVALID_CREDENTIALS": 401,
+    "SIGNUP_DISABLED": 403, "ACCOUNT_DISABLED": 403, "USER_EXISTS": 409, "ALREADY_CONNECTED": 409,
+    "TOO_MANY_ATTEMPTS": 429,
+}
+login_throttle = auth.LoginThrottle()
+
+
+def auth_error(code: str, message: str) -> JSONResponse:
+    return JSONResponse({"code": code, "message": message}, status_code=AUTH_STATUS.get(code, 400))
+
+
+def signup_allowed() -> bool:
+    return os.environ.get("VISIO_ALLOW_SIGNUP", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+async def _session_response(pool: asyncpg.Pool, user_id: str) -> dict[str, Any]:
+    token, expires = await auth.create_session(pool, user_id)
+    return {"user_id": user_id, "token": token, "expires_at": expires.isoformat()}
+
+
+@app.post("/auth/register", response_model=None)
+async def register(creds: Credentials) -> dict[str, Any] | JSONResponse:
+    if not signup_allowed():
+        return auth_error("SIGNUP_DISABLED", "sign-up is disabled on this server; ask your administrator")
+    pool: asyncpg.Pool = app.state.pool
+    try:
+        await auth.create_user(pool, creds.user_id, creds.password)
+    except auth.AuthError as exc:
+        return auth_error(exc.code, exc.message)
+    logger.info("account created: %s", creds.user_id)
+    return await _session_response(pool, creds.user_id)
+
+
+def already_connected_message(user_id: str) -> str:
+    return f"{user_id} is already logged in on another client; log out there first"
+
+
+def connected_elsewhere(mgr: ConnectionManager, user_id: str, session: str) -> bool:
+    """One client per user: True if ``user_id`` is connected with a different login session."""
+    return any(c.session != session for c in mgr.user_clients(user_id))
+
+
+@app.post("/auth/login", response_model=None)
+async def login(creds: Credentials,
+                authorization: Annotated[str | None, Header()] = None) -> dict[str, Any] | JSONResponse:
+    """``Authorization: Bearer <current token>`` (optional) lets the client that is
+    connected as this user log in again (e.g. re-entering its password)."""
+    if login_throttle.blocked(creds.user_id):
+        return auth_error("TOO_MANY_ATTEMPTS", "too many failed attempts; try again in a few minutes")
+    pool: asyncpg.Pool = app.state.pool
+    try:
+        user_id = await auth.authenticate(pool, creds.user_id, creds.password)
+    except auth.AuthError as exc:
+        if exc.code == "INVALID_CREDENTIALS":
+            login_throttle.failed(creds.user_id)
+        return auth_error(exc.code, exc.message)
+    login_throttle.succeeded(creds.user_id)
+    # Checked only after the password, so the online status is not revealed to strangers.
+    current = auth.bearer_token(authorization)
+    if connected_elsewhere(app.state.manager, user_id, auth.token_hash(current) if current else ""):
+        return auth_error("ALREADY_CONNECTED", already_connected_message(user_id))
+    return await _session_response(pool, user_id)
+
+
+@app.post("/auth/logout")
+async def logout(authorization: Annotated[str | None, Header()] = None) -> dict[str, str]:
+    token = auth.bearer_token(authorization)
+    if token:
+        await auth.delete_session(app.state.pool, token)
+    return {"status": "ok"}
+
+
 @app.websocket("/ws/{user_id}")
 async def ws_endpoint(websocket: WebSocket, user_id: str) -> None:
     if not user_id or len(user_id) > MAX_USER_ID_LEN:
@@ -808,7 +907,27 @@ async def ws_endpoint(websocket: WebSocket, user_id: str) -> None:
     pool: asyncpg.Pool = websocket.app.state.pool
     mgr: ConnectionManager = websocket.app.state.manager
     await websocket.accept()
-    client = Client(websocket, user_id)
+    # Login required: a session token of this very user. Accept first, then
+    # close with 4401 so the client can tell "log in again" from network errors.
+    token = auth.bearer_token(websocket.headers.get("authorization"))
+    try:
+        authed = await auth.session_user(pool, token) if token else None
+    except Exception:
+        logger.exception("session lookup failed for %s", user_id)
+        authed = None
+    if authed != user_id:
+        await websocket.close(code=WS_CLOSE_UNAUTHORIZED,
+                              reason="login required" if not token else "session expired or invalid; log in again")
+        return
+    # One client per user (no await between this check and register(): atomic).
+    session = auth.token_hash(token)
+    if connected_elsewhere(mgr, user_id, session):
+        await websocket.close(code=WS_CLOSE_ALREADY_CONNECTED, reason=already_connected_message(user_id))
+        return
+    for stale in mgr.user_clients(user_id):  # same login session: this client reconnected
+        mgr.unregister(stale)
+        stale.kick(WS_CLOSE_REPLACED, "replaced by a newer connection of this client")
+    client = Client(websocket, user_id, session)
     # Register before snapshotting so no broadcast between snapshot and
     # registration is lost; they are queued and delivered after INIT_GRAPH
     # (clients must ignore OBJECT_UPDATED whose version <= the known version).

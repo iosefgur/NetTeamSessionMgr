@@ -11,6 +11,7 @@
 #include "canvas/VisioScene.h"
 #include "model/LibraryHistory.h"
 #include "model/StencilLibrary.h"
+#include "net/AuthClient.h"
 #include "net/SyncClient.h"
 #include "undo/EditLock.h"
 #include "undo/GraphCommands.h"
@@ -28,6 +29,20 @@ using namespace visio;
 namespace {
 
 QString uid() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+
+// Connections need a session token: sign up (first time) or log in, then open.
+void openAuthenticated(SyncClient& sync, const QString& user)
+{
+    static QHash<QString, QString> tokens; // one session per test user
+    const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+    if (!tokens.contains(user)) {
+        const AuthClient::Result r =
+            AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), /*signUpIfMissing=*/true);
+        QVERIFY2(r.ok, qPrintable(r.code + QLatin1String(": ") + r.message));
+        tokens.insert(user, r.token);
+    }
+    sync.open(server, user, tokens.value(user));
+}
 
 struct Client {
     SyncClient sync;
@@ -47,7 +62,7 @@ struct Client {
                          [this](const QString& m, int) { lastAbort = m; });
         bool ready = false;
         QObject::connect(&sync, &SyncClient::initGraph, &sync, [&ready] { ready = true; });
-        sync.open(QUrl(qEnvironmentVariable("VISIO_E2E_URL")), user);
+        openAuthenticated(sync, user);
         QTRY_VERIFY_WITH_TIMEOUT(ready, 10000);
     }
 
@@ -238,7 +253,7 @@ private slots:
                          [&lastStatus](const QString& m, int) { lastStatus = m; });
         bool ready = false;
         QObject::connect(&sync, &SyncClient::initGraph, &sync, [&ready] { ready = true; });
-        sync.open(QUrl(qEnvironmentVariable("VISIO_E2E_URL")), user);
+        openAuthenticated(sync, user);
         QTRY_VERIFY_WITH_TIMEOUT(ready, 10000);
         sync.requestLibrary();
         QTRY_VERIFY_WITH_TIMEOUT(!lib.categories().isEmpty(), 5000); // seeded defaults
@@ -303,20 +318,13 @@ private slots:
         QCOMPARE(lib.item(item)->name, QStringLiteral("Core router"));
         QCOMPARE(lib.category(cat)->name, QStringLiteral("Mine"));
 
-        // Another session of the same user edits the item: undo must refuse.
-        SyncClient other;
-        bool otherReady = false;
-        QObject::connect(&other, &SyncClient::initGraph, &other, [&otherReady] { otherReady = true; });
-        other.open(QUrl(qEnvironmentVariable("VISIO_E2E_URL")), user);
-        QTRY_VERIFY_WITH_TIMEOUT(otherReady, 10000);
-        QJsonObject foreign = history.itemState(item);
-        foreign.insert("name", "Renamed elsewhere");
-        other.sendLibraryOp(QJsonObject{{"action", "ITEM_UPSERT"}, {"item", foreign}});
-        QTRY_COMPARE_WITH_TIMEOUT(lib.item(item)->name, QStringLiteral("Renamed elsewhere"), 5000);
-        const int index = history.stack()->index();
-        QVERIFY(!step([&] { history.undo(); }).isEmpty());
-        QCOMPARE(history.stack()->index(), index);
-        QCOMPARE(lib.item(item)->name, QStringLiteral("Renamed elsewhere"));
+        // One client per user: a second client cannot log in as this user while
+        // it is connected (so nobody else can change this personal library).
+        const auto second = AuthClient::loginBlocking(QUrl(qEnvironmentVariable("VISIO_E2E_URL")), user,
+                                                      QStringLiteral("e2e-password-123"), false);
+        QVERIFY(!second.ok);
+        QCOMPARE(second.code, QStringLiteral("ALREADY_CONNECTED"));
+        QVERIFY(sync.isConnected());
 
         // Clean up what this test created.
         sync.sendLibraryOp(QJsonObject{{"action", "CATEGORY_DELETE"}, {"id", cat}});
@@ -342,7 +350,7 @@ private slots:
                                  [this](const QString& m, int) { last = m; });
                 bool ready = false;
                 QObject::connect(&sync, &SyncClient::initGraph, &sync, [&ready] { ready = true; });
-                sync.open(QUrl(qEnvironmentVariable("VISIO_E2E_URL")), user);
+                openAuthenticated(sync, user);
                 QTRY_VERIFY_WITH_TIMEOUT(ready, 10000);
                 sync.requestLibrary(QStringLiteral("shared"));
             }
@@ -446,6 +454,55 @@ private slots:
         // The rename is a normal undoable step.
         QCOMPARE(a.undo(), QString());
         QTRY_COMPARE_WITH_TIMEOUT(b.props(n1).value("label"), QJsonValue("n"), 5000);
+    }
+
+    // Credentials login: no graph data without a valid session of that very user.
+    void connectionRequiresLogin()
+    {
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_L_") + uid().left(6);
+        const auto bad = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), false);
+        QVERIFY(!bad.ok);
+        QCOMPARE(bad.code, QStringLiteral("INVALID_CREDENTIALS")); // no such account yet
+
+        SyncClient sync;
+        bool gotGraph = false;
+        QString authReason;
+        QObject::connect(&sync, &SyncClient::initGraph, &sync, [&gotGraph] { gotGraph = true; });
+        QObject::connect(&sync, &SyncClient::authenticationRequired, &sync,
+                         [&authReason](const QString& r) { authReason = r; });
+        sync.open(server, user, QStringLiteral("forged-token"));
+        QTRY_VERIFY_WITH_TIMEOUT(!authReason.isEmpty(), 5000);
+        QVERIFY(!gotGraph);
+        QTest::qWait(1500); // no reconnect loop with the rejected token
+        QVERIFY(!sync.isConnected());
+
+        const auto ok = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(ok.ok, qPrintable(ok.message));
+        const auto wrong = AuthClient::loginBlocking(server, user, QStringLiteral("not-the-password"), false);
+        QCOMPARE(wrong.code, QStringLiteral("INVALID_CREDENTIALS"));
+        // A second client logs in before the first one connects ...
+        const auto secondLogin = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), false);
+        QVERIFY2(secondLogin.ok, qPrintable(secondLogin.message));
+        authReason.clear();
+        sync.open(server, user, ok.token);
+        QTRY_VERIFY_WITH_TIMEOUT(gotGraph, 10000);
+        QVERIFY(authReason.isEmpty());
+
+        // ... but cannot connect while the first one is: one client per user.
+        SyncClient second;
+        bool secondGraph = false;
+        QString secondReason;
+        QObject::connect(&second, &SyncClient::initGraph, &second, [&secondGraph] { secondGraph = true; });
+        QObject::connect(&second, &SyncClient::authenticationRequired, &second,
+                         [&secondReason](const QString& r) { secondReason = r; });
+        second.open(server, user, secondLogin.token);
+        QTRY_VERIFY_WITH_TIMEOUT(!secondReason.isEmpty(), 5000);
+        QVERIFY2(secondReason.contains(QLatin1String("already logged in")), qPrintable(secondReason));
+        QVERIFY(!secondGraph);
+        QTest::qWait(1500);
+        QVERIFY(!second.isConnected()); // no reconnect loop
+        QVERIFY(sync.isConnected());    // the first client is unaffected
     }
 };
 

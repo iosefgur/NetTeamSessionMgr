@@ -1,5 +1,6 @@
 // Usage: visio_designer [--server ws://localhost:8000] [--user User_A]
-// Without --user a connect dialog is shown.
+// A login dialog (log in or create an account) is always shown first;
+// --server / --user only pre-fill it. Cancelling it exits the application.
 
 #include "ui/MainWindow.h"
 
@@ -7,12 +8,12 @@
 #include <QCommandLineParser>
 #include <QFont>
 #include <QStyleFactory>
-#include <QTimer>
 #include <QUrl>
 
 int main(int argc, char* argv[])
 {
     QApplication app(argc, argv);
+    QApplication::setOrganizationName(QStringLiteral("NetTeamSessionMgr")); // QSettings location
     QApplication::setApplicationName(QStringLiteral("NetTeamSessionMgr"));
     QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
 
@@ -35,10 +36,10 @@ int main(int argc, char* argv[])
     parser.addHelpOption();
     parser.addVersionOption();
     const QCommandLineOption serverOpt(QStringList{QStringLiteral("s"), QStringLiteral("server")},
-                                       QStringLiteral("WebSocket server base URL."), QStringLiteral("url"),
-                                       QStringLiteral("ws://localhost:8000"));
+                                       QStringLiteral("WebSocket server base URL (pre-fills the login dialog)."),
+                                       QStringLiteral("url"));
     const QCommandLineOption userOpt(QStringList{QStringLiteral("u"), QStringLiteral("user")},
-                                     QStringLiteral("User id (1-64 chars)."), QStringLiteral("id"));
+                                     QStringLiteral("User name (pre-fills the login dialog)."), QStringLiteral("id"));
     parser.addOption(serverOpt);
     parser.addOption(userOpt);
     parser.process(app);
@@ -47,11 +48,10 @@ int main(int argc, char* argv[])
     window.show();
 
     const QString user = parser.value(userOpt).trimmed();
-    const QUrl server = QUrl::fromUserInput(parser.value(serverOpt));
-    if (!user.isEmpty())
-        window.connectTo(server, user);
-    else
-        QTimer::singleShot(0, &window, &visio::MainWindow::showConnectDialog);
+    const QString serverText = parser.value(serverOpt).trimmed();
+    const QUrl server = serverText.isEmpty() ? QUrl() : QUrl::fromUserInput(serverText);
+    if (!window.showLoginDialog(QString(), user, server))
+        return 0; // cancelled: nobody logged in
 
     return app.exec();
 }

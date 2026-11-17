@@ -89,7 +89,7 @@ DEFAULT_LIBRARY: list[dict[str, Any]] = [
         "name": "Network",
         "items": [
             ("Router", "router", 140, 80, {"hostname": "", "ip_address": "", "vendor": "", "model": ""}),
-            ("Switch", "switch", 140, 80, {"hostname": "", "ip_address": "", "ports": 48, "vlan": ""}),
+            ("Switch", "switch", 140, 80, {"hostname": "", "ip_address": "", "port_count": 48, "vlan": ""}),
             ("Firewall", "firewall", 140, 80, {"hostname": "", "ip_address": "", "policy": ""}),
             ("Server", "server", 140, 80, {"hostname": "", "ip_address": "", "os": "", "role": ""}),
             ("Workstation", "workstation", 140, 80, {"hostname": "", "ip_address": "", "user": ""}),

@@ -6,7 +6,7 @@ description: Canonical JSON WebSocket message contract, PostgreSQL schema, and l
 # WebSocket Synchronization & Locking Protocol
 
 ## Endpoint
-`ws://<host>:8000/ws/{user_id}`
+`ws://<host>:8000/ws/{user_id}` with header `Authorization: Bearer <token>` (login required since v1.4, see "Authentication").
 
 ## Database Schema (`graph_objects` & `graph_edges`)
 - `graph_objects`: `id (UUID PK)`, `object_type ('NODE'|'CONTAINER'|'EDGE')`, `parent_id (UUID NULL)`, `properties (JSONB)`, `locked_by (VARCHAR NULL)`, `lock_expires_at (TIMESTAMPTZ NULL)`, `version (INT DEFAULT 1)`.
@@ -110,3 +110,28 @@ description: Canonical JSON WebSocket message contract, PostgreSQL schema, and l
 ### Client conventions (Qt)
 - `SyncClient::sendLibraryOp(msg, context, cb)` resolves `cb` on the `LIBRARY` / `ERROR` carrying its `req_id`.
 - Library undo/redo (`LibraryHistory`) is separate from the drawing's stack; each step records the before/after state of one category or item **in its scope** and is refused unless the object still matches what that step left (a change by another session/user blocks it).
+
+## Authentication (v1.4; `backend/auth.py`, `migrations/003_users.sql`, client `net/AuthClient`, `ui/LoginDialog`)
+
+### HTTP endpoints (same host/port; `ws` -> `http`, `wss` -> `https`)
+- `POST /auth/register` `{"user_id","password"}` -> `200 {"user_id","token","expires_at"}`. Disabled with server env `VISIO_ALLOW_SIGNUP=0` (-> 403 `SIGNUP_DISABLED`).
+- `POST /auth/login` `{"user_id","password"}` -> same 200 body.
+- `POST /auth/logout` header `Authorization: Bearer <token>` -> `200 {"status":"ok"}` (session deleted).
+- Errors: `{"code","message"}` with status 400 `INVALID_USER_ID` / `WEAK_PASSWORD`, 401 `INVALID_CREDENTIALS` (same message for unknown user and wrong password), 403 `ACCOUNT_DISABLED` / `SIGNUP_DISABLED`, 409 `USER_EXISTS` (case-insensitive), 429 `TOO_MANY_ATTEMPTS` (5 failures / 5 min per user name). Malformed bodies -> FastAPI 422.
+- Rules: user_id `^[A-Za-z0-9_.@-]{1,64}$`; password 8-256 chars. Signing up with a user_id used before accounts existed claims that user's data (libraries, locks are keyed by user_id).
+
+### Storage
+- `users(user_id PK, password_hash 'scrypt$n$r$p$salt$hash', disabled, created_at, password_changed_at)`, unique `lower(user_id)`.
+- `user_sessions(token_hash = sha256 hex of the token PK, user_id FK ON DELETE CASCADE, expires_at)`; TTL 7 days. Tokens are never stored in clear, passwords never stored at all.
+- Admin: `python manage_users.py list | add <user> | passwd <user> | disable <user> | enable <user>` (passwd/disable end the user's sessions).
+
+### WebSocket
+- The server accepts, then closes with code **4401** (reason text for the user) if the token is missing, invalid, expired, disabled, or belongs to another user_id than the URL. No `INIT_GRAPH` is sent in that case.
+- **One client per user.** A user connected from one client cannot be connected from another:
+  - `POST /auth/login` -> 409 `ALREADY_CONNECTED` (checked after the password) unless the request carries `Authorization: Bearer <token>` of the session that is connected (the same client logging in again).
+  - WebSocket with a valid token of a *different* session than the connected one -> closed with **4409** (reason "<user> is already logged in on another client; ...").
+  - WebSocket with the *same* session token as the connected one (the client reconnecting after a network drop) -> the stale connection is closed with **4000** and the new one takes over (locks stay with the user).
+  - A crashed client's connection is dropped when the OS closes the socket; a silently lost one after the WebSocket ping timeout (~40 s).
+- Client: on any close code 4000-4999 `SyncClient` stops reconnecting and emits `authenticationRequired(reason)`; `MainWindow` shows the login dialog with the reason. Any other close keeps the auto-reconnect with the same token. Re-logging in as the user this window is already connected as keeps the current connection.
+- The password is only sent to `/auth/*`; use `wss://` / `https://` (TLS) whenever the server is not on localhost.
+
