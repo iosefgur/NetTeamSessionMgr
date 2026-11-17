@@ -87,6 +87,24 @@ visio_set_warnings(visio_app)
 add_executable(visio_designer WIN32 src/main.cpp)
 target_link_libraries(visio_designer PRIVATE visio_app)
 visio_set_warnings(visio_designer)
+# The app lives in its own folder (build/app) together with its deployed Qt
+# runtime, so the test executables in build/ keep using Qt from its install
+# directory (a platforms/ folder next to them breaks the offscreen tests).
+set_target_properties(visio_designer PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/app")
+
+# Windows: copy the Qt DLLs and plugins (platforms/qwindows.dll, styles, ...)
+# next to the exe after every build, so it starts without Qt on PATH.
+# windeployqt picks debug or release Qt libraries to match the build.
+if(WIN32)
+  get_target_property(_qmake_location Qt6::qmake IMPORTED_LOCATION)
+  get_filename_component(_qt_bin_dir "${_qmake_location}" DIRECTORY)
+  find_program(WINDEPLOYQT_EXECUTABLE NAMES windeployqt6 windeployqt HINTS "${_qt_bin_dir}" REQUIRED)
+  add_custom_command(TARGET visio_designer POST_BUILD
+    COMMAND "${WINDEPLOYQT_EXECUTABLE}" --no-translations --no-system-d3d-compiler --no-opengl-sw
+            --no-compiler-runtime --verbose 0 "$<TARGET_FILE:visio_designer>"
+    COMMENT "windeployqt: copying Qt runtime next to visio_designer.exe"
+    VERBATIM)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests (ctest --test-dir frontend/build --output-on-failure)
