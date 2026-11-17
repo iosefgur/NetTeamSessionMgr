@@ -88,7 +88,8 @@ MainWindow::MainWindow(QWidget* parent)
     auto* dock = new QDockWidget(tr("Shapes"), this);
     dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
     m_library = new StencilLibrary(this);
-    m_palette = new StencilPalette(m_library, m_sync, dock);
+    m_sharedLibrary = new StencilLibrary(this);
+    m_palette = new StencilPalette(m_library, m_sharedLibrary, m_sync, dock);
     dock->setWidget(m_palette);
     addDockWidget(Qt::LeftDockWidgetArea, dock);
 
@@ -137,12 +138,15 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_coordinator, &UndoCoordinator::statusMessage, this, &MainWindow::showStatus);
     connect(m_coordinator, &UndoCoordinator::availabilityChanged, this, &MainWindow::updateActions);
 
-    connect(m_sync, &SyncClient::libraryReceived, m_library, &StencilLibrary::setFromJson);
+    connect(m_sync, &SyncClient::libraryReceived, this, [this](const QJsonArray& categories, const QString& scope) {
+        (scope == QLatin1String("shared") ? m_sharedLibrary : m_library)->setFromJson(categories);
+    });
     connect(m_palette->history(), &LibraryHistory::statusMessage, this, &MainWindow::showStatus);
     connect(m_sync, &SyncClient::connected, this, [this] {
         m_connLabel->setText(tr("Connected as %1").arg(m_userId));
         m_ribbon->setUserText(m_userId);
-        m_sync->requestLibrary();
+        m_sync->requestLibrary(QStringLiteral("personal"));
+        m_sync->requestLibrary(QStringLiteral("shared"));
         m_palette->history()->clear(); // the library may have changed while we were away
         m_palette->updateActions();
     });
@@ -171,7 +175,7 @@ MainWindow::~MainWindow()
     // destroy dependents before their dependencies.
     for (QObject* src : {static_cast<QObject*>(m_sync), static_cast<QObject*>(m_scene),
                          static_cast<QObject*>(m_coordinator), static_cast<QObject*>(m_undoStack),
-                         static_cast<QObject*>(m_view), static_cast<QObject*>(m_library),
+                         static_cast<QObject*>(m_view), static_cast<QObject*>(m_library), static_cast<QObject*>(m_sharedLibrary),
                          static_cast<QObject*>(m_findPane), static_cast<QObject*>(m_findDock)})
         if (src)
             src->disconnect(this);

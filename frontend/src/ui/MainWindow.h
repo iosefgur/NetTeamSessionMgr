@@ -94,7 +94,8 @@ private:
     SyncClient* m_sync = nullptr;           // child of this
     VisioScene* m_scene = nullptr;          // child of this
     CanvasView* m_view = nullptr;           // central widget
-    StencilLibrary* m_library = nullptr;    // child of this
+    StencilLibrary* m_library = nullptr;    // child of this: personal "My Shapes"
+    StencilLibrary* m_sharedLibrary = nullptr; // child of this: team-wide "Team Shapes"
     StencilPalette* m_palette = nullptr;    // inside a dock
     QUndoStack* m_undoStack = nullptr;      // child of this
     UndoCoordinator* m_coordinator = nullptr; // child of this

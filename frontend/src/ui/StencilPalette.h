@@ -12,12 +12,14 @@
 
 class QAction;
 class QLineEdit;
+class QTabBar;
 
 namespace visio {
 
 inline constexpr const char* kStencilMimeType = "application/x-visio-stencil";      // JSON StencilItem
 inline constexpr const char* kLibraryClipMimeType = "application/x-visio-library";  // clipboard
 
+class LibraryCommand;
 class LibraryHistory;
 class StencilLibrary;
 class SyncClient;
@@ -40,7 +42,12 @@ public:
     enum Role { IdRole = Qt::UserRole, KindRole, ItemJsonRole };
     enum Kind { CategoryKind = 1, ItemKind = 2 };
 
-    StencilPalette(StencilLibrary* library, SyncClient* sync, QWidget* parent = nullptr);
+    // personal: this user's library ("My Shapes"); shared: the team-wide catalog
+    // ("Team Shapes"), stored in the same database and visible to every user.
+    StencilPalette(StencilLibrary* personal, StencilLibrary* shared, SyncClient* sync, QWidget* parent = nullptr);
+
+    QString currentScope() const; // "personal" | "shared"
+    void setCurrentScope(const QString& scope);
 
     QTreeWidget* tree() const { return m_tree; }
     // Separate undo history for library edits (not the drawing's stack).
@@ -53,6 +60,7 @@ public slots:
     void deleteSelected();
     void copySelected();
     void paste();
+    void copyToOtherScope(); // My Shapes -> Team Shapes (publish) or back
     void updateActions(); // enabled state depends on connection, selection and clipboard
     void undoLibrary();   // asks first, then undoes the last library change
     void redoLibrary();
@@ -61,11 +69,17 @@ private:
     void rebuild();
     void applyFilter();
     QString selectedCategoryId() const; // category itself or the item's category
+    LibraryCommand* newCommand(int kind, const QString& id, const QJsonObject& before, const QJsonObject& after,
+                               const QString& text) const; // in the current scope
+    static QString scopeTitle(const QString& scope);
     // Yes/No confirmation before a library change is sent to the server.
     bool confirm(const QString& title, const QString& question);
     void showContextMenu(const QPoint& pos);
 
-    StencilLibrary* m_library = nullptr; // not owned
+    StencilLibrary* m_personal = nullptr; // not owned
+    StencilLibrary* m_shared = nullptr;   // not owned
+    StencilLibrary* m_library = nullptr;  // the one shown (m_personal or m_shared)
+    QTabBar* m_scopeTabs = nullptr;
     SyncClient* m_sync = nullptr;        // not owned
     LibraryHistory* m_history = nullptr; // child
     StencilTree* m_tree = nullptr;
@@ -76,6 +90,7 @@ private:
     QAction* m_delete = nullptr;
     QAction* m_copy = nullptr;
     QAction* m_paste = nullptr;
+    QAction* m_copyToOther = nullptr;
     QAction* m_undo = nullptr;
     QAction* m_redo = nullptr;
     QSet<QString> m_collapsed; // category ids the user collapsed (kept across reloads)

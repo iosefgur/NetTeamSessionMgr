@@ -1,0 +1,1 @@
+ .\frontend\build\visio_designer.exe --server ws://localhost:8000 --user User_B

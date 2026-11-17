@@ -78,9 +78,11 @@ QStringList SyncClient::sortedUnique(QStringList ids)
     return ids;
 }
 
-void SyncClient::requestLibrary()
+void SyncClient::requestLibrary(const QString& scope)
 {
-    send(QJsonObject{{QStringLiteral("action"), QStringLiteral("LIBRARY_GET")}, {QStringLiteral("req_id"), nextReqId()}});
+    send(QJsonObject{{QStringLiteral("action"), QStringLiteral("LIBRARY_GET")},
+                     {QStringLiteral("req_id"), nextReqId()},
+                     {QStringLiteral("scope"), scope}});
 }
 
 int SyncClient::sendLibraryOp(QJsonObject msg, QObject* context, OpCallback cb)
@@ -412,7 +414,8 @@ void SyncClient::onTextMessage(const QString& text)
     } else if (event == QLatin1String("OBJECT_DELETED")) {
         handleDeleted(msg);
     } else if (event == QLatin1String("LIBRARY")) {
-        emit libraryReceived(msg.value(QStringLiteral("categories")).toArray());
+        emit libraryReceived(msg.value(QStringLiteral("categories")).toArray(),
+                             msg.value(QStringLiteral("scope")).toString(QStringLiteral("personal")));
         // Resolve after the model was updated. After a CONFLICT the ERROR (same
         // req_id) already resolved the op, so this reload finds nothing.
         if (const auto reqId = reqIdOf(msg)) {

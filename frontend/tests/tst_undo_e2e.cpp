@@ -321,6 +321,75 @@ private slots:
         sync.sendLibraryOp(QJsonObject{{"action", "CATEGORY_DELETE"}, {"id", cat}});
         QTest::qWait(200);
     }
+
+    // Team Shapes: A's undoable changes reach B; B's later edit blocks A's undo.
+    void sharedLibraryUndoAcrossUsers()
+    {
+        struct LibClient {
+            SyncClient sync;
+            StencilLibrary personal, shared;
+            LibraryHistory history{&personal, &sync};
+            QString last;
+            explicit LibClient(const QString& user)
+            {
+                history.setSharedLibrary(&shared);
+                QObject::connect(&sync, &SyncClient::libraryReceived, &sync,
+                                 [this](const QJsonArray& cats, const QString& scope) {
+                                     (scope == QLatin1String("shared") ? shared : personal).setFromJson(cats);
+                                 });
+                QObject::connect(&history, &LibraryHistory::statusMessage, &history,
+                                 [this](const QString& m, int) { last = m; });
+                bool ready = false;
+                QObject::connect(&sync, &SyncClient::initGraph, &sync, [&ready] { ready = true; });
+                sync.open(QUrl(qEnvironmentVariable("VISIO_E2E_URL")), user);
+                QTRY_VERIFY_WITH_TIMEOUT(ready, 10000);
+                sync.requestLibrary(QStringLiteral("shared"));
+            }
+            QString step(const std::function<void()>& f)
+            {
+                last.clear();
+                f();
+                if (!QTest::qWaitFor([this] { return !last.isEmpty(); }, 10000))
+                    return QStringLiteral("timeout");
+                return last.startsWith(QStringLiteral("Saved")) ? QString() : last;
+            }
+        };
+        LibClient a(QStringLiteral("E2E_SA_") + uid().left(6));
+        LibClient b(QStringLiteral("E2E_SB_") + uid().left(6));
+        const QString shared = QStringLiteral("shared");
+        const QString cat = uid(), item = uid();
+        StencilItem it;
+        it.id = item;
+        it.name = QStringLiteral("Team router");
+        QJsonObject catJson{{"id", cat}, {"name", "Team"}, {"sort_order", 1000}, {"items", QJsonArray{it.toJson()}}};
+        QCOMPARE(a.step([&] { a.history.submit(new LibraryCommand(LibraryCommand::Category, cat, {}, catJson, "Publish", shared)); }), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.shared.item(item) != nullptr, 5000); // B sees it
+        QVERIFY(a.personal.category(cat) == nullptr);                   // not in A's own library
+
+        QJsonObject renamed = a.history.itemState(item, shared);
+        renamed.insert("name", "Core router");
+        QCOMPARE(a.step([&] { a.history.submit(new LibraryCommand(LibraryCommand::Item, item, a.history.itemState(item, shared), renamed, "Rename", shared)); }), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(b.shared.item(item)->name, QStringLiteral("Core router"), 5000);
+        QCOMPARE(a.step([&] { a.history.undo(); }), QString()); // own undo works
+        QTRY_COMPARE_WITH_TIMEOUT(b.shared.item(item)->name, QStringLiteral("Team router"), 5000);
+        QCOMPARE(a.step([&] { a.history.redo(); }), QString());
+
+        // B (another user) changes the shared item: A may not undo over it.
+        QJsonObject bEdit = b.history.itemState(item, shared);
+        QTRY_COMPARE_WITH_TIMEOUT(b.shared.item(item)->name, QStringLiteral("Core router"), 5000);
+        bEdit = b.history.itemState(item, shared);
+        bEdit.insert("name", "Edited by B");
+        QCOMPARE(b.step([&] { b.history.submit(new LibraryCommand(LibraryCommand::Item, item, b.history.itemState(item, shared), bEdit, "B edit", shared)); }), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(a.shared.item(item)->name, QStringLiteral("Edited by B"), 5000);
+        const int index = a.history.stack()->index();
+        QVERIFY(!a.step([&] { a.history.undo(); }).isEmpty());
+        QCOMPARE(a.history.stack()->index(), index);
+        QTRY_COMPARE_WITH_TIMEOUT(b.shared.item(item)->name, QStringLiteral("Edited by B"), 5000);
+
+        // Clean up the shared catalog.
+        a.sync.sendLibraryOp(QJsonObject{{"action", "CATEGORY_DELETE"}, {"id", cat}, {"scope", "shared"}});
+        QTRY_VERIFY_WITH_TIMEOUT(b.shared.category(cat) == nullptr, 5000);
+    }
 };
 
 QTEST_MAIN(TstUndoE2E)

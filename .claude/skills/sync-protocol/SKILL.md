@@ -86,3 +86,27 @@ description: Canonical JSON WebSocket message contract, PostgreSQL schema, and l
 - **DELETE has no `expected_version`**: undo/redo of deletes verifies versions client-side after `LOCK_ACK` (small known race).
 - **DELETE `LOCK_REQUIRED`**: the client does NOT auto-lock the extra ids and retry (that could cascade-delete edges another user just attached, which undo can't restore); it aborts and asks the user to retry.
 - **Reconnect**: receiving `INIT_GRAPH` clears the local undo stack.
+
+## Stencil Libraries (v1.2 personal, v1.3 shared scope; `backend/library.py`)
+
+### Storage
+- `stencil_categories (id UUID PK, owner_id VARCHAR(64), name, sort_order, version, updated_at)` and `stencil_items (id UUID PK, category_id FK ON DELETE CASCADE, name, shape, width, height, properties JSONB, style JSONB, sort_order, version, updated_at)`.
+- A personal library belongs to `owner_id = <user_id>` and is seeded with defaults on first connect.
+- The **shared (team) catalog** belongs to `owner_id = ''` (`library.SHARED_OWNER`). User ids are 1-64 chars, so no user can own those rows; the per-owner checks therefore also keep the two scopes apart (a message in one scope gets `NOT_FOUND` for ids of the other). It is not seeded.
+
+### Client -> Server (all accept optional `"scope": "personal" | "shared"`, default `"personal"`)
+- `{"action": "LIBRARY_GET", "req_id": 1, "scope": "shared"}`
+- `{"action": "CATEGORY_UPSERT", "category": {"id", "name", "sort_order", "items"?: [<item>]}, "expected_version"?: 3, "scope"}` - create (with optional items) or rename/reorder (`items` forbidden on update).
+- `{"action": "CATEGORY_DELETE", "id": "...", "scope"}` - cascades to its items.
+- `{"action": "ITEM_UPSERT", "item": {"id", "category_id", "name", "shape", "width", "height", "properties", "style", "sort_order"}, "expected_version"?: 2, "scope"}` - create or update (may move between categories of the same scope).
+- `{"action": "ITEM_DELETE", "id": "...", "scope"}`
+
+### Server -> Client
+- `{"event": "LIBRARY", "req_id": 1 | null, "scope": "personal" | "shared", "categories": [{"id", "name", "sort_order", "version", "items": [{..., "category_id", "version"}]}]}`
+  - Sent on connect for the personal scope only. Clients request the shared catalog with `LIBRARY_GET` scope `shared`.
+  - After every successful change the full library of that scope is pushed: personal -> every connection of that user; shared -> **every** connection. The requester's copy carries its `req_id` (others get `null`).
+- Failures: `ERROR` with the request's `req_id` (`NOT_FOUND`, `CONFLICT` on stale `expected_version`, `ALREADY_EXISTS`, `INVALID_MESSAGE`). After `CONFLICT` the server also unicasts a fresh `LIBRARY` of that scope with the same `req_id`.
+
+### Client conventions (Qt)
+- `SyncClient::sendLibraryOp(msg, context, cb)` resolves `cb` on the `LIBRARY` / `ERROR` carrying its `req_id`.
+- Library undo/redo (`LibraryHistory`) is separate from the drawing's stack; each step records the before/after state of one category or item **in its scope** and is refused unless the object still matches what that step left (a change by another session/user blocks it).

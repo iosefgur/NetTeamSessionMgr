@@ -22,6 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 MIGRATION_FILE = Path(__file__).parent / "migrations" / "002_stencil_library.sql"
 
 MAX_PROPERTIES = 200
+# Owner id of the team-wide shared catalog. User ids are 1-64 characters, so no
+# real user can own (or reach through the per-owner checks) these rows.
+SHARED_OWNER = ""
 MAX_ITEMS_PER_CATEGORY = 500
 
 Name = Annotated[str, Field(min_length=1, max_length=128)]

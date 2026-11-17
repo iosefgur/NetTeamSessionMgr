@@ -108,30 +108,40 @@ class UnlockMsg(_Msg):
 
 
 # ---- per-user stencil library (protocol v1.2, see SKILL.md) ----
+# scope "personal" (default): the caller's own library.
+# scope "shared": the team-wide catalog every user can read and edit (v1.3).
+LibraryScope = Literal["personal", "shared"]
+
+
 class LibraryGetMsg(_Msg):
     action: Literal["LIBRARY_GET"]
+    scope: LibraryScope = "personal"
 
 
 class CategoryUpsertMsg(_Msg):
     action: Literal["CATEGORY_UPSERT"]
     category: CategoryIn
     expected_version: int | None = None
+    scope: LibraryScope = "personal"
 
 
 class CategoryDeleteMsg(_Msg):
     action: Literal["CATEGORY_DELETE"]
     id: uuid.UUID
+    scope: LibraryScope = "personal"
 
 
 class ItemUpsertMsg(_Msg):
     action: Literal["ITEM_UPSERT"]
     item: ItemIn
     expected_version: int | None = None
+    scope: LibraryScope = "personal"
 
 
 class ItemDeleteMsg(_Msg):
     action: Literal["ITEM_DELETE"]
     id: uuid.UUID
+    scope: LibraryScope = "personal"
 
 
 ClientMessage = Annotated[
@@ -654,49 +664,66 @@ async def _sweeper_loop(pool: asyncpg.Pool, mgr: ConnectionManager) -> None:
 # Stencil library (per-user customization)
 # ---------------------------------------------------------------------------
 
-async def library_event(pool: asyncpg.Pool, user_id: str, req_id: ReqId = None) -> dict[str, Any]:
-    return {"event": "LIBRARY", "req_id": req_id, "categories": await library.load_library(pool, user_id)}
+def library_owner(client: Client, scope: str) -> str:
+    """Rows of the shared catalog belong to library.SHARED_OWNER, which can never
+    be a real user id, so the per-owner checks also keep the scopes apart."""
+    return library.SHARED_OWNER if scope == "shared" else client.user_id
+
+
+async def library_event(pool: asyncpg.Pool, user_id: str, req_id: ReqId = None,
+                        scope: str = "personal") -> dict[str, Any]:
+    owner = library.SHARED_OWNER if scope == "shared" else user_id
+    return {"event": "LIBRARY", "req_id": req_id, "scope": scope,
+            "categories": await library.load_library(pool, owner)}
 
 
 async def _library_op(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: _Msg, op: Any) -> None:
-    """Runs one library mutation, then pushes the user's full library to every
-    connection of that user (the requester's copy carries its req_id)."""
+    """Runs one library mutation, then pushes the full library of that scope: a
+    personal library to every connection of its user, the shared catalog to every
+    connection. The requester's copy carries its req_id."""
     action = getattr(msg, "action", None)
+    scope = getattr(msg, "scope", "personal")
     try:
         await op()
     except LibraryError as exc:
         mgr.unicast(client, error_event(exc.code, exc.message, action=action, req_id=msg.req_id, ids=exc.ids))
         if exc.code == "CONFLICT":  # resync the stale client
-            mgr.unicast(client, await library_event(pool, client.user_id, msg.req_id))
+            mgr.unicast(client, await library_event(pool, client.user_id, msg.req_id, scope))
         return
-    event = await library_event(pool, client.user_id)
-    mgr.send_to_user(client.user_id, event, exclude=client)
+    event = await library_event(pool, client.user_id, scope=scope)
+    if scope == "shared":
+        mgr.broadcast(event, exclude=client)
+    else:
+        mgr.send_to_user(client.user_id, event, exclude=client)
     mgr.unicast(client, {**event, "req_id": msg.req_id})
 
 
 async def handle_library_get(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: LibraryGetMsg) -> None:
-    await library.ensure_seeded(pool, client.user_id)
-    mgr.unicast(client, await library_event(pool, client.user_id, msg.req_id))
+    if msg.scope == "personal":
+        await library.ensure_seeded(pool, client.user_id)
+    mgr.unicast(client, await library_event(pool, client.user_id, msg.req_id, msg.scope))
 
 
 async def handle_category_upsert(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client,
                                  msg: CategoryUpsertMsg) -> None:
     await _library_op(pool, mgr, client, msg, lambda: library.upsert_category(
-        pool, client.user_id, msg.category, msg.expected_version))
+        pool, library_owner(client, msg.scope), msg.category, msg.expected_version))
 
 
 async def handle_category_delete(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client,
                                  msg: CategoryDeleteMsg) -> None:
-    await _library_op(pool, mgr, client, msg, lambda: library.delete_category(pool, client.user_id, msg.id))
+    await _library_op(pool, mgr, client, msg, lambda: library.delete_category(
+        pool, library_owner(client, msg.scope), msg.id))
 
 
 async def handle_item_upsert(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: ItemUpsertMsg) -> None:
     await _library_op(pool, mgr, client, msg, lambda: library.upsert_item(
-        pool, client.user_id, msg.item, msg.expected_version))
+        pool, library_owner(client, msg.scope), msg.item, msg.expected_version))
 
 
 async def handle_item_delete(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: ItemDeleteMsg) -> None:
-    await _library_op(pool, mgr, client, msg, lambda: library.delete_item(pool, client.user_id, msg.id))
+    await _library_op(pool, mgr, client, msg, lambda: library.delete_item(
+        pool, library_owner(client, msg.scope), msg.id))
 
 
 HANDLERS = {

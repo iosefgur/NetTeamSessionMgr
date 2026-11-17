@@ -17,6 +17,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QTabBar>
 #include <QToolBar>
 #include <QUndoStack>
 #include <QUuid>
@@ -71,14 +72,24 @@ QMimeData* StencilTree::mimeData(const QList<QTreeWidgetItem*>& items) const
 // StencilPalette
 // ---------------------------------------------------------------------------
 
-StencilPalette::StencilPalette(StencilLibrary* library, SyncClient* sync, QWidget* parent)
+StencilPalette::StencilPalette(StencilLibrary* personal, StencilLibrary* shared, SyncClient* sync, QWidget* parent)
     : QWidget(parent)
-    , m_library(library)
+    , m_personal(personal)
+    , m_shared(shared)
+    , m_library(personal)
     , m_sync(sync)
-    , m_history(new LibraryHistory(library, sync, this))
+    , m_history(new LibraryHistory(personal, sync, this))
     , m_tree(new StencilTree(this))
     , m_search(new QLineEdit(this))
 {
+    m_history->setSharedLibrary(shared);
+    m_scopeTabs = new QTabBar(this);
+    m_scopeTabs->setExpanding(true);
+    m_scopeTabs->setDrawBase(false);
+    m_scopeTabs->addTab(tr("My Shapes"));
+    m_scopeTabs->addTab(tr("Team Shapes"));
+    m_scopeTabs->setTabToolTip(0, tr("Your personal shapes library"));
+    m_scopeTabs->setTabToolTip(1, tr("Shared shapes database: every user sees and can edit these"));
     m_search->setPlaceholderText(tr("Search shapes"));
     m_search->setClearButtonEnabled(true);
 
@@ -102,6 +113,10 @@ StencilPalette::StencilPalette(StencilLibrary* library, SyncClient* sync, QWidge
     bar->addSeparator();
     m_copy = mk(QStringLiteral("copy"), tr("Copy"), QKeySequence::Copy, &StencilPalette::copySelected);
     m_paste = mk(QStringLiteral("paste"), tr("Paste"), QKeySequence::Paste, &StencilPalette::paste);
+    m_copyToOther = new QAction(visioIcon(QStringLiteral("duplicate")), tr("Copy to Team Shapes"), this);
+    connect(m_copyToOther, &QAction::triggered, this, &StencilPalette::copyToOtherScope);
+    addAction(m_copyToOther);
+    bar->addAction(m_copyToOther);
     bar->addSeparator();
     // No shortcuts here: Ctrl+Z / Ctrl+Y are routed by MainWindow to whichever
     // history has the focus (two actions on one key would be ambiguous).
@@ -112,12 +127,24 @@ StencilPalette::StencilPalette(StencilLibrary* library, SyncClient* sync, QWidge
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(4, 4, 4, 4);
     layout->setSpacing(4);
+    layout->addWidget(m_scopeTabs);
     layout->addWidget(m_search);
     layout->addWidget(bar);
     layout->addWidget(m_tree, 1);
     setMinimumWidth(200);
 
-    connect(m_library, &StencilLibrary::changed, this, &StencilPalette::rebuild);
+    connect(m_personal, &StencilLibrary::changed, this, [this] {
+        if (m_library == m_personal)
+            rebuild();
+    });
+    connect(m_shared, &StencilLibrary::changed, this, [this] {
+        if (m_library == m_shared)
+            rebuild();
+    });
+    connect(m_scopeTabs, &QTabBar::currentChanged, this, [this](int index) {
+        m_library = index == 1 ? m_shared : m_personal;
+        rebuild();
+    });
     connect(m_search, &QLineEdit::textChanged, this, &StencilPalette::applyFilter);
     connect(m_tree, &QTreeWidget::itemSelectionChanged, this, &StencilPalette::updateActions);
     connect(m_tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* it) {
@@ -204,6 +231,11 @@ void StencilPalette::updateActions()
     m_delete->setEnabled(online && cur);
     m_copy->setEnabled(cur != nullptr);
     m_paste->setEnabled(online && !clipboardPayload().isEmpty());
+    const bool shared = currentScope() == QLatin1String("shared");
+    m_copyToOther->setText(shared ? tr("Copy to My Shapes") : tr("Copy to Team Shapes"));
+    m_copyToOther->setToolTip(shared ? tr("Copy the selection into your personal library")
+                                     : tr("Publish a copy of the selection to the shared Team Shapes database"));
+    m_copyToOther->setEnabled(online && cur != nullptr);
     const QUndoStack* stack = m_history->stack();
     m_undo->setEnabled(online && m_history->canUndo());
     m_redo->setEnabled(online && m_history->canRedo());
@@ -211,6 +243,29 @@ void StencilPalette::updateActions()
                                         : tr("Undo library change"));
     m_redo->setToolTip(stack->canRedo() ? tr("Redo %1 (Shapes library)").arg(stack->redoText())
                                         : tr("Redo library change"));
+}
+
+QString StencilPalette::currentScope() const
+{
+    return m_scopeTabs->currentIndex() == 1 ? QStringLiteral("shared") : QStringLiteral("personal");
+}
+
+void StencilPalette::setCurrentScope(const QString& scope)
+{
+    m_scopeTabs->setCurrentIndex(scope == QLatin1String("shared") ? 1 : 0);
+}
+
+QString StencilPalette::scopeTitle(const QString& scope)
+{
+    return scope == QLatin1String("shared") ? tr("Team Shapes") : tr("My Shapes");
+}
+
+LibraryCommand* StencilPalette::newCommand(int kind, const QString& id, const QJsonObject& before,
+                                           const QJsonObject& after, const QString& text) const
+{
+    const QString scope = currentScope();
+    return new LibraryCommand(LibraryCommand::Kind(kind), id, before, after,
+                              scope == QLatin1String("shared") ? tr("%1 (Team Shapes)").arg(text) : text, scope);
 }
 
 bool StencilPalette::confirm(const QString& title, const QString& question)
@@ -258,7 +313,7 @@ void StencilPalette::newCategory()
     const StencilCategory cat{newUuid(), name.left(128), m_library->nextCategoryOrder(), 0, {}};
     if (!confirm(tr("New Category"), tr("Create category \"%1\"?").arg(cat.name)))
         return;
-    m_history->submit(new LibraryCommand(LibraryCommand::Category, cat.id, {}, cat.toJson(true),
+    m_history->submit(newCommand(LibraryCommand::Category, cat.id, {}, cat.toJson(true),
                                          tr("New Category \"%1\"").arg(cat.name)));
 }
 
@@ -278,7 +333,7 @@ void StencilPalette::newItem()
     if (!confirm(tr("New Shape"),
                  tr("Add shape \"%1\" to category \"%2\"?").arg(out.name, cat ? cat->name : QString())))
         return;
-    m_history->submit(new LibraryCommand(LibraryCommand::Item, out.id, {}, out.toJson(),
+    m_history->submit(newCommand(LibraryCommand::Item, out.id, {}, out.toJson(),
                                          tr("New Shape \"%1\"").arg(out.name)));
 }
 
@@ -292,7 +347,7 @@ void StencilPalette::editSelected()
         const StencilCategory* cat = m_library->category(id);
         if (!cat)
             return;
-        const QJsonObject before = m_history->categoryState(id); // detects changes while the dialog is open
+        const QJsonObject before = m_history->categoryState(id, currentScope()); // detects changes while the dialog is open
         bool ok = false;
         const QString name = QInputDialog::getText(this, tr("Rename Category"), tr("Category name:"),
                                                    QLineEdit::Normal, cat->name, &ok)
@@ -306,7 +361,7 @@ void StencilPalette::editSelected()
             return;
         QJsonObject after = before;
         after.insert(QStringLiteral("name"), name.left(128));
-        m_history->submit(new LibraryCommand(LibraryCommand::Category, id, before, after,
+        m_history->submit(newCommand(LibraryCommand::Category, id, before, after,
                                              tr("Rename Category \"%1\"").arg(oldName)));
         return;
     }
@@ -314,17 +369,22 @@ void StencilPalette::editSelected()
     if (!found)
         return;
     const StencilItem original = *found;
-    const QJsonObject before = m_history->itemState(id); // detects changes while the dialog is open
+    const QJsonObject before = m_history->itemState(id, currentScope()); // detects changes while the dialog is open
     StencilItemDialog dlg(original, m_library->categories(), this);
     if (dlg.exec() != QDialog::Accepted)
         return;
-    const QJsonObject after = dlg.result().toJson();
+    const StencilItem updated = dlg.result();
+    const QJsonObject after = updated.toJson();
     if (after == before)
         return; // nothing changed
-    if (!confirm(tr("Edit Shape"), tr("Save the changes to shape \"%1\"?").arg(original.name)))
+    const QString question = updated.name == original.name
+                                 ? tr("Save the changes to shape \"%1\"?").arg(updated.name)
+                                 : tr("Save the changes to shape \"%1\" (renamed from \"%2\")?")
+                                       .arg(updated.name, original.name);
+    if (!confirm(tr("Edit Shape"), question))
         return;
-    m_history->submit(new LibraryCommand(LibraryCommand::Item, id, before, after,
-                                         tr("Edit Shape \"%1\"").arg(original.name)));
+    m_history->submit(newCommand(LibraryCommand::Item, id, before, after,
+                                 tr("Edit Shape \"%1\"").arg(updated.name)));
 }
 
 void StencilPalette::deleteSelected()
@@ -342,7 +402,7 @@ void StencilPalette::deleteSelected()
     if (!confirm(tr("Delete"), question)) // the one confirmation for deletes
         return;
     const LibraryCommand::Kind kind = isCategory ? LibraryCommand::Category : LibraryCommand::Item;
-    m_history->submit(new LibraryCommand(kind, id, m_history->state(kind, id), {},
+    m_history->submit(newCommand(kind, id, m_history->state(kind, id, currentScope()), {},
                                          isCategory ? tr("Delete Category \"%1\"").arg(cur->text(0))
                                                     : tr("Delete Shape \"%1\"").arg(cur->text(0))));
 }
@@ -389,7 +449,7 @@ void StencilPalette::paste()
         if (!confirm(tr("Paste"), tr("Paste category \"%1\" with %n shape(s)?", nullptr, int(cat.items.size()))
                                       .arg(cat.name)))
             return;
-        m_history->submit(new LibraryCommand(LibraryCommand::Category, cat.id, {}, cat.toJson(true),
+        m_history->submit(newCommand(LibraryCommand::Category, cat.id, {}, cat.toJson(true),
                                              tr("Paste Category \"%1\"").arg(cat.name)));
     } else if (kind == QLatin1String("item")) {
         StencilItem it = StencilItem::fromJson(payload.value(QStringLiteral("item")).toObject());
@@ -406,9 +466,83 @@ void StencilPalette::paste()
         const StencilCategory* cat = m_library->category(target);
         if (!confirm(tr("Paste"), tr("Paste shape \"%1\" into category \"%2\"?").arg(it.name, cat ? cat->name : QString())))
             return;
-        m_history->submit(new LibraryCommand(LibraryCommand::Item, it.id, {}, it.toJson(),
+        m_history->submit(newCommand(LibraryCommand::Item, it.id, {}, it.toJson(),
                                              tr("Paste Shape \"%1\"").arg(it.name)));
     }
+}
+
+void StencilPalette::copyToOtherScope()
+{
+    const QTreeWidgetItem* cur = m_tree->currentItem();
+    if (!cur)
+        return;
+    const QString from = currentScope();
+    const QString to = from == QLatin1String("shared") ? QStringLiteral("personal") : QStringLiteral("shared");
+    StencilLibrary* target = to == QLatin1String("shared") ? m_shared : m_personal;
+    const QString id = cur->data(0, IdRole).toString();
+
+    if (cur->data(0, KindRole).toInt() == CategoryKind) {
+        const StencilCategory* src = m_library->category(id);
+        if (!src)
+            return;
+        StencilCategory copy = *src;
+        copy.id = newUuid();
+        copy.sortOrder = target->nextCategoryOrder();
+        for (StencilItem& it : copy.items) {
+            it.id = newUuid();
+            it.categoryId.clear(); // implied by the enclosing category
+        }
+        if (!confirm(tr("Copy to %1").arg(scopeTitle(to)),
+                     tr("Copy category \"%1\" with %n shape(s) to %2?", nullptr, int(copy.items.size()))
+                         .arg(copy.name, scopeTitle(to))))
+            return;
+        m_history->submit(new LibraryCommand(LibraryCommand::Category, copy.id, {}, copy.toJson(true),
+                                             tr("Copy Category \"%1\" to %2").arg(copy.name, scopeTitle(to)), to));
+        return;
+    }
+
+    const StencilItem* src = m_library->item(id);
+    if (!src)
+        return;
+    StencilItem copy = *src;
+    copy.id = newUuid();
+    const StencilCategory* srcCat = m_library->category(src->categoryId);
+    const QString srcCatName = srcCat ? srcCat->name : tr("Shapes");
+
+    // Pick the target category; offer one named like the source category.
+    QStringList choices;
+    QStringList ids;
+    for (const StencilCategory& c : target->categories()) {
+        choices << c.name;
+        ids << c.id;
+    }
+    const QString createNew = tr("<New category \"%1\">").arg(srcCatName);
+    choices << createNew;
+    int preselect = int(choices.indexOf(srcCatName));
+    if (preselect < 0)
+        preselect = int(choices.size()) - 1;
+    bool ok = false;
+    const QString chosen = QInputDialog::getItem(this, tr("Copy to %1").arg(scopeTitle(to)),
+                                                 tr("Category in %1:").arg(scopeTitle(to)), choices, preselect, false, &ok);
+    if (!ok)
+        return;
+    if (!confirm(tr("Copy to %1").arg(scopeTitle(to)),
+                 tr("Copy shape \"%1\" to %2 / \"%3\"?")
+                     .arg(copy.name, scopeTitle(to), chosen == createNew ? srcCatName : chosen)))
+        return;
+    if (chosen == createNew) {
+        StencilCategory cat{newUuid(), srcCatName, target->nextCategoryOrder(), 0, {}};
+        copy.categoryId.clear();
+        copy.sortOrder = 0;
+        cat.items.append(copy);
+        m_history->submit(new LibraryCommand(LibraryCommand::Category, cat.id, {}, cat.toJson(true),
+                                             tr("Copy Shape \"%1\" to %2").arg(copy.name, scopeTitle(to)), to));
+        return;
+    }
+    copy.categoryId = ids.at(int(choices.indexOf(chosen)));
+    copy.sortOrder = target->nextItemOrder(copy.categoryId);
+    m_history->submit(new LibraryCommand(LibraryCommand::Item, copy.id, {}, copy.toJson(),
+                                         tr("Copy Shape \"%1\" to %2").arg(copy.name, scopeTitle(to)), to));
 }
 
 void StencilPalette::showContextMenu(const QPoint& pos)
@@ -425,6 +559,8 @@ void StencilPalette::showContextMenu(const QPoint& pos)
     menu.addSeparator();
     menu.addAction(m_copy);
     menu.addAction(m_paste);
+    menu.addSeparator();
+    menu.addAction(m_copyToOther);
     menu.exec(m_tree->viewport()->mapToGlobal(pos));
 }
 

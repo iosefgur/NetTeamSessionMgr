@@ -10,9 +10,10 @@
 namespace visio {
 
 LibraryCommand::LibraryCommand(Kind kind, const QString& id, const QJsonObject& before, const QJsonObject& after,
-                               const QString& text)
+                               const QString& text, const QString& scope)
     : m_kind(kind)
     , m_id(id)
+    , m_scope(scope)
     , m_before(before)
     , m_after(after)
 {
@@ -41,9 +42,15 @@ void LibraryHistory::clear()
     emit availabilityChanged();
 }
 
-QJsonObject LibraryHistory::categoryState(const QString& id) const
+StencilLibrary* LibraryHistory::library(const QString& scope) const
 {
-    const StencilCategory* c = m_library->category(id);
+    return scope == QLatin1String("shared") ? m_shared : m_library;
+}
+
+QJsonObject LibraryHistory::categoryState(const QString& id, const QString& scope) const
+{
+    const StencilLibrary* lib = library(scope);
+    const StencilCategory* c = lib ? lib->category(id) : nullptr;
     if (!c)
         return {};
     QJsonObject o = c->toJson(true);
@@ -57,40 +64,45 @@ QJsonObject LibraryHistory::categoryState(const QString& id) const
     return o;
 }
 
-QJsonObject LibraryHistory::itemState(const QString& id) const
+QJsonObject LibraryHistory::itemState(const QString& id, const QString& scope) const
 {
-    const StencilItem* it = m_library->item(id);
+    const StencilLibrary* lib = library(scope);
+    const StencilItem* it = lib ? lib->item(id) : nullptr;
     return it ? it->toJson() : QJsonObject();
 }
 
-QJsonObject LibraryHistory::state(LibraryCommand::Kind kind, const QString& id) const
+QJsonObject LibraryHistory::state(LibraryCommand::Kind kind, const QString& id, const QString& scope) const
 {
-    return kind == LibraryCommand::Category ? categoryState(id) : itemState(id);
+    return kind == LibraryCommand::Category ? categoryState(id, scope) : itemState(id, scope);
 }
 
-QJsonObject LibraryHistory::transitionMessage(LibraryCommand::Kind kind, const QString& id, const QJsonObject& from,
+QJsonObject LibraryHistory::transitionMessage(const LibraryCommand& cmd, const QJsonObject& from,
                                               const QJsonObject& to) const
 {
-    const bool category = kind == LibraryCommand::Category;
-    if (to.isEmpty()) // -> absent
-        return {{QStringLiteral("action"), category ? QStringLiteral("CATEGORY_DELETE") : QStringLiteral("ITEM_DELETE")},
-                {QStringLiteral("id"), id}};
-    if (category) {
-        QJsonObject cat = to;
-        QJsonObject msg{{QStringLiteral("action"), QStringLiteral("CATEGORY_UPSERT")}};
-        if (from.isEmpty()) { // re-create with all of its items
-            msg.insert(QStringLiteral("category"), cat);
-        } else { // rename / reorder only: the server rejects items on an update
-            cat.remove(QStringLiteral("items"));
-            msg.insert(QStringLiteral("category"), cat);
-            if (const StencilCategory* c = m_library->category(id))
-                msg.insert(QStringLiteral("expected_version"), c->version);
-        }
+    const bool category = cmd.kind() == LibraryCommand::Category;
+    const QString id = cmd.objectId();
+    const StencilLibrary* lib = library(cmd.scope());
+    QJsonObject msg{{QStringLiteral("scope"), cmd.scope()}};
+    if (to.isEmpty()) { // -> absent
+        msg.insert(QStringLiteral("action"), category ? QStringLiteral("CATEGORY_DELETE") : QStringLiteral("ITEM_DELETE"));
+        msg.insert(QStringLiteral("id"), id);
         return msg;
     }
-    QJsonObject msg{{QStringLiteral("action"), QStringLiteral("ITEM_UPSERT")}, {QStringLiteral("item"), to}};
+    if (category) {
+        QJsonObject cat = to;
+        msg.insert(QStringLiteral("action"), QStringLiteral("CATEGORY_UPSERT"));
+        if (!from.isEmpty()) { // rename / reorder only: the server rejects items on an update
+            cat.remove(QStringLiteral("items"));
+            if (const StencilCategory* c = lib ? lib->category(id) : nullptr)
+                msg.insert(QStringLiteral("expected_version"), c->version);
+        }
+        msg.insert(QStringLiteral("category"), cat); // from empty: re-create with all of its items
+        return msg;
+    }
+    msg.insert(QStringLiteral("action"), QStringLiteral("ITEM_UPSERT"));
+    msg.insert(QStringLiteral("item"), to);
     if (!from.isEmpty())
-        if (const StencilItem* it = m_library->item(id))
+        if (const StencilItem* it = lib ? lib->item(id) : nullptr)
             msg.insert(QStringLiteral("expected_version"), it->version);
     return msg;
 }
@@ -132,7 +144,11 @@ void LibraryHistory::run(LibraryCommand* cmd, Step step)
     }
     const QJsonObject from = step == Step::Undo ? cmd->after() : cmd->before();
     const QJsonObject to = step == Step::Undo ? cmd->before() : cmd->after();
-    if (state(cmd->kind(), cmd->objectId()) != from) {
+    if (!library(cmd->scope())) {
+        abort(tr("library not available"));
+        return;
+    }
+    if (state(cmd->kind(), cmd->objectId(), cmd->scope()) != from) {
         abort(step == Step::Do ? tr("the library changed meanwhile; please retry")
                                : tr("it was changed elsewhere after this step"));
         return;
@@ -146,7 +162,7 @@ void LibraryHistory::run(LibraryCommand* cmd, Step step)
     m_busy = true;
     emit availabilityChanged();
     const int req = m_sync->sendLibraryOp(
-        transitionMessage(cmd->kind(), cmd->objectId(), from, to), this,
+        transitionMessage(*cmd, from, to), this,
         [this, cmd, step, abort, verb](const SyncClient::OpResult& r) {
             m_busy = false;
             const auto finishClear = qScopeGuard([this] {
@@ -163,7 +179,7 @@ void LibraryHistory::run(LibraryCommand* cmd, Step step)
             }
             // Re-read the confirmed state (the LIBRARY reply already updated the
             // model), so later checks compare server data with server data.
-            const QJsonObject now = state(cmd->kind(), cmd->objectId());
+            const QJsonObject now = state(cmd->kind(), cmd->objectId(), cmd->scope());
             switch (step) {
             case Step::Do:
                 cmd->setAfter(now);

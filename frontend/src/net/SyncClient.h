@@ -72,7 +72,8 @@ public:
     void unlock(QStringList ids);
 
     // ---- per-user stencil library (fire-and-forget; reply is a LIBRARY event) ----
-    void requestLibrary();
+    // scope: "personal" (this user's library) or "shared" (team-wide catalog).
+    void requestLibrary(const QString& scope = QStringLiteral("personal"));
     // msg must contain "action" (CATEGORY_UPSERT/DELETE, ITEM_UPSERT/DELETE).
     // Without cb: fire-and-forget, returns req_id or 0 if offline.
     // With cb: always returns a req_id; cb gets success when the LIBRARY reply
@@ -97,7 +98,7 @@ signals:
     void objectCreated(const QJsonObject& object, const QJsonObject& edge, const QString& createdBy); // edge empty unless EDGE
     void objectsDeleted(const QStringList& ids, const QString& deletedBy);
     void conflictReceived(const QString& id, int currentVersion, const QJsonObject& currentProperties);
-    void libraryReceived(const QJsonArray& categories);
+    void libraryReceived(const QJsonArray& categories, const QString& scope); // "personal" | "shared"
     // ERRORs that no pending callback consumed (or fire-and-forget requests).
     void serverError(const QString& code, const QString& message, const QStringList& ids);
 
