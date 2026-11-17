@@ -6,13 +6,16 @@
 #include "canvas/CoreAdapters.h"
 #include "core/GuideSnap.h"
 #include "model/StencilLibrary.h"
+#include "net/AuthClient.h"
 #include "net/SyncClient.h"
 #include "ui/CanvasView.h"
 #include "canvas/TextStyle.h"
 #include "model/LibraryHistory.h"
+#include "model/NodeDefaults.h"
 #include "model/ObjectSearch.h"
 #include "ui/FindPane.h"
 #include "ui/FormatDialogs.h"
+#include "ui/LoginDialog.h"
 #include "ui/Icons.h"
 #include "ui/PropertyTable.h"
 #include "ui/Ribbon.h"
@@ -57,6 +60,14 @@ namespace visio {
 
 namespace {
 QString newUuid() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+
+// Shape Data as shown/edited: network nodes always offer the default properties
+// (vendor, type, ports, port_count, speed, sfp), containers only what they store.
+QJsonObject shapeDataOf(const VisioNodeItem* n)
+{
+    const QJsonObject data = n->properties().value(QStringLiteral("data")).toObject();
+    return n->isContainer() ? data : withDefaultNodeData(data);
+}
 
 QString displayName(const QString& shape)
 {
@@ -122,6 +133,7 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_scene, &VisioScene::graphReset, findRefresh, scheduleFindRefresh);
 
     m_coordinator = new UndoCoordinator(m_undoStack, m_scene, m_sync, this);
+    m_auth = new AuthClient(this);
 
     buildActions();
     buildStatusBar();
@@ -155,6 +167,15 @@ MainWindow::MainWindow(QWidget* parent)
         m_connLabel->setText(tr("Disconnected (retrying)"));
         m_ribbon->setUserText(tr("%1 (offline)").arg(m_userId));
         m_palette->updateActions();
+    });
+    connect(m_sync, &SyncClient::authenticationRequired, this, [this](const QString& reason) {
+        m_connLabel->setText(tr("Not logged in"));
+        m_ribbon->setUserText(tr("%1 (logged out)").arg(m_userId));
+        m_token.clear();
+        // Queued: never open a modal dialog from inside the socket's signal.
+        QTimer::singleShot(0, this, [this, reason] {
+            showLoginDialog(tr("Disconnected: %1").arg(reason), m_userId, m_serverBase);
+        });
     });
     connect(m_sync, &SyncClient::connectionError, this,
             [this](const QString& msg) { showStatus(tr("Connection error: %1").arg(msg), 5000); });
@@ -214,8 +235,10 @@ void MainWindow::buildActions()
 
     // ---- File ----
     QMenu* fileMenu = m_ribbon->fileMenu();
-    QAction* connectAct = fileMenu->addAction(tr("&Connect..."));
-    connect(connectAct, &QAction::triggered, this, &MainWindow::showConnectDialog);
+    QAction* loginAct = fileMenu->addAction(tr("&Log In / Switch User..."));
+    connect(loginAct, &QAction::triggered, this, [this] { showLoginDialog(); });
+    QAction* logoutAct = fileMenu->addAction(tr("Log &Out"));
+    connect(logoutAct, &QAction::triggered, this, &MainWindow::logOut);
     fileMenu->addSeparator();
     QAction* quitAct = fileMenu->addAction(tr("E&xit"));
     quitAct->setShortcut(QKeySequence::Quit);
@@ -525,44 +548,68 @@ void MainWindow::buildStatusBar()
     });
 }
 
-void MainWindow::connectTo(const QUrl& serverBase, const QString& userId)
+void MainWindow::connectTo(const QUrl& serverBase, const QString& userId, const QString& token)
 {
     m_serverBase = serverBase;
     m_userId = userId;
+    m_token = token;
     setWindowTitle(tr("Network Designer - %1 @ %2").arg(userId, serverBase.toString()));
     m_ribbon->setDocumentTitle(tr("%1 - Network Designer").arg(serverBase.toString()));
     m_ribbon->setUserText(userId);
     m_connLabel->setText(tr("Connecting..."));
     m_coordinator->reset();
-    m_sync->open(serverBase, userId);
+    m_sync->open(serverBase, userId, token);
 }
 
-void MainWindow::showConnectDialog()
+bool MainWindow::showLoginDialog(const QString& message, const QString& prefillUser, const QUrl& prefillServer)
 {
-    QDialog dlg(this);
-    dlg.setWindowTitle(tr("Connect to server"));
-    auto* form = new QFormLayout(&dlg);
-    auto* serverEdit = new QLineEdit(m_serverBase.isEmpty() ? QStringLiteral("ws://localhost:8000")
-                                                            : m_serverBase.toString(),
-                                     &dlg);
-    auto* userEdit = new QLineEdit(m_userId, &dlg);
-    userEdit->setMaxLength(64); // server limit
-    userEdit->setPlaceholderText(tr("e.g. User_A"));
-    form->addRow(tr("Server URL:"), serverEdit);
-    form->addRow(tr("User id:"), userEdit);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    form->addRow(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    LoginDialog dlg(this);
+    dlg.setServer(prefillServer);
+    dlg.setUserId(prefillUser);
+    dlg.setCurrentSession(m_token);
+    if (!message.isEmpty())
+        dlg.setMessage(message);
     if (dlg.exec() != QDialog::Accepted)
-        return;
-    const QString user = userEdit->text().trimmed();
-    const QUrl url = QUrl::fromUserInput(serverEdit->text().trimmed());
-    if (user.isEmpty() || !url.isValid()) {
-        showStatus(tr("A server URL and a user id are required"), 5000);
-        return;
+        return false;
+    // Same user again while connected: keep this connection (a second one would be
+    // refused as "already connected" until the server noticed the first one closing).
+    if (dlg.userId() == m_userId && dlg.server() == m_serverBase && m_sync->isConnected()) {
+        m_auth->logout(dlg.server(), dlg.token());
+        showStatus(tr("Already logged in as %1").arg(m_userId), 5000);
+        return true;
     }
-    connectTo(url, user);
+    // Switching user: end the previous session on the server.
+    if (!m_token.isEmpty() && m_token != dlg.token())
+        m_auth->logout(m_serverBase, m_token);
+    if (dlg.userId() != m_userId)
+        clearSessionView();
+    connectTo(dlg.server(), dlg.userId(), dlg.token());
+    return true;
+}
+
+void MainWindow::logOut()
+{
+    if (m_userId.isEmpty())
+        return;
+    m_sync->close();
+    m_auth->logout(m_serverBase, m_token);
+    m_token.clear();
+    clearSessionView();
+    m_connLabel->setText(tr("Logged out"));
+    m_ribbon->setUserText(QString());
+    setWindowTitle(tr("Network Designer"));
+    showStatus(tr("%1 logged out").arg(m_userId), 5000);
+    QTimer::singleShot(0, this, [this] { showLoginDialog(QString(), m_userId, m_serverBase); });
+}
+
+void MainWindow::clearSessionView()
+{
+    // Nothing of the previous user's session stays on screen or in the undo history.
+    m_coordinator->reset();
+    m_scene->loadSnapshot({}, {});
+    m_library->setFromJson({});
+    m_sharedLibrary->setFromJson({});
+    m_palette->history()->clear();
 }
 
 void MainWindow::showStatus(const QString& message, int timeoutMs) { statusBar()->showMessage(message, timeoutMs); }
@@ -963,7 +1010,10 @@ void MainWindow::onStencilDropped(const QJsonObject& item, const QPointF& sceneP
     for (auto it = style.begin(); it != style.end(); ++it)
         rec.properties.insert(it.key(), it.value());
     // The item's custom properties become the shape's Shape Data.
-    const QJsonObject shapeData = item.value(QStringLiteral("properties")).toObject();
+    // Network nodes also get the default properties (vendor, ports, ...).
+    QJsonObject shapeData = item.value(QStringLiteral("properties")).toObject();
+    if (!isContainer)
+        shapeData = withDefaultNodeData(shapeData);
     if (!shapeData.isEmpty())
         rec.properties.insert(QStringLiteral("data"), shapeData);
     m_coordinator->submit(std::make_unique<CreateObjectsCommand>(m_scene, QVector<ObjectRecord>{rec},
@@ -1044,21 +1094,21 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
             collapseAct = menu.addAction(n->isCollapsed() ? tr("Expand") : tr("Collapse"));
 
         QMenu* dataMenu = menu.addMenu(tr("Shape Data"));
-        const QJsonObject shapeData = n->properties().value(QStringLiteral("data")).toObject();
-        for (auto it = shapeData.begin(); it != shapeData.end(); ++it) {
+        const QJsonObject shapeData = shapeDataOf(n);
+        for (const QString& key : orderedDataKeys(shapeData)) {
+            const QJsonValue value = shapeData.value(key);
             QAction* a = nullptr;
-            if (it.value().isBool()) {
-                a = dataMenu->addAction(it.key());
+            if (value.isBool()) {
+                a = dataMenu->addAction(key);
                 a->setCheckable(true);
-                a->setChecked(it.value().toBool());
+                a->setChecked(value.toBool());
             } else {
-                QString shown = it.value().isDouble() ? QString::number(it.value().toDouble())
-                                                      : it.value().toVariant().toString();
+                QString shown = value.isDouble() ? QString::number(value.toDouble()) : value.toVariant().toString();
                 if (shown.size() > 40)
                     shown = shown.left(37) + QStringLiteral("...");
-                a = dataMenu->addAction(tr("%1: %2...").arg(it.key(), shown));
+                a = dataMenu->addAction(tr("%1: %2...").arg(key, shown));
             }
-            dataValueActs.insert(a, it.key());
+            dataValueActs.insert(a, key);
         }
         if (shapeData.isEmpty())
             dataMenu->addAction(tr("(no properties)"))->setEnabled(false);
@@ -1151,7 +1201,8 @@ void MainWindow::submitShapeData(const QString& id, const QJsonObject& newData, 
     if (!n)
         return;
     const QJsonObject before = n->properties().value(QStringLiteral("data")).toObject();
-    if (before == newData)
+    // Unchanged, or only the not-yet-stored default properties were filled in.
+    if (before == newData || newData == shapeDataOf(n))
         return;
     // Properties merge shallowly (client applyProperties and server `properties || delta`),
     // so the whole "data" object is the delta. Always send an object, never null: the
@@ -1167,7 +1218,7 @@ void MainWindow::setShapeDataBool(const QString& id, const QString& key, bool va
     VisioNodeItem* n = m_scene->node(id);
     if (!n)
         return;
-    QJsonObject shapeData = n->properties().value(QStringLiteral("data")).toObject();
+    QJsonObject shapeData = shapeDataOf(n);
     shapeData.insert(key, value);
     submitShapeData(id, shapeData, tr("Set %1").arg(key));
 }
@@ -1182,10 +1233,13 @@ void MainWindow::editShapeDataValue(const QString& id, const QString& key)
     VisioNodeItem* n = m_scene->node(id);
     if (!n)
         return;
-    const QJsonValue oldValue = n->properties().value(QStringLiteral("data")).toObject().value(key);
+    const QJsonValue oldValue = shapeDataOf(n).value(key);
     bool ok = false;
     QJsonValue newValue;
-    if (oldValue.isDouble()) {
+    if (oldValue.isDouble() && key == kDataPortCount) {
+        newValue = QInputDialog::getInt(this, tr("Shape Data"), tr("%1:").arg(key), oldValue.toInt(), 0, 100000, 1,
+                                        &ok);
+    } else if (oldValue.isDouble()) {
         const double v = QInputDialog::getDouble(this, tr("Shape Data"), tr("%1:").arg(key), oldValue.toDouble(),
                                                  -1e12, 1e12, 6, &ok);
         newValue = v;
@@ -1199,7 +1253,7 @@ void MainWindow::editShapeDataValue(const QString& id, const QString& key)
     n = m_scene->node(id); // re-resolve after the modal dialog
     if (!n)
         return;
-    QJsonObject shapeData = n->properties().value(QStringLiteral("data")).toObject();
+    QJsonObject shapeData = shapeDataOf(n);
     shapeData.insert(key, newValue);
     submitShapeData(id, shapeData, tr("Set %1").arg(key), lock.get());
 }
@@ -1218,7 +1272,7 @@ void MainWindow::editShapeDataTable(const QString& id)
     dlg.setWindowTitle(tr("Shape Data - %1").arg(n->properties().value(QStringLiteral("label")).toString()));
     auto* layout = new QVBoxLayout(&dlg);
     auto* table = new PropertyTable(&dlg);
-    table->setProperties(n->properties().value(QStringLiteral("data")).toObject());
+    table->setProperties(shapeDataOf(n), defaultNodeDataKeys());
     layout->addWidget(table);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
     connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);

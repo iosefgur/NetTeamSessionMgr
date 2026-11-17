@@ -110,13 +110,20 @@ void PropertyTable::setReadOnly(bool readOnly)
             w->setEnabled(!readOnly);
 }
 
-void PropertyTable::setProperties(const QJsonObject& props)
+void PropertyTable::setProperties(const QJsonObject& props, const QStringList& keyOrder)
 {
     m_loading = true;
     m_table->setRowCount(0);
-    for (auto it = props.constBegin(); it != props.constEnd(); ++it)
-        if (!it.value().isNull())
-            addRow(it.key(), it.value());
+    QStringList keys;
+    for (const QString& k : keyOrder)
+        if (props.contains(k) && !keys.contains(k))
+            keys.append(k);
+    for (auto it = props.constBegin(); it != props.constEnd(); ++it) // QJsonObject iterates A-Z
+        if (!keys.contains(it.key()))
+            keys.append(it.key());
+    for (const QString& k : std::as_const(keys))
+        if (!props.value(k).isNull())
+            addRow(k, props.value(k));
     m_loading = false;
 }
 

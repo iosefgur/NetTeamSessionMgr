@@ -9,7 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(VISIO_BUILD_TESTS "Build the QtTest unit tests" ON)
 
-find_package(Qt6 6.2 REQUIRED COMPONENTS Core Gui Widgets WebSockets)
+find_package(Qt6 6.2 REQUIRED COMPONENTS Core Gui Widgets Network WebSockets)
 
 function(visio_set_warnings target)
   if(MSVC)
@@ -43,10 +43,13 @@ add_library(visio_app STATIC
   src/model/GraphTypes.h
   src/model/LibraryHistory.h
   src/model/LibraryHistory.cpp
+  src/model/NodeDefaults.h
   src/model/ObjectSearch.h
   src/model/ObjectSearch.cpp
   src/model/StencilLibrary.h
   src/model/StencilLibrary.cpp
+  src/net/AuthClient.h
+  src/net/AuthClient.cpp
   src/net/SyncClient.h
   src/net/SyncClient.cpp
   src/canvas/CoreAdapters.h
@@ -67,6 +70,8 @@ add_library(visio_app STATIC
   src/ui/FindPane.cpp
   src/ui/FormatDialogs.h
   src/ui/FormatDialogs.cpp
+  src/ui/LoginDialog.h
+  src/ui/LoginDialog.cpp
   src/ui/Icons.h
   src/ui/Icons.cpp
   src/ui/PropertyTable.h
@@ -83,7 +88,7 @@ add_library(visio_app STATIC
   src/ui/MainWindow.cpp
 )
 target_include_directories(visio_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(visio_app PUBLIC visio_core Qt6::Widgets Qt6::WebSockets)
+target_link_libraries(visio_app PUBLIC visio_core Qt6::Widgets Qt6::Network Qt6::WebSockets)
 visio_set_warnings(visio_app)
 
 add_executable(visio_designer WIN32 src/main.cpp)
@@ -120,10 +125,11 @@ if(VISIO_BUILD_TESTS)
   set(tst_arrange_LIBS visio_core)
   set(tst_lifecycle_LIBS visio_app)
   set(tst_search_LIBS visio_app)
+  set(tst_nodedefaults_LIBS visio_app)
   set(tst_paintbounds_LIBS visio_app)
   set(tst_remotedrag_LIBS visio_app Qt6::GuiPrivate)
   set(tst_undo_e2e_LIBS visio_app)
-  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_paintbounds tst_remotedrag tst_undo_e2e)
+  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE ${${test_name}_LIBS} Qt6::Test)
     visio_set_warnings(${test_name})

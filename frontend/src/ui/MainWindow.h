@@ -25,6 +25,7 @@ class VisioNodeItem;
 class StencilLibrary;
 class StencilPalette;
 class SyncClient;
+class AuthClient;
 class UndoCoordinator;
 class VisioScene;
 
@@ -34,13 +35,21 @@ public:
     explicit MainWindow(QWidget* parent = nullptr);
     ~MainWindow() override;
 
-    // Connects (asynchronously) to <serverBase>/ws/<userId>.
-    void connectTo(const QUrl& serverBase, const QString& userId);
+    // Connects (asynchronously) to <serverBase>/ws/<userId> with a session
+    // token obtained by logging in (LoginDialog / AuthClient).
+    void connectTo(const QUrl& serverBase, const QString& userId, const QString& token);
 
     VisioScene* scene() const { return m_scene; }
 
 public slots:
-    void showConnectDialog();
+    // Log in (or create an account) and connect. Returns false if cancelled.
+    // `prefillUser` / `prefillServer` override the remembered values.
+    bool showLoginDialog(const QString& message = QString(), const QString& prefillUser = QString(),
+                         const QUrl& prefillServer = QUrl());
+    void logOut();
+
+private:
+    void clearSessionView();
 
 private slots:
     void onStencilDropped(const QJsonObject& item, const QPointF& scenePos);
@@ -134,6 +143,8 @@ private:
 
     QUrl m_serverBase;
     QString m_userId;
+    QString m_token;              // current session (bearer); not persisted
+    AuthClient* m_auth = nullptr; // child of this
 };
 
 } // namespace visio

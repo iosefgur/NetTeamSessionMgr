@@ -11,6 +11,9 @@ namespace visio {
 namespace {
 constexpr int kLockTimeoutMs = 8000;
 constexpr int kOpTimeoutMs = 10000;
+// Server close codes 4000-4999 are final for this session (4401 not logged in,
+// 4409 already connected from another client, 4000 replaced): never auto-reconnect.
+bool isSessionRefused(int closeCode) { return closeCode >= 4000 && closeCode <= 4999; }
 constexpr int kMaxReconnectDelayMs = 15000;
 } // namespace
 
@@ -43,9 +46,10 @@ SyncClient::~SyncClient()
     m_ops.clear();
 }
 
-void SyncClient::open(const QUrl& serverBase, const QString& userId)
+void SyncClient::open(const QUrl& serverBase, const QString& userId, const QString& token)
 {
     m_userId = userId;
+    m_token = token;
     QUrl url = serverBase;
     QString path = url.path();
     while (path.endsWith(QLatin1Char('/')))
@@ -56,7 +60,15 @@ void SyncClient::open(const QUrl& serverBase, const QString& userId)
     if (m_socket->state() != QAbstractSocket::UnconnectedState)
         m_socket->abort();
     qInfo().noquote() << "[sync] connecting to" << m_url.toString();
-    m_socket->open(m_url); // asynchronous
+    m_socket->open(request()); // asynchronous
+}
+
+QNetworkRequest SyncClient::request() const
+{
+    QNetworkRequest req(m_url);
+    if (!m_token.isEmpty())
+        req.setRawHeader("Authorization", "Bearer " + m_token.toUtf8());
+    return req;
 }
 
 void SyncClient::close()
@@ -339,9 +351,16 @@ void SyncClient::onSocketDisconnected()
 {
     qInfo().noquote() << "[sync] disconnected:" << m_socket->closeReason();
     failAllPending(QStringLiteral("DISCONNECTED"), tr("Connection to the server was lost"));
+    const bool authRefused = isSessionRefused(static_cast<int>(m_socket->closeCode()));
+    if (authRefused)
+        m_wantOpen = false; // retrying with the same token cannot succeed
     emit disconnected();
-    if (m_wantOpen)
+    if (authRefused) {
+        const QString reason = m_socket->closeReason();
+        emit authenticationRequired(reason.isEmpty() ? tr("login required") : reason);
+    } else if (m_wantOpen) {
         scheduleReconnect();
+    }
 }
 
 void SyncClient::scheduleReconnect()
@@ -351,7 +370,7 @@ void SyncClient::scheduleReconnect()
     QTimer::singleShot(delay, this, [this] {
         if (m_wantOpen && m_socket->state() == QAbstractSocket::UnconnectedState) {
             qInfo().noquote() << "[sync] reconnecting to" << m_url.toString();
-            m_socket->open(m_url);
+            m_socket->open(request());
         }
     });
 }

@@ -167,15 +167,13 @@ async def test_libraries_are_private_per_user(live_server: LiveServer):
     await a.assert_no("LIBRARY")
 
 
-async def test_library_changes_reach_all_sessions_of_the_same_user(live_server: LiveServer):
-    a1 = await live_server.connect("User_A")
-    a2 = await live_server.connect("User_A")
+async def test_personal_library_changes_stay_private(live_server: LiveServer):
+    # (One client per user since v1.4, so there is no second session of User_A to update.)
+    a = await live_server.connect("User_A")
     b = await live_server.connect("User_B")
-    for c in (a1, a2, b):
+    for c in (a, b):
         await c.wait_for("LIBRARY")
-    await a1.request({"action": "CATEGORY_UPSERT", "req_id": 5,
-                      "category": {"id": new_id(), "name": "Shared"}}, "LIBRARY")
-    pushed = await a2.wait_for("LIBRARY")
-    assert pushed["req_id"] is None
-    assert any(c["name"] == "Shared" for c in pushed["categories"])
+    lib = await a.request({"action": "CATEGORY_UPSERT", "req_id": 5,
+                           "category": {"id": new_id(), "name": "Private"}}, "LIBRARY")
+    assert lib["req_id"] == 5 and any(c["name"] == "Private" for c in lib["categories"])
     await b.assert_no("LIBRARY")

@@ -63,7 +63,7 @@ private slots:
         auto* w = new MainWindow;
         w->setAttribute(Qt::WA_DeleteOnClose);
         w->show();
-        w->connectTo(QUrl("ws://127.0.0.1:1"), "User_T");
+        w->connectTo(QUrl("ws://127.0.0.1:1"), "User_T", "test-token");
         populate(w->scene());
         QTest::qWait(300);
         QPointer<MainWindow> guard(w);
