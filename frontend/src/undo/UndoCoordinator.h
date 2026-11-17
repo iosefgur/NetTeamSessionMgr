@@ -37,7 +37,11 @@ public:
     ~UndoCoordinator() override;
 
     // Executes cmd's Do plan, then pushes it onto the stack (which then owns it).
-    void submit(std::unique_ptr<GraphCommand> cmd);
+    // adoptedLocks: ids this client already holds for the command (an EditLock
+    // handed over with takeIds()). They are not treated as "busy", are re-locked
+    // together with the command's own ids, and are always released when the
+    // command finishes or fails.
+    void submit(std::unique_ptr<GraphCommand> cmd, const QStringList& adoptedLocks = {});
     void requestUndo();
     void requestRedo();
     // Drops queued jobs, invalidates the in-flight one and clears the stack.
@@ -56,6 +60,7 @@ private:
     struct Job {
         NetDirection direction = NetDirection::Do;
         std::unique_ptr<GraphCommand> owned; // Do only, until pushed
+        QStringList adopted;                  // locks handed over by an EditLock
     };
     struct Active {
         NetDirection direction = NetDirection::Do;
@@ -63,6 +68,7 @@ private:
         GraphCommand* cmd = nullptr;
         NetPlan plan;
         QStringList lockedIds;
+        QStringList adopted; // see submit()
         QHash<QString, int> versions;
         int createIdx = 0;
         int updateIdx = 0;
@@ -70,6 +76,7 @@ private:
     };
 
     void enqueue(Job job);
+    void releaseLocks(); // lockedIds + adopted that still exist
     void pump();
     void start(Job job);
     void afterLock();

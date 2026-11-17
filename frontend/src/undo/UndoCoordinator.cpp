@@ -32,13 +32,17 @@ UndoCoordinator::~UndoCoordinator()
 bool UndoCoordinator::canUndo() const { return m_stack && m_stack->canUndo() && !isBusy(); }
 bool UndoCoordinator::canRedo() const { return m_stack && m_stack->canRedo() && !isBusy(); }
 
-void UndoCoordinator::submit(std::unique_ptr<GraphCommand> cmd)
+void UndoCoordinator::submit(std::unique_ptr<GraphCommand> cmd, const QStringList& adoptedLocks)
 {
-    if (!cmd)
+    if (!cmd) {
+        if (m_scene && !adoptedLocks.isEmpty())
+            m_scene->unlockObjects(adoptedLocks);
         return;
+    }
     Job job;
     job.direction = NetDirection::Do;
     job.owned = std::move(cmd);
+    job.adopted = adoptedLocks;
     enqueue(std::move(job));
 }
 
@@ -108,6 +112,7 @@ void UndoCoordinator::start(Job job)
 
     m_active = std::make_unique<Active>();
     m_active->direction = job.direction;
+    m_active->adopted = job.adopted;
 
     switch (job.direction) {
     case NetDirection::Do:
@@ -148,18 +153,22 @@ void UndoCoordinator::start(Job job)
     for (const QString& id : plan.lockIds) {
         const VisioNodeItem* n = m_scene->node(id);
         const VisioEdgeItem* e = m_scene->edge(id);
+        if (m_active->adopted.contains(id))
+            continue; // held for exactly this command by an EditLock
         if ((n && n->hasLocalLock()) || (e && e->hasLocalLock())) {
             fail(tr("the object is busy with another local operation"));
             return;
         }
     }
 
-    if (plan.lockIds.isEmpty()) {
+    if (plan.lockIds.isEmpty() && m_active->adopted.isEmpty()) {
         afterLock();
         return;
     }
     const quint64 gen = m_generation;
-    m_sync->lock(plan.lockIds, this, [this, gen](const SyncClient::LockResult& r) {
+    // Lock the command's ids together with the adopted ones (one sorted LOCK;
+    // re-locking ids we hold just refreshes them).
+    m_sync->lock(plan.lockIds + m_active->adopted, this, [this, gen](const SyncClient::LockResult& r) {
         if (gen != m_generation || !m_active) {
             if (r.success && m_sync)
                 m_sync->unlock(r.ids);
@@ -283,27 +292,28 @@ void UndoCoordinator::succeed()
         m_stack->redo();
         break;
     }
-    if (m_active) {
-        QStringList remaining;
-        for (const QString& id : m_active->lockedIds)
-            if (m_scene->containsObject(id))
-                remaining.append(id);
-        m_scene->unlockObjects(remaining);
-    }
+    releaseLocks();
     finish();
+}
+
+void UndoCoordinator::releaseLocks()
+{
+    if (!m_active || !m_scene)
+        return;
+    QStringList remaining;
+    for (const QString& id : SyncClient::sortedUnique(m_active->lockedIds + m_active->adopted))
+        if (m_scene->containsObject(id))
+            remaining.append(id);
+    m_scene->unlockObjects(remaining);
+    m_active->lockedIds.clear();
+    m_active->adopted.clear();
 }
 
 void UndoCoordinator::fail(const QString& reason)
 {
     const QString message = tr("%1 aborted: %2").arg(verb(), reason);
     qWarning().noquote() << "[undo]" << message;
-    if (m_active && m_scene) {
-        QStringList remaining;
-        for (const QString& id : m_active->lockedIds)
-            if (m_scene->containsObject(id))
-                remaining.append(id);
-        m_scene->unlockObjects(remaining);
-    }
+    releaseLocks();
     emit statusMessage(message, 7000);
     finish();
 }

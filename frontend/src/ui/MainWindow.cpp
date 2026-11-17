@@ -17,6 +17,7 @@
 #include "ui/PropertyTable.h"
 #include "ui/Ribbon.h"
 #include "ui/StencilPalette.h"
+#include "undo/EditLock.h"
 #include "undo/GraphCommands.h"
 #include "undo/UndoCoordinator.h"
 
@@ -324,10 +325,16 @@ void MainWindow::buildActions()
     QAction* fill = makeAction(QStringLiteral("fill"), tr("Fill"));
     connect(fill, &QAction::triggered, this, [this] {
         const QJsonObject first = firstSelectedProperties(ApplyTo::Shapes);
+        if (first.isEmpty())
+            return;
+        auto lock = beginEdit(selectedIds(ApplyTo::Shapes), tr("the fill"));
+        if (!lock)
+            return;
         const QColor initial = QColor::fromString(first.value(QStringLiteral("fill")).toString());
         const QColor c = QColorDialog::getColor(initial.isValid() ? initial : QColor(Qt::white), this, tr("Fill"));
         if (c.isValid())
-            applyToSelection(QJsonObject{{QStringLiteral("fill"), c.name()}}, tr("Fill"), ApplyTo::Shapes);
+            applyToSelection(QJsonObject{{QStringLiteral("fill"), c.name()}}, tr("Fill"), ApplyTo::Shapes,
+                             lock.get());
     });
     QAction* line = makeAction(QStringLiteral("line_color"), tr("Line"));
     connect(line, &QAction::triggered, this, [this] { pickSelectionColor("line_color", tr("Line Color")); });
@@ -632,28 +639,57 @@ QJsonObject MainWindow::firstSelectedProperties(ApplyTo to) const
     return {};
 }
 
+QStringList MainWindow::selectedIds(ApplyTo to) const
+{
+    QStringList ids;
+    if (to != ApplyTo::Connectors)
+        for (VisioNodeItem* n : m_scene->selectedNodes())
+            ids.append(n->id());
+    if (to != ApplyTo::Shapes)
+        for (VisioEdgeItem* e : m_scene->selectedEdges())
+            ids.append(e->id());
+    return ids;
+}
+
+std::unique_ptr<EditLock> MainWindow::beginEdit(const QStringList& targets, const QString& what)
+{
+    auto lock = std::make_unique<EditLock>(m_scene, m_sync);
+    QString why;
+    if (!lock->acquire(targets, &why)) {
+        showStatus(tr("Cannot edit %1: %2").arg(what, why), 6000);
+        return nullptr;
+    }
+    return lock;
+}
+
 void MainWindow::showFontDialog()
 {
     if (m_scene->selectedNodes().isEmpty() && m_scene->selectedEdges().isEmpty())
         return;
+    auto lock = beginEdit(selectedIds(ApplyTo::Both), tr("the font"));
+    if (!lock)
+        return;
     FontDialog dlg(firstSelectedProperties(ApplyTo::Both), this);
     if (dlg.exec() != QDialog::Accepted)
-        return;
+        return; // lock released
     const QJsonObject changes = dlg.changes();
     if (!changes.isEmpty()) // the selection is re-read after the modal dialog
-        applyToSelection(changes, tr("Font"));
+        applyToSelection(changes, tr("Font"), ApplyTo::Both, lock.get());
 }
 
 void MainWindow::showConnectorDialog()
 {
     if (m_scene->selectedEdges().isEmpty())
         return;
+    auto lock = beginEdit(selectedIds(ApplyTo::Connectors), tr("the connector"));
+    if (!lock)
+        return;
     ConnectorDialog dlg(firstSelectedProperties(ApplyTo::Connectors), this);
     if (dlg.exec() != QDialog::Accepted)
         return;
     const QJsonObject changes = dlg.changes();
     if (!changes.isEmpty())
-        applyToSelection(changes, tr("Connector Properties"), ApplyTo::Connectors);
+        applyToSelection(changes, tr("Connector Properties"), ApplyTo::Connectors, lock.get());
 }
 
 void MainWindow::setTool(Tool tool)
@@ -733,6 +769,12 @@ void MainWindow::editConnectorLabel(const QString& edgeId)
     VisioEdgeItem* e = m_scene->edge(edgeId);
     if (!e)
         return;
+    auto lock = beginEdit({edgeId}, tr("the connector text"));
+    if (!lock)
+        return;
+    e = m_scene->edge(edgeId);
+    if (!e)
+        return;
     const QString oldLabel = e->properties().value(QStringLiteral("label")).toString();
     bool ok = false;
     const QString newLabel =
@@ -740,8 +782,9 @@ void MainWindow::editConnectorLabel(const QString& edgeId)
     if (!ok || newLabel == oldLabel || !m_scene->edge(edgeId))
         return;
     m_coordinator->submit(std::make_unique<PropertyCommand>(
-        m_scene, edgeId, QJsonObject{{QStringLiteral("label"), oldLabel}},
-        QJsonObject{{QStringLiteral("label"), newLabel}}, tr("Edit Text")));
+                              m_scene, edgeId, QJsonObject{{QStringLiteral("label"), oldLabel}},
+                              QJsonObject{{QStringLiteral("label"), newLabel}}, tr("Edit Text")),
+                          lock->takeIds());
 }
 
 // ---------------------------------------------------------------------------
@@ -763,7 +806,7 @@ QList<VisioNodeItem*> MainWindow::arrangeTargets() const
     return out;
 }
 
-void MainWindow::applyToSelection(const QJsonObject& props, const QString& text, ApplyTo to)
+void MainWindow::applyToSelection(const QJsonObject& props, const QString& text, ApplyTo to, EditLock* lock)
 {
     QVector<QPair<QString, QJsonObject>> targets; // id -> current properties
     if (to != ApplyTo::Connectors)
@@ -791,7 +834,8 @@ void MainWindow::applyToSelection(const QJsonObject& props, const QString& text,
         updateActions(); // resync checkable buttons / font combos
         return;
     }
-    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, text));
+    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, text),
+                          lock ? lock->takeIds() : QStringList());
 }
 
 void MainWindow::pickSelectionColor(const char* key, const QString& title)
@@ -799,10 +843,13 @@ void MainWindow::pickSelectionColor(const char* key, const QString& title)
     const QJsonObject first = firstSelectedProperties(ApplyTo::Both);
     if (first.isEmpty())
         return;
+    auto lock = beginEdit(selectedIds(ApplyTo::Both), title.toLower());
+    if (!lock)
+        return;
     const QColor initial = QColor::fromString(first.value(QLatin1String(key)).toString());
     const QColor c = QColorDialog::getColor(initial.isValid() ? initial : QColor(Qt::white), this, title);
     if (c.isValid()) // the selection is re-read after the modal dialog
-        applyToSelection(QJsonObject{{QLatin1String(key), c.name()}}, title);
+        applyToSelection(QJsonObject{{QLatin1String(key), c.name()}}, title, ApplyTo::Both, lock.get());
 }
 
 void MainWindow::moveByDeltas(const QList<VisioNodeItem*>& nodes, const std::vector<core::Point>& deltas,
@@ -1078,6 +1125,11 @@ void MainWindow::onObjectDoubleClicked(const QString& objectId)
 
 void MainWindow::renameObject(const QString& id)
 {
+    if (!m_scene->node(id))
+        return;
+    auto lock = beginEdit({id}, tr("the name"));
+    if (!lock)
+        return;
     VisioNodeItem* n = m_scene->node(id);
     if (!n)
         return;
@@ -1088,11 +1140,12 @@ void MainWindow::renameObject(const QString& id)
     if (!ok || newLabel == oldLabel || !m_scene->node(id)) // node may have been deleted meanwhile
         return;
     m_coordinator->submit(std::make_unique<PropertyCommand>(
-        m_scene, id, QJsonObject{{QStringLiteral("label"), oldLabel}},
-        QJsonObject{{QStringLiteral("label"), newLabel}}, tr("Rename")));
+                              m_scene, id, QJsonObject{{QStringLiteral("label"), oldLabel}},
+                              QJsonObject{{QStringLiteral("label"), newLabel}}, tr("Rename")),
+                          lock->takeIds());
 }
 
-void MainWindow::submitShapeData(const QString& id, const QJsonObject& newData, const QString& text)
+void MainWindow::submitShapeData(const QString& id, const QJsonObject& newData, const QString& text, EditLock* lock)
 {
     VisioNodeItem* n = m_scene->node(id); // may have been deleted while a dialog was open
     if (!n)
@@ -1105,7 +1158,8 @@ void MainWindow::submitShapeData(const QString& id, const QJsonObject& newData, 
     // server's || would store a JSON null while the client would drop the key.
     const QJsonObject& after = newData;
     m_coordinator->submit(std::make_unique<PropertyCommand>(m_scene, id, QJsonObject{{QStringLiteral("data"), before}},
-                                                            QJsonObject{{QStringLiteral("data"), after}}, text));
+                                                            QJsonObject{{QStringLiteral("data"), after}}, text),
+                          lock ? lock->takeIds() : QStringList());
 }
 
 void MainWindow::setShapeDataBool(const QString& id, const QString& key, bool value)
@@ -1120,6 +1174,11 @@ void MainWindow::setShapeDataBool(const QString& id, const QString& key, bool va
 
 void MainWindow::editShapeDataValue(const QString& id, const QString& key)
 {
+    if (!m_scene->node(id))
+        return;
+    auto lock = beginEdit({id}, tr("\"%1\"").arg(key));
+    if (!lock)
+        return;
     VisioNodeItem* n = m_scene->node(id);
     if (!n)
         return;
@@ -1142,11 +1201,16 @@ void MainWindow::editShapeDataValue(const QString& id, const QString& key)
         return;
     QJsonObject shapeData = n->properties().value(QStringLiteral("data")).toObject();
     shapeData.insert(key, newValue);
-    submitShapeData(id, shapeData, tr("Set %1").arg(key));
+    submitShapeData(id, shapeData, tr("Set %1").arg(key), lock.get());
 }
 
 void MainWindow::editShapeDataTable(const QString& id)
 {
+    if (!m_scene->node(id))
+        return;
+    auto lock = beginEdit({id}, tr("the Shape Data"));
+    if (!lock)
+        return;
     VisioNodeItem* n = m_scene->node(id);
     if (!n)
         return;
@@ -1163,7 +1227,7 @@ void MainWindow::editShapeDataTable(const QString& id)
     dlg.resize(460, 320);
     if (dlg.exec() != QDialog::Accepted)
         return;
-    submitShapeData(id, table->properties(), tr("Edit Shape Data"));
+    submitShapeData(id, table->properties(), tr("Edit Shape Data"), lock.get());
 }
 
 void MainWindow::toggleCollapse(const QString& id)

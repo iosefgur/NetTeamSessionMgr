@@ -12,6 +12,7 @@
 #include "model/LibraryHistory.h"
 #include "model/StencilLibrary.h"
 #include "net/SyncClient.h"
+#include "undo/EditLock.h"
 #include "undo/GraphCommands.h"
 #include "undo/UndoCoordinator.h"
 
@@ -389,6 +390,62 @@ private slots:
         // Clean up the shared catalog.
         a.sync.sendLibraryOp(QJsonObject{{"action", "CATEGORY_DELETE"}, {"id", cat}, {"scope", "shared"}});
         QTRY_VERIFY_WITH_TIMEOUT(b.shared.category(cat) == nullptr, 5000);
+    }
+
+    // Editing a shape locks it and its immediate connections for everyone until
+    // the edit ends; the save reuses that lock without a gap.
+    void editLockCoversShapeAndConnections()
+    {
+        Client a(QStringLiteral("E2E_EA_") + uid().left(6));
+        Client b(QStringLiteral("E2E_EB_") + uid().left(6));
+        const QString n1 = uid(), n2 = uid(), n3 = uid(), e1 = uid();
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {nodeRec(n1, 0, 0), nodeRec(n2, 400, 0), nodeRec(n3, 0, 300)}, "Add")), QString());
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {edgeRec(e1, n1, n2)}, "Connect")), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(e1) != nullptr, 5000);
+
+        // A opens an edit on n1: n1 + its connector e1 are locked; n2's shape body
+        // too? No: only n1 and its immediate connections (e1).
+        EditLock lockA(&a.scene, &a.sync);
+        QString why;
+        QVERIFY2(lockA.acquire({n1}, &why), qPrintable(why));
+        QCOMPARE(lockA.ids(), SyncClient::sortedUnique({n1, e1}));
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n1)->isLockedByOther(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(e1)->isLockedByOther(), 5000);
+        QCOMPARE(b.scene.node(n1)->lockedBy(), a.sync.userId());
+        QVERIFY(!b.scene.node(n3)->isLockedByOther()); // unrelated shape stays free
+
+        // B cannot start editing n1, nor the connector (which needs n1 too).
+        EditLock lockB(&b.scene, &b.sync);
+        QVERIFY(!lockB.acquire({n1}, &why));
+        QVERIFY2(why.contains(a.sync.userId()), qPrintable(why));
+        QVERIFY(!lockB.acquire({e1}, &why));
+        // B's direct property change on n1 is refused as well.
+        QVERIFY(!b.submit(new PropertyCommand(&b.scene, n1, {{"label", "n"}}, {{"label", "B"}}, "Rename")).isEmpty());
+
+        // A saves: the command adopts the edit lock, then releases everything.
+        QCOMPARE(a.run([&] {
+            a.coord.submit(std::make_unique<PropertyCommand>(&a.scene, n1, QJsonObject{{"label", "n"}},
+                                                             QJsonObject{{"label", "core"}}, "Rename"),
+                           lockA.takeIds());
+        }), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n1).value("label"), QJsonValue("core"), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!b.scene.node(n1)->isLockedByOther(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!b.scene.edge(e1)->isLockedByOther(), 5000);
+        QVERIFY(!a.scene.node(n1)->hasLocalLock());
+
+        // Cancel path: B edits the connector (locks e1 + n1 + n2), then cancels.
+        {
+            EditLock lockC(&b.scene, &b.sync);
+            QVERIFY2(lockC.acquire({e1}, &why), qPrintable(why));
+            QCOMPARE(lockC.ids(), SyncClient::sortedUnique({e1, n1, n2}));
+            QTRY_VERIFY_WITH_TIMEOUT(a.scene.node(n2)->isLockedByOther(), 5000);
+        } // destructor = cancel
+        QTRY_VERIFY_WITH_TIMEOUT(!a.scene.node(n2)->isLockedByOther(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!a.scene.edge(e1)->isLockedByOther(), 5000);
+
+        // The rename is a normal undoable step.
+        QCOMPARE(a.undo(), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n1).value("label"), QJsonValue("n"), 5000);
     }
 };
 

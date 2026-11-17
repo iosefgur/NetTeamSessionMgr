@@ -6,6 +6,7 @@
 
 #include "core/Arrange.h"
 
+#include <memory>
 #include <vector>
 
 class QAction;
@@ -60,7 +61,13 @@ private:
     // Ribbon "Home" commands on the selected shapes (one locked, undoable step each).
     QList<VisioNodeItem*> arrangeTargets() const; // selected nodes minus those inside a selected container
     enum class ApplyTo { Shapes, Connectors, Both };
-    void applyToSelection(const QJsonObject& props, const QString& text, ApplyTo to = ApplyTo::Both);
+    // lock: an EditLock held while a dialog was open; its locks are handed to the command.
+    void applyToSelection(const QJsonObject& props, const QString& text, ApplyTo to = ApplyTo::Both,
+                          class EditLock* lock = nullptr);
+    QStringList selectedIds(ApplyTo to) const;
+    // Locks `targets` and their immediate connections for an edit dialog; nullptr
+    // (and a status message) if another user holds any of them.
+    std::unique_ptr<class EditLock> beginEdit(const QStringList& targets, const QString& what);
     QJsonObject firstSelectedProperties(ApplyTo to) const; // seeds the format dialogs
     void showFontDialog();
     void showConnectorDialog();
@@ -86,7 +93,8 @@ private:
     void editShapeDataValue(const QString& id, const QString& key);
     void setShapeDataBool(const QString& id, const QString& key, bool value);
     void editShapeDataTable(const QString& id);
-    void submitShapeData(const QString& id, const QJsonObject& newData, const QString& text);
+    void submitShapeData(const QString& id, const QJsonObject& newData, const QString& text,
+                         class EditLock* lock = nullptr);
     void toggleCollapse(const QString& id);
     void resetRouting(const QString& edgeId);
     void freezeRouting(const QString& edgeId);

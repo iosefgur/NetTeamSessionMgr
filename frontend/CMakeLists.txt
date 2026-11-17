@@ -59,6 +59,8 @@ add_library(visio_app STATIC
   src/canvas/VisioEdgeItem.cpp
   src/undo/GraphCommands.h
   src/undo/GraphCommands.cpp
+  src/undo/EditLock.h
+  src/undo/EditLock.cpp
   src/undo/UndoCoordinator.h
   src/undo/UndoCoordinator.cpp
   src/ui/FindPane.h
