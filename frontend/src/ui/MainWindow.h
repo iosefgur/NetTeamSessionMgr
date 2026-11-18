@@ -43,7 +43,8 @@ public:
 
 public slots:
     // Log in (or create an account) and connect. Returns false if cancelled.
-    // `prefillUser` / `prefillServer` override the remembered values.
+    // The user name field is blank unless `prefillUser` is given (command line
+    // --user only); `prefillServer` overrides the remembered server.
     bool showLoginDialog(const QString& message = QString(), const QString& prefillUser = QString(),
                          const QUrl& prefillServer = QUrl());
     void logOut();

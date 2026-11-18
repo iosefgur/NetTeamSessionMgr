@@ -33,9 +33,10 @@ LoginDialog::LoginDialog(QWidget* parent)
     setWindowTitle(tr("Network Designer - Log In"));
     setMinimumWidth(380);
 
-    const QSettings settings;
+    // Only the server is remembered; the user name always starts blank.
+    QSettings settings;
     m_server->setText(settings.value(QStringLiteral("login/server"), kDefaultServer).toString());
-    m_user->setText(settings.value(QStringLiteral("login/user")).toString());
+    settings.remove(QStringLiteral("login/user")); // remembered by earlier versions
 
     m_user->setMaxLength(64);
     m_user->setPlaceholderText(tr("e.g. User_A"));
@@ -78,7 +79,7 @@ LoginDialog::LoginDialog(QWidget* parent)
     layout->addWidget(buttons);
 
     setSignUpMode(false);
-    (m_user->text().isEmpty() ? m_user : m_password)->setFocus();
+    m_user->setFocus();
 }
 
 void LoginDialog::setServer(const QUrl& server)
@@ -187,7 +188,6 @@ void LoginDialog::finished(const AuthClient::Result& result, const QUrl& server)
     m_resultToken = result.token;
     QSettings settings;
     settings.setValue(QStringLiteral("login/server"), server.toString());
-    settings.setValue(QStringLiteral("login/user"), result.userId);
     QDialog::accept();
 }
 

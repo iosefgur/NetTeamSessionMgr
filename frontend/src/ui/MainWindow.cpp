@@ -174,7 +174,7 @@ MainWindow::MainWindow(QWidget* parent)
         m_token.clear();
         // Queued: never open a modal dialog from inside the socket's signal.
         QTimer::singleShot(0, this, [this, reason] {
-            showLoginDialog(tr("Disconnected: %1").arg(reason), m_userId, m_serverBase);
+            showLoginDialog(tr("Disconnected: %1").arg(reason), QString(), m_serverBase);
         });
     });
     connect(m_sync, &SyncClient::connectionError, this,
@@ -388,7 +388,7 @@ void MainWindow::buildActions()
     m_connectorAction = makeAction(QStringLiteral("connector"), tr("Connector"),
                                    tr("Connector: drag from one shape to another to connect them"));
     m_moveAction = makeAction(QStringLiteral("pan"), tr("Move"),
-                              tr("Move: drag to pan the page (shapes stay put)"));
+                              tr("Move: drag to pan the page (shapes stay put). With any tool: Ctrl + right-drag"));
     auto* tools = new QActionGroup(this);
     for (QAction* a : {m_pointerAction, m_moveAction, m_connectorAction}) {
         a->setCheckable(true);
@@ -599,7 +599,7 @@ void MainWindow::logOut()
     m_ribbon->setUserText(QString());
     setWindowTitle(tr("Network Designer"));
     showStatus(tr("%1 logged out").arg(m_userId), 5000);
-    QTimer::singleShot(0, this, [this] { showLoginDialog(QString(), m_userId, m_serverBase); });
+    QTimer::singleShot(0, this, [this] { showLoginDialog(QString(), QString(), m_serverBase); });
 }
 
 void MainWindow::clearSessionView()

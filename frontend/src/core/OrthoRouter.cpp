@@ -66,6 +66,42 @@ StubInfo makeStub(const Point& port, int dir, double stub, double g)
     return {stubEnd, gp};
 }
 
+// Search buffers reused by every route on this thread (a 3000-node diagram routes
+// thousands of connectors in a row): no per-route allocation or clearing. A state's
+// gCost/parent are valid only if its stamp equals the current generation.
+struct Workspace {
+    std::vector<std::uint8_t> blocked;
+    std::vector<double> gCost;
+    std::vector<int> parent;
+    std::vector<std::uint32_t> seen;   // == generation: gCost/parent valid
+    std::vector<std::uint32_t> closed; // == generation: expanded
+    std::uint32_t generation = 0;
+
+    void prepare(std::size_t cells)
+    {
+        blocked.assign(cells, 0);
+        const std::size_t states = cells * 4;
+        if (seen.size() < states) {
+            gCost.resize(states);
+            parent.resize(states);
+            seen.assign(states, 0);
+            closed.assign(states, 0);
+            generation = 0;
+        }
+        if (++generation == 0) { // wrapped: invalidate everything once
+            std::fill(seen.begin(), seen.end(), 0);
+            std::fill(closed.begin(), closed.end(), 0);
+            generation = 1;
+        }
+    }
+};
+
+Workspace& workspace()
+{
+    thread_local Workspace ws;
+    return ws;
+}
+
 bool buildGrid(const Rect& area, const RouterConfig& cfg, Grid& grid)
 {
     const double g = cfg.gridSize;
@@ -161,7 +197,10 @@ RouteResult routeOrthogonal(const RouteRequest& req, const RouterConfig& cfg)
     }
 
     const std::size_t cellCount = static_cast<std::size_t>(grid.cols) * static_cast<std::size_t>(grid.rows);
-    std::vector<std::uint8_t> blocked(cellCount, 0);
+    Workspace& ws = workspace();
+    ws.prepare(cellCount);
+    std::vector<std::uint8_t>& blocked = ws.blocked;
+    const std::uint32_t gen = ws.generation;
 
     // A cell is the g x g square centred on its grid point. It intersects the
     // inflated obstacle with positive area iff the grid point lies strictly
@@ -204,10 +243,12 @@ RouteResult routeOrthogonal(const RouteRequest& req, const RouterConfig& cfg)
     };
 
     const double inf = std::numeric_limits<double>::infinity();
-    const std::size_t stateCount = cellCount * 4;
-    std::vector<double> gCost(stateCount, inf);
-    std::vector<int> parent(stateCount, -1);
-    std::vector<std::uint8_t> closed(stateCount, 0);
+    auto costOf = [&](std::size_t s) { return ws.seen[s] == gen ? ws.gCost[s] : inf; };
+    auto setCost = [&](std::size_t s, double c, int from) {
+        ws.seen[s] = gen;
+        ws.gCost[s] = c;
+        ws.parent[s] = from;
+    };
 
     struct QItem {
         double f;
@@ -229,7 +270,7 @@ RouteResult routeOrthogonal(const RouteRequest& req, const RouterConfig& cfg)
     std::uint64_t seq = 0;
 
     const int startState = startCell * 4 + sDir;
-    gCost[static_cast<std::size_t>(startState)] = 0.0;
+    setCost(static_cast<std::size_t>(startState), 0.0, -1);
     open.push({heuristic(sc, sr), heuristic(sc, sr), seq++, startState});
 
     double bestTotal = inf;
@@ -241,13 +282,13 @@ RouteResult routeOrthogonal(const RouteRequest& req, const RouterConfig& cfg)
             break; // every remaining candidate is at least as expensive
         open.pop();
         const auto st = static_cast<std::size_t>(item.state);
-        if (closed[st])
+        if (ws.closed[st] == gen)
             continue;
-        closed[st] = 1;
+        ws.closed[st] = gen;
 
         const int cell = item.state / 4;
         const int dir = item.state % 4;
-        const double gc = gCost[st];
+        const double gc = ws.gCost[st];
         if (cell == goalCell) {
             const double total = gc + arrivalPenalty(dir);
             if (total < bestTotal) {
@@ -272,9 +313,8 @@ RouteResult routeOrthogonal(const RouteRequest& req, const RouterConfig& cfg)
             const double cost = gc + g + (nd != dir ? cfg.turnPenalty : 0.0);
             const int nstate = ncell * 4 + nd;
             const auto ns = static_cast<std::size_t>(nstate);
-            if (cost + kEps < gCost[ns]) {
-                gCost[ns] = cost;
-                parent[ns] = item.state;
+            if (cost + kEps < costOf(ns)) {
+                setCost(ns, cost, item.state);
                 const double h = heuristic(nc, nr);
                 open.push({cost + h, h, seq++, nstate});
             }
@@ -285,7 +325,7 @@ RouteResult routeOrthogonal(const RouteRequest& req, const RouterConfig& cfg)
         return fallback;
 
     std::vector<Point> gridPath;
-    for (int s = bestState; s >= 0; s = parent[static_cast<std::size_t>(s)]) {
+    for (int s = bestState; s >= 0; s = ws.parent[static_cast<std::size_t>(s)]) {
         const int cell = s / 4;
         gridPath.push_back(grid.point(cell % grid.cols, cell / grid.cols));
     }
