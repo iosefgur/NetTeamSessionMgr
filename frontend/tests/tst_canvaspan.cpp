@@ -118,6 +118,59 @@ private slots:
         smallView.zoomToFit();
         QCOMPARE(smallView.zoom(), CanvasView::kMaxZoom);
     }
+
+    void zoomToArea()
+    {
+        QGraphicsScene scene(0, 0, 10000, 8000);
+        auto* target = scene.addRect(2000, 1000, 400, 300);
+        CanvasView view(&scene);
+        view.resize(800, 600);
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        view.zoomToFit();
+        QSignalSpy menus(&view, &CanvasView::contextMenuRequestedFor);
+        QSignalSpy mode(&view, &CanvasView::zoomAreaModeChanged);
+        QWidget* vp = view.viewport();
+
+        // Drag a rectangle exactly around the target: afterwards it fills the window.
+        view.setZoomAreaMode(true);
+        QVERIFY(view.zoomAreaMode());
+        const QRect area = view.mapFromScene(target->sceneBoundingRect()).boundingRect();
+        send(vp, QEvent::MouseButtonPress, area.topLeft(), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        send(vp, QEvent::MouseMove, area.center(), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        send(vp, QEvent::MouseMove, area.bottomRight(), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        send(vp, QEvent::MouseButtonRelease, area.bottomRight(), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QVERIFY(!view.zoomAreaMode()); // one-shot
+        QCOMPARE(mode.count(), 2);
+        const QRectF visible = view.mapToScene(vp->rect()).boundingRect();
+        QVERIFY2(visible.contains(target->sceneBoundingRect().adjusted(2, 2, -2, -2)), "target not fully visible");
+        // the dragged area's limiting side fills the window
+        const qreal expected = std::min(vp->width() / target->sceneBoundingRect().width(),
+                                        vp->height() / target->sceneBoundingRect().height());
+        QVERIFY2(std::abs(view.zoom() - expected) / expected < 0.06, // pixel rounding of a tiny drag at fit zoom
+                 qPrintable(QStringLiteral("zoom %1, expected about %2").arg(view.zoom()).arg(expected)));
+        QVERIFY(std::abs(visible.center().x() - target->sceneBoundingRect().center().x()) < 3);
+        QVERIFY(scene.selectedItems().isEmpty());
+
+        // Right click cancels (no context menu); so does Esc.
+        const qreal zoom = view.zoom();
+        view.setZoomAreaMode(true);
+        send(vp, QEvent::MouseButtonPress, {10, 10}, Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        send(vp, QEvent::MouseButtonRelease, {10, 10}, Qt::RightButton, Qt::NoButton, Qt::NoModifier);
+        QContextMenuEvent cm(QContextMenuEvent::Mouse, QPoint(10, 10), vp->mapToGlobal(QPoint(10, 10)));
+        QApplication::sendEvent(vp, &cm);
+        QVERIFY(!view.zoomAreaMode());
+        QCOMPARE(menus.count(), 0);
+        view.setZoomAreaMode(true);
+        QTest::keyClick(&view, Qt::Key_Escape);
+        QVERIFY(!view.zoomAreaMode());
+        QCOMPARE(view.zoom(), zoom);
+
+        // zoomToRect (Zoom to Selection) frames a rect with a margin.
+        view.zoomToRect(QRectF(5000, 5000, 100, 100), 50);
+        QVERIFY(std::abs(view.zoom() - std::min(vp->width(), vp->height()) / 200.0) < 0.01);
+        QVERIFY(view.mapToScene(vp->rect()).boundingRect().contains(QRectF(5000, 5000, 100, 100)));
+    }
 };
 
 QTEST_MAIN(TstCanvasPan)

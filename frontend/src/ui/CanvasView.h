@@ -5,6 +5,9 @@
 
 #include <QGraphicsView>
 #include <QJsonObject>
+#include <QPointer>
+
+class QRubberBand;
 
 namespace visio {
 
@@ -21,12 +24,19 @@ public slots:
     void setZoom(qreal factor); // clamped to [kMinZoom, kMaxZoom]; emits zoomChanged
     void zoomBy(qreal factor) { setZoom(zoom() * factor); }
     void zoomToFit();           // all shapes, or 100% on an empty page
+    // Fits a scene rectangle into the window (clamped to the zoom limits).
+    void zoomToRect(const QRectF& sceneRect, qreal margin = 0.0);
+    // Zoom to Area: the next left-drag draws a rectangle; releasing zooms to it.
+    // Esc or a right click cancels. One-shot: the mode ends after one zoom.
+    void setZoomAreaMode(bool on);
+    bool zoomAreaMode() const { return m_zoomArea; }
 
 signals:
     void zoomChanged(qreal factor);
     void stencilDropped(const QJsonObject& item, const QPointF& scenePos); // StencilItem::toJson() form
     void contextMenuRequestedFor(const QString& objectId, const QPoint& globalPos);
     void objectDoubleClicked(const QString& objectId);
+    void zoomAreaModeChanged(bool on);
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -40,6 +50,7 @@ protected:
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void keyPressEvent(QKeyEvent* event) override;
 
 private:
     // Scroll range = the scene's content area plus one viewport (at the current
@@ -49,6 +60,10 @@ private:
     QString objectIdAt(const QPoint& viewPos) const;
     void endPan();
 
+    bool m_zoomArea = false;
+    bool m_zoomDragging = false;
+    QPoint m_zoomStart;
+    QPointer<QRubberBand> m_band; // child of the viewport
     bool m_panning = false;
     bool m_panMoved = false;       // dragged beyond the click threshold
     bool m_suppressMenu = false;   // swallow the context menu that follows a pan

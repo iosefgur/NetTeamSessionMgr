@@ -152,6 +152,7 @@ private:
     QUrl m_serverBase;
     QString m_userId;
     QString m_token;              // current session (bearer); not persisted
+    bool m_fitOnLoad = false;     // fit the whole diagram once the first snapshot after a login arrives
     AuthClient* m_auth = nullptr; // child of this
 };
 

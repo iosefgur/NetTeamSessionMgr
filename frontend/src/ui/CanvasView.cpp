@@ -6,6 +6,8 @@
 
 #include <QApplication>
 #include <QContextMenuEvent>
+#include <QKeyEvent>
+#include <QRubberBand>
 #include <QScrollBar>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
@@ -111,6 +113,43 @@ void CanvasView::zoomToFit()
     centerOn(target.center());
 }
 
+void CanvasView::zoomToRect(const QRectF& sceneRect, qreal margin)
+{
+    const QRectF target = sceneRect.normalized().adjusted(-margin, -margin, margin, margin);
+    if (target.width() <= 0 || target.height() <= 0)
+        return;
+    const QSizeF port = viewport()->size();
+    setZoom(qMin(port.width() / target.width(), port.height() / target.height()));
+    centerOn(target.center());
+}
+
+void CanvasView::setZoomAreaMode(bool on)
+{
+    if (on == m_zoomArea)
+        return;
+    m_zoomArea = on;
+    m_zoomDragging = false;
+    if (m_band)
+        m_band->hide();
+    if (on) {
+        viewport()->setCursor(Qt::CrossCursor);
+        setFocus(Qt::OtherFocusReason); // so Esc reaches the view
+    }
+    else
+        endPan(); // restores the tool's cursor
+    emit zoomAreaModeChanged(on);
+}
+
+void CanvasView::keyPressEvent(QKeyEvent* event)
+{
+    if (m_zoomArea && event->key() == Qt::Key_Escape) {
+        setZoomAreaMode(false);
+        event->accept();
+        return;
+    }
+    QGraphicsView::keyPressEvent(event);
+}
+
 void CanvasView::wheelEvent(QWheelEvent* event)
 {
     if (event->modifiers() & Qt::ControlModifier) {
@@ -135,6 +174,21 @@ QString CanvasView::objectIdAt(const QPoint& viewPos) const
 
 void CanvasView::mousePressEvent(QMouseEvent* event)
 {
+    if (m_zoomArea) {
+        if (event->button() == Qt::LeftButton) {
+            m_zoomDragging = true;
+            m_zoomStart = event->position().toPoint();
+            if (!m_band)
+                m_band = new QRubberBand(QRubberBand::Rectangle, viewport());
+            m_band->setGeometry(QRect(m_zoomStart, QSize()));
+            m_band->show();
+        } else {
+            m_suppressMenu = event->button() == Qt::RightButton;
+            setZoomAreaMode(false); // right/middle click cancels
+        }
+        event->accept(); // items never see clicks in this mode
+        return;
+    }
     if (event->button() == Qt::RightButton && (event->modifiers() & Qt::ControlModifier)) {
         m_panning = true;
         m_panMoved = false;
@@ -149,6 +203,12 @@ void CanvasView::mousePressEvent(QMouseEvent* event)
 
 void CanvasView::mouseMoveEvent(QMouseEvent* event)
 {
+    if (m_zoomArea) {
+        if (m_zoomDragging && m_band)
+            m_band->setGeometry(QRect(m_zoomStart, event->position().toPoint()).normalized());
+        event->accept();
+        return;
+    }
     if (m_panning) {
         const QPoint pos = event->position().toPoint();
         if (!m_panMoved && (pos - m_panStart).manhattanLength() >= QApplication::startDragDistance())
@@ -165,6 +225,21 @@ void CanvasView::mouseMoveEvent(QMouseEvent* event)
 
 void CanvasView::mouseReleaseEvent(QMouseEvent* event)
 {
+    if (m_zoomArea) {
+        if (m_zoomDragging && event->button() == Qt::LeftButton) {
+            const QRect r = QRect(m_zoomStart, event->position().toPoint()).normalized();
+            const QRectF scene = mapToScene(r).boundingRect();
+            setZoomAreaMode(false);
+            if (r.width() >= 5 && r.height() >= 5)
+                zoomToRect(scene);
+            else { // a click: zoom in around that point
+                zoomBy(2.0);
+                centerOn(scene.center());
+            }
+        }
+        event->accept();
+        return;
+    }
     if (m_panning && event->button() == Qt::RightButton) {
         // A real drag must not end in the right-click menu (Windows sends it on release);
         // a plain Ctrl+right-click still opens it.

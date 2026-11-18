@@ -190,6 +190,17 @@ void paintIcon(QPainter& p, const QString& n)
         const bool end = n == QLatin1String("arrow_end");
         p.drawLine(QPointF(3, 12), QPointF(21, 12));
         arrowHead(p, QPointF(end ? 21 : 3, 12), QPointF(end ? 1 : -1, 0), 6);
+    } else if (n == QLatin1String("zoom_area") || n == QLatin1String("zoom_selection")) {
+        // dashed area / selected shape under a magnifier
+        p.setPen(QPen(kBlue, 1.2, n == QLatin1String("zoom_area") ? Qt::DashLine : Qt::SolidLine));
+        if (n == QLatin1String("zoom_selection"))
+            p.setBrush(QColor(0xBF, 0xDB, 0xFE));
+        p.drawRect(QRectF(2.5, 2.5, 11, 8));
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(kInk, 1.4));
+        p.drawEllipse(QPointF(13, 13), 4.5, 4.5);
+        p.setPen(QPen(kInk, 2.4, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(16.5, 16.5), QPointF(21, 21));
     } else if (n == QLatin1String("zoom_in") || n == QLatin1String("zoom_out") ||
                n == QLatin1String("zoom_fit") || n == QLatin1String("zoom_100")) {
         p.drawEllipse(QPointF(10, 10), 6.5, 6.5);

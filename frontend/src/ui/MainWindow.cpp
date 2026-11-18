@@ -155,6 +155,14 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_scene, &VisioScene::moveCommitted, this, &MainWindow::onMoveCommitted);
     connect(m_scene, &VisioScene::connectionRequested, this, &MainWindow::onConnectionRequested);
     connect(m_scene, &VisioScene::graphReset, m_coordinator, &UndoCoordinator::reset);
+    // Start of a session: show the whole diagram (Fit to Window). Reconnects after a
+    // network drop keep the user's current view.
+    connect(m_scene, &VisioScene::graphReset, this, [this] {
+        if (!m_fitOnLoad)
+            return;
+        m_fitOnLoad = false;
+        QTimer::singleShot(0, m_view, &CanvasView::zoomToFit); // after the view has laid out the new items
+    });
     connect(m_scene, &QGraphicsScene::selectionChanged, this, &MainWindow::updateActions);
 
     connect(m_coordinator, &UndoCoordinator::statusMessage, this, &MainWindow::showStatus);
@@ -512,8 +520,27 @@ void MainWindow::buildActions()
     QAction* fit = makeAction(QStringLiteral("zoom_fit"), tr("Fit to Window"), tr("Fit to Window (Ctrl+Shift+W)"));
     fit->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_W));
     connect(fit, &QAction::triggered, m_view, &CanvasView::zoomToFit);
+    QAction* zoomArea = makeAction(QStringLiteral("zoom_area"), tr("Zoom to Area"),
+                                   tr("Zoom to Area (Ctrl+Shift+A): drag a rectangle around what to enlarge"));
+    zoomArea->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A));
+    zoomArea->setCheckable(true);
+    connect(zoomArea, &QAction::triggered, m_view, &CanvasView::setZoomAreaMode);
+    connect(m_view, &CanvasView::zoomAreaModeChanged, zoomArea, &QAction::setChecked);
+    QAction* zoomSel = makeAction(QStringLiteral("zoom_selection"), tr("Zoom to Selection"),
+                                  tr("Zoom to Selection (Ctrl+Shift+S): fit the selected shapes into the window"));
+    zoomSel->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_S));
+    connect(zoomSel, &QAction::triggered, this, [this] {
+        QRectF bounds;
+        for (QGraphicsItem* it : m_scene->selectedItems())
+            bounds |= it->sceneBoundingRect();
+        if (!bounds.isNull())
+            m_view->zoomToRect(bounds, 40.0);
+    });
+    m_needsSelection << zoomSel;
     RibbonGroup* zoomGroup = m_ribbon->addGroup(view, tr("Zoom"));
     zoomGroup->addLargeAction(fit);
+    zoomGroup->addLargeAction(zoomArea);
+    zoomGroup->addLargeAction(zoomSel);
     zoomGroup->addSmallActions({zoomIn, zoomOut, zoom100});
 
     QAction* grid = makeAction(QStringLiteral("grid"), tr("Grid"));
@@ -581,6 +608,7 @@ void MainWindow::connectTo(const QUrl& serverBase, const QString& userId, const 
     m_ribbon->setUserText(userId);
     m_connLabel->setText(tr("Connecting..."));
     m_coordinator->reset();
+    m_fitOnLoad = true;
     m_sync->open(serverBase, userId, token);
 }
 

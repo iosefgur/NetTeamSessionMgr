@@ -1,6 +1,7 @@
 // Regression test: constructing and destroying the main window with a populated,
 // selected graph must not crash (exit crash: children torn down in the wrong order).
 #include "canvas/VisioScene.h"
+#include "ui/CanvasView.h"
 #include "ui/MainWindow.h"
 
 #include <QGraphicsItem>
@@ -69,6 +70,32 @@ private slots:
         QPointer<MainWindow> guard(w);
         w->close();
         QTRY_VERIFY(guard.isNull());
+    }
+
+    void firstLoadFitsWholeDiagram()
+    {
+        // After a login the first snapshot is shown completely (Fit to Window),
+        // even when it is far larger than the window; later reloads (reconnects)
+        // keep the user's view.
+        MainWindow w;
+        w.resize(1000, 700);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        auto* view = w.findChild<CanvasView*>();
+        QVERIFY(view);
+        w.connectTo(QUrl("ws://127.0.0.1:1"), "User_T", "test-token");
+        const QString far = "44444444-4444-4444-4444-444444444444";
+        QJsonArray objects{obj("11111111-1111-1111-1111-111111111111", "NODE", nodeProps(0, 0)),
+                           obj(far, "NODE", nodeProps(9000, 6000))};
+        w.scene()->loadSnapshot(objects, {});
+        QTRY_VERIFY(view->zoom() < 0.2);
+        const QRectF visible = view->mapToScene(view->viewport()->rect()).boundingRect();
+        QVERIFY(visible.contains(w.scene()->itemsBoundingRect()));
+
+        view->setZoom(1.0); // the user zooms in; a reconnect reloads the snapshot
+        w.scene()->loadSnapshot(objects, {});
+        QTest::qWait(100);
+        QCOMPARE(view->zoom(), 1.0);
     }
 };
 
