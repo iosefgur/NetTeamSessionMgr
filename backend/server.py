@@ -41,7 +41,7 @@ LOCK_TTL_SECONDS: float = float(os.environ.get("LOCK_TTL_SECONDS", "30"))
 SWEEP_INTERVAL_SECONDS: float = float(os.environ.get("LOCK_SWEEP_INTERVAL_SECONDS", "5"))
 # Postgres lock_timeout guard so a pathological wait can never hang a handler forever.
 DB_LOCK_TIMEOUT_MS: int = int(os.environ.get("DB_LOCK_TIMEOUT_MS", "5000"))
-MAX_IDS_PER_MESSAGE = 1000
+MAX_IDS_PER_MESSAGE = 20000  # an undoable file import may lock/delete up to 20000 objects at once
 MAX_USER_ID_LEN = 64  # graph_objects.locked_by is VARCHAR(64)
 WS_CLOSE_UNAUTHORIZED = 4401  # WebSocket close code: not logged in / session invalid
 WS_CLOSE_ALREADY_CONNECTED = 4409  # the user is already connected from another client

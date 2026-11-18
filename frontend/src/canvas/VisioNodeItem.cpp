@@ -7,6 +7,7 @@
 #include "model/GraphTypes.h"
 
 #include <QFontMetricsF>
+#include <QJsonArray>
 #include <QGraphicsSceneHoverEvent>
 #include <QGraphicsSceneMouseEvent>
 #include <QPainter>
@@ -138,6 +139,8 @@ QRectF LockBadgeItem::boundingRect() const { return m_rect.adjusted(-1, -1, 1, 1
 
 void LockBadgeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QWidget*)
 {
+    if (const auto* vs = qobject_cast<const VisioScene*>(scene()); vs && vs->isExporting())
+        return;
     painter->setRenderHint(QPainter::Antialiasing);
     painter->setPen(Qt::NoPen);
     painter->setBrush(QColor(0xDC, 0x26, 0x26));
@@ -168,8 +171,10 @@ VisioScene* VisioNodeItem::visioScene() const { return qobject_cast<VisioScene*>
 
 QString VisioNodeItem::label() const
 {
-    const QString l = m_props.value(QStringLiteral("label")).toString();
-    return l.isEmpty() ? shapeName() : l;
+    // No label at all: show the kind ("router"). An explicitly empty label stays
+    // empty (imported drawings: lines and boxes without text).
+    const QJsonValue l = m_props.value(QStringLiteral("label"));
+    return l.isUndefined() ? shapeName() : l.toString();
 }
 
 QString VisioNodeItem::shapeName() const
@@ -444,7 +449,11 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
     QPen border(colorProp(m_props, "line_color", accent.darker(120)),
                 m_props.value(QStringLiteral("line_width")).toDouble(1.2),
                 penStyleFor(m_props.value(QStringLiteral("line_pattern")).toString()));
-    if (isLockedByOther()) {
+    const VisioScene* exportScene = visioScene();
+    const bool exporting = exportScene && exportScene->isExporting();
+    if (exporting) {
+        // file export: the shape's own look only
+    } else if (isLockedByOther()) {
         border = QPen(QColor(0xDC, 0x26, 0x26), 2.0, Qt::DashLine);
     } else if (m_hasLocalLock) {
         border = QPen(QColor(0x25, 0x63, 0xEB), 2.0);
@@ -459,7 +468,7 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
         const QRectF header(body.left(), body.top(), body.width(), kHeaderHeight);
         painter->setBrush(QColor(0xE2, 0xE8, 0xF0));
         painter->drawRect(header);
-        if (!isLockedByOther() && !m_hasLocalLock && !isSelected())
+        if (exporting || (!isLockedByOther() && !m_hasLocalLock && !isSelected()))
             border.setStyle(Qt::DashLine);
         painter->setPen(border);
         painter->setBrush(Qt::NoBrush);
@@ -471,6 +480,33 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
         painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
                           painter->fontMetrics().elidedText(marker + label(), Qt::ElideRight,
                                                             static_cast<int>(textRect.width())));
+    } else if (shape == QLatin1String("path")) {
+        // Free-form line / polygon (imported drawings): points are 0..1 of the box.
+        QPolygonF poly;
+        for (const QJsonValue& v : m_props.value(QStringLiteral("points")).toArray()) {
+            const QJsonArray xy = v.toArray();
+            if (xy.size() >= 2)
+                poly.append(QPointF(body.left() + xy.at(0).toDouble() * body.width(),
+                                    body.top() + xy.at(1).toDouble() * body.height()));
+        }
+        painter->setPen(border);
+        if (m_props.value(QStringLiteral("closed")).toBool() && poly.size() > 2) {
+            painter->setBrush(colorProp(m_props, "fill", Qt::transparent));
+            painter->drawPolygon(poly);
+        } else {
+            painter->setBrush(Qt::NoBrush);
+            painter->drawPolyline(poly);
+        }
+        if (!exporting && (isSelected() || m_hasLocalLock || isLockedByOther())) {
+            painter->setPen(QPen(border.color(), 1.0, Qt::DotLine));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawRect(body); // thin lines are hard to see as selected otherwise
+        }
+        if (!label().isEmpty()) {
+            painter->setFont(fontFromProperties(m_props, painter->font()));
+            painter->setPen(textColorFromProperties(m_props, QColor(0x1E, 0x29, 0x3B)));
+            painter->drawText(body, Qt::AlignCenter | Qt::TextWordWrap, label());
+        }
     } else {
         const bool basic = isBasicShape(shape);
         const bool textOnly = shape == QLatin1String("text");
@@ -480,7 +516,7 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
         painter->setFont(fontFromProperties(m_props, painter->font()));
 
         if (basic) {
-            if (!textOnly || isSelected() || m_hasLocalLock || isLockedByOther()) {
+            if (!textOnly || (!exporting && (isSelected() || m_hasLocalLock || isLockedByOther()))) {
                 painter->setPen(textOnly && !isLockedByOther() ? QPen(border.color(), 1.0, Qt::DotLine) : border);
                 painter->setBrush(textOnly ? QBrush(Qt::NoBrush) : QBrush(fill));
                 painter->drawPath(basicShapePath(textOnly ? QStringLiteral("rectangle") : shape, body));
@@ -503,7 +539,7 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
 
     // Magnetic ports: visible on hover, while a connector is being drawn, or when selected.
     const VisioScene* vs = visioScene();
-    const bool showPorts = m_hovered || isSelected() || (vs && vs->isConnecting());
+    const bool showPorts = !exporting && (m_hovered || isSelected() || (vs && vs->isConnecting()));
     if (showPorts) {
         for (core::PortSide s : kAllPorts) {
             const QPointF p = mapFromScene(portScenePos(s));

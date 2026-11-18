@@ -16,6 +16,12 @@
 #include "ui/FindPane.h"
 #include "ui/FormatDialogs.h"
 #include "ui/LoginDialog.h"
+#include "io/CsvFormat.h"
+#include "io/DxfFormat.h"
+#include "io/EmfFormat.h"
+#include "io/SceneCapture.h"
+#include "io/SvgFormat.h"
+#include "io/VisioFormat.h"
 #include "ui/Icons.h"
 #include "ui/PropertyTable.h"
 #include "ui/Ribbon.h"
@@ -33,6 +39,9 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDockWidget>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QMessageBox>
 #include <QFormLayout>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -239,6 +248,20 @@ void MainWindow::buildActions()
     connect(loginAct, &QAction::triggered, this, [this] { showLoginDialog(); });
     QAction* logoutAct = fileMenu->addAction(tr("Log &Out"));
     connect(logoutAct, &QAction::triggered, this, &MainWindow::logOut);
+    fileMenu->addSeparator();
+    QAction* importAct = fileMenu->addAction(tr("&Import..."));
+    importAct->setShortcut(QKeySequence::Open);
+    importAct->setToolTip(tr("Add a Visio drawing/template, CSV table, SVG, EMF or DXF drawing to the diagram"));
+    addAction(importAct);
+    connect(importAct, &QAction::triggered, this, &MainWindow::importDiagram);
+    QAction* exportAct = fileMenu->addAction(tr("&Export..."));
+    exportAct->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+E")));
+    addAction(exportAct);
+    connect(exportAct, &QAction::triggered, this, &MainWindow::exportDiagram);
+    QAction* importStencilAct = fileMenu->addAction(tr("Import Visio &Stencil..."));
+    connect(importStencilAct, &QAction::triggered, this, [this] { m_palette->importStencil(); });
+    QAction* exportStencilAct = fileMenu->addAction(tr("Export Shapes Category as Stencil..."));
+    connect(exportStencilAct, &QAction::triggered, this, [this] { m_palette->exportStencil(); });
     fileMenu->addSeparator();
     QAction* quitAct = fileMenu->addAction(tr("E&xit"));
     quitAct->setShortcut(QKeySequence::Quit);
@@ -610,6 +633,277 @@ void MainWindow::clearSessionView()
     m_library->setFromJson({});
     m_sharedLibrary->setFromJson({});
     m_palette->history()->clear();
+}
+
+// ---------------------------------------------------------------------------
+// Import / Export
+// ---------------------------------------------------------------------------
+
+namespace {
+constexpr int kMaxImportObjects = 20000;
+
+QString importFilters()
+{
+    return QObject::tr("All supported files (*.vsdx *.vsdm *.vstx *.vstm *.vssx *.vssm *.csv *.svg *.emf *.dxf);;"
+                       "Visio drawings (*.vsdx *.vsdm);;Visio templates (*.vstx *.vstm);;"
+                       "Visio stencils - to the Shapes library (*.vssx *.vssm);;CSV tables (*.csv);;"
+                       "SVG drawings (*.svg);;Enhanced Metafiles (*.emf);;AutoCAD DXF drawings (*.dxf)");
+}
+
+struct ExportType {
+    const char* filter;
+    const char* suffix;
+};
+const ExportType kExportTypes[] = {
+    {QT_TRANSLATE_NOOP("MainWindow", "Visio drawing (*.vsdx)"), "vsdx"},
+    {QT_TRANSLATE_NOOP("MainWindow", "Visio macro-enabled drawing (*.vsdm)"), "vsdm"},
+    {QT_TRANSLATE_NOOP("MainWindow", "Visio template (*.vstx)"), "vstx"},
+    {QT_TRANSLATE_NOOP("MainWindow", "Visio macro-enabled template (*.vstm)"), "vstm"},
+    {QT_TRANSLATE_NOOP("MainWindow", "CSV table (*.csv)"), "csv"},
+    {QT_TRANSLATE_NOOP("MainWindow", "SVG drawing (*.svg)"), "svg"},
+    {QT_TRANSLATE_NOOP("MainWindow", "Enhanced Metafile (*.emf)"), "emf"},
+    {QT_TRANSLATE_NOOP("MainWindow", "AutoCAD DXF drawing (*.dxf)"), "dxf"},
+};
+} // namespace
+
+void MainWindow::importDiagram()
+{
+    const QString path = QFileDialog::getOpenFileName(this, tr("Import"), QString(), importFilters());
+    if (!path.isEmpty())
+        importFile(path);
+}
+
+bool MainWindow::importFile(const QString& path)
+{
+    const QFileInfo info(path);
+    const QString suffix = info.suffix().toLower();
+    const io::VisioKind visio = io::visioKindForSuffix(suffix);
+    if (io::isVisioStencil(visio)) { // stencils belong to the Shapes library
+        m_palette->importStencilFile(path);
+        return true;
+    }
+    if (!m_sync->isConnected()) {
+        QMessageBox::information(this, tr("Import"), tr("Connect to the server first: imports go to the shared diagram."));
+        return false;
+    }
+    io::ImportedDiagram imported;
+    QString error;
+    bool ok = false;
+    if (visio != io::VisioKind::Unknown) {
+        ok = io::readVisioDrawing(path, &imported, &error);
+    } else if (suffix == QLatin1String("csv")) {
+        ok = io::readCsv(path, &imported, &error);
+    } else if (suffix == QLatin1String("svg") || suffix == QLatin1String("emf") || suffix == QLatin1String("dxf")) {
+        io::VectorDrawing drawing;
+        ok = suffix == QLatin1String("svg")   ? io::readSvg(path, &drawing, &error)
+             : suffix == QLatin1String("emf") ? io::readEmf(path, &drawing, &error)
+                                              : io::readDxf(path, &drawing, &error);
+        if (ok) {
+            imported.warnings = drawing.warnings;
+            imported.records = io::recordsFromDrawing(drawing, kMaxImportObjects, &imported.warnings);
+        }
+    } else if (suffix == QLatin1String("dwg")) {
+        error = tr("DWG is a closed AutoCAD format. Save the drawing as DXF in AutoCAD (or any CAD tool) and import that.");
+    } else if (suffix == QLatin1String("vsd") || suffix == QLatin1String("vss") || suffix == QLatin1String("vst")) {
+        error = tr("This is a Visio 2003-2010 binary file. Open it in Visio and save it as .vsdx first.");
+    } else {
+        error = tr("unsupported file type .%1").arg(suffix);
+    }
+    if (!ok) {
+        QMessageBox::warning(this, tr("Import"), tr("Cannot import %1:\n%2").arg(info.fileName(), error));
+        return false;
+    }
+    if (imported.records.isEmpty()) {
+        QMessageBox::information(this, tr("Import"),
+                                 tr("%1 contains nothing that can be imported.").arg(info.fileName()) +
+                                     (imported.warnings.isEmpty() ? QString()
+                                                                  : QStringLiteral("\n\n") + imported.warnings.join(QLatin1Char('\n'))));
+        return false;
+    }
+    if (imported.records.size() > kMaxImportObjects) {
+        QMessageBox::warning(this, tr("Import"),
+                             tr("%1 has %2 objects; at most %3 can be imported at once.")
+                                 .arg(info.fileName())
+                                 .arg(imported.records.size())
+                                 .arg(kMaxImportObjects));
+        return false;
+    }
+
+    // Place the import to the right of the existing content (grid aligned).
+    QSet<QString> importedIds;
+    for (const ObjectRecord& r : std::as_const(imported.records))
+        importedIds.insert(r.id);
+    QRectF incoming;
+    for (const ObjectRecord& r : std::as_const(imported.records))
+        if (!r.isEdge() && (r.parentId.isEmpty() || !importedIds.contains(r.parentId)))
+            incoming |= QRectF(r.properties.value(QStringLiteral("x")).toDouble(),
+                               r.properties.value(QStringLiteral("y")).toDouble(),
+                               r.properties.value(QStringLiteral("width")).toDouble(),
+                               r.properties.value(QStringLiteral("height")).toDouble());
+    QRectF existing;
+    for (VisioNodeItem* n : m_scene->allNodes())
+        if (!n->parentItem())
+            existing |= n->bodySceneRect();
+    const QPointF target = existing.isNull() ? QPointF(0, 0) : QPointF(existing.right() + 200.0, existing.top());
+    QPointF offset = target - incoming.topLeft();
+    offset = QPointF(std::round(offset.x() / VisioScene::kGridSize) * VisioScene::kGridSize,
+                     std::round(offset.y() / VisioScene::kGridSize) * VisioScene::kGridSize);
+    int nodes = 0, edges = 0;
+    QStringList ids;
+    for (ObjectRecord& r : imported.records) {
+        ids.append(r.id);
+        if (r.isEdge()) {
+            ++edges;
+            continue;
+        }
+        ++nodes;
+        if (r.parentId.isEmpty() || !importedIds.contains(r.parentId)) {
+            r.parentId.clear();
+            r.properties.insert(QStringLiteral("x"), r.properties.value(QStringLiteral("x")).toDouble() + offset.x());
+            r.properties.insert(QStringLiteral("y"), r.properties.value(QStringLiteral("y")).toDouble() + offset.y());
+        }
+    }
+    QString question = tr("Add %1 shape(s) and %2 connection(s) from %3 to the shared diagram?\n"
+                          "Everyone sees them; Undo removes them again.")
+                           .arg(nodes)
+                           .arg(edges)
+                           .arg(info.fileName());
+    if (!imported.warnings.isEmpty())
+        question += QStringLiteral("\n\n") + tr("Notes:") + QStringLiteral("\n- ") + imported.warnings.join(QStringLiteral("\n- "));
+    if (QMessageBox::question(this, tr("Import"), question, QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) !=
+        QMessageBox::Yes)
+        return false;
+
+    const QRectF placed = incoming.translated(offset);
+    auto conn = std::make_shared<QMetaObject::Connection>();
+    *conn = connect(m_coordinator, &UndoCoordinator::busyChanged, this, [this, conn, ids, placed](bool busy) {
+        if (busy)
+            return;
+        disconnect(*conn);
+        QStringList present;
+        for (const QString& id : ids)
+            if (m_scene->containsObject(id))
+                present.append(id);
+        selectObjects(present, false);
+        const QSizeF port = m_view->viewport()->size();
+        const QRectF t = placed.adjusted(-40, -40, 40, 40);
+        if (t.width() > 0 && t.height() > 0)
+            m_view->setZoom(std::min({1.0, port.width() / t.width(), port.height() / t.height()}));
+        m_view->centerOn(placed.center());
+    });
+    m_coordinator->submit(std::make_unique<CreateObjectsCommand>(m_scene, imported.records,
+                                                                 tr("Import %1").arg(info.fileName())));
+    showStatus(tr("Importing %1 object(s) from %2...").arg(ids.size()).arg(info.fileName()), 6000);
+    return true;
+}
+
+void MainWindow::exportDiagram()
+{
+    if (m_scene->allNodes().isEmpty()) {
+        QMessageBox::information(this, tr("Export"), tr("The diagram is empty."));
+        return;
+    }
+    QStringList ids;
+    const QStringList selected = selectedIds(ApplyTo::Both);
+    if (!selected.isEmpty()) {
+        QMessageBox box(QMessageBox::Question, tr("Export"),
+                        tr("Export the %n selected object(s) or the whole diagram?", nullptr, int(selected.size())),
+                        QMessageBox::Cancel, this);
+        QPushButton* sel = box.addButton(tr("Selection"), QMessageBox::AcceptRole);
+        QPushButton* all = box.addButton(tr("Whole Diagram"), QMessageBox::AcceptRole);
+        box.setDefaultButton(all);
+        box.exec();
+        if (box.clickedButton() == sel)
+            ids = selected;
+        else if (box.clickedButton() != all)
+            return;
+    }
+    QStringList filters;
+    for (const ExportType& t : kExportTypes)
+        filters.append(tr(t.filter));
+    QString chosen;
+    QString path = QFileDialog::getSaveFileName(this, tr("Export"), tr("Network diagram.vsdx"),
+                                                filters.join(QStringLiteral(";;")), &chosen);
+    if (path.isEmpty())
+        return;
+    bool known = false;
+    for (const ExportType& t : kExportTypes)
+        known = known || QFileInfo(path).suffix().compare(QLatin1String(t.suffix), Qt::CaseInsensitive) == 0;
+    if (!known)
+        for (const ExportType& t : kExportTypes)
+            if (chosen == tr(t.filter))
+                path += QLatin1Char('.') + QLatin1String(t.suffix);
+    exportFile(path, ids);
+}
+
+bool MainWindow::exportFile(const QString& path, const QStringList& ids)
+{
+    const QFileInfo info(path);
+    const QString suffix = info.suffix().toLower();
+    // Objects: the selection + container contents + connectors between them, or everything.
+    QStringList all;
+    if (ids.isEmpty()) {
+        for (VisioNodeItem* n : m_scene->allNodes())
+            all.append(n->id());
+        for (VisioEdgeItem* e : m_scene->allEdges())
+            all.append(e->id());
+    } else {
+        QSet<QString> nodeIds;
+        for (const QString& id : ids)
+            if (m_scene->node(id)) {
+                nodeIds.insert(id);
+                for (const QString& d : m_scene->descendantIds(id))
+                    nodeIds.insert(d);
+            }
+        all = QStringList(nodeIds.begin(), nodeIds.end());
+        for (VisioEdgeItem* e : m_scene->allEdges())
+            if (ids.contains(e->id()) || (nodeIds.contains(e->endpoints().sourceNodeId) &&
+                                          nodeIds.contains(e->endpoints().targetNodeId)))
+                all.append(e->id());
+    }
+    QVector<ObjectRecord> records = m_scene->snapshotObjects(all);
+    // Objects whose container is not exported are placed at their page position.
+    const QSet<QString> exported(all.begin(), all.end());
+    QHash<QString, QPolygonF> routes;
+    for (ObjectRecord& r : records) {
+        if (r.isEdge()) {
+            if (const VisioEdgeItem* e = m_scene->edge(r.id))
+                routes.insert(r.id, e->route());
+            continue;
+        }
+        if (!r.parentId.isEmpty() && !exported.contains(r.parentId)) {
+            if (const VisioNodeItem* n = m_scene->node(r.id)) {
+                r.properties.insert(QStringLiteral("x"), n->scenePos().x());
+                r.properties.insert(QStringLiteral("y"), n->scenePos().y());
+            }
+            r.parentId.clear();
+        }
+    }
+    QString error;
+    QStringList warnings;
+    bool ok = false;
+    const io::VisioKind visio = io::visioKindForSuffix(suffix);
+    if (visio != io::VisioKind::Unknown && !io::isVisioStencil(visio)) {
+        ok = io::writeVisioDrawing(path, visio, records, routes, &error);
+    } else if (suffix == QLatin1String("csv")) {
+        ok = io::writeCsv(path, records, &error);
+    } else if (suffix == QLatin1String("svg") || suffix == QLatin1String("emf") || suffix == QLatin1String("dxf")) {
+        const io::VectorDrawing drawing = io::captureScene(m_scene, ids.isEmpty() ? QStringList() : all);
+        warnings = drawing.warnings;
+        ok = suffix == QLatin1String("svg")   ? io::writeSvg(path, drawing, &error)
+             : suffix == QLatin1String("emf") ? io::writeEmf(path, drawing, &error)
+                                              : io::writeDxf(path, drawing, &error);
+    } else {
+        error = tr("unsupported file type .%1 (use .vsdx, .vsdm, .vstx, .vstm, .csv, .svg, .emf or .dxf)").arg(suffix);
+    }
+    if (!ok) {
+        QMessageBox::warning(this, tr("Export"), tr("Cannot write %1:\n%2").arg(info.fileName(), error));
+        return false;
+    }
+    showStatus(tr("Exported %1 object(s) to %2").arg(records.size()).arg(info.fileName()) +
+                   (warnings.isEmpty() ? QString() : QStringLiteral(" (") + warnings.join(QStringLiteral("; ")) + QLatin1Char(')')),
+               8000);
+    return true;
 }
 
 void MainWindow::showStatus(const QString& message, int timeoutMs) { statusBar()->showMessage(message, timeoutMs); }

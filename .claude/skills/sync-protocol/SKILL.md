@@ -135,3 +135,6 @@ description: Canonical JSON WebSocket message contract, PostgreSQL schema, and l
 - Client: on any close code 4000-4999 `SyncClient` stops reconnecting and emits `authenticationRequired(reason)`; `MainWindow` shows the login dialog with the reason. Any other close keeps the auto-reconnect with the same token. Re-logging in as the user this window is already connected as keeps the current connection.
 - The password is only sent to `/auth/*`; use `wss://` / `https://` (TLS) whenever the server is not on localhost.
 
+## Limits (v1.5)
+- `ids` lists (LOCK, UNLOCK, DELETE) accept up to **20000** UUIDs per message (`MAX_IDS_PER_MESSAGE`), so undoing a File > Import (one `CreateObjectsCommand`, up to 20000 objects) can lock and delete everything in one step. Raised from 1000; no message shape changed.
+- Clients may pipeline CREATE messages (the UndoCoordinator keeps up to 200 in flight): the server handles one socket's messages in order, so a parent CREATE sent first exists before its children's.

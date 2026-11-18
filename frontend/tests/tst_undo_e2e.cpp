@@ -11,6 +11,7 @@
 #include "canvas/VisioScene.h"
 #include "model/LibraryHistory.h"
 #include "model/StencilLibrary.h"
+#include "io/CsvFormat.h"
 #include "net/AuthClient.h"
 #include "net/SyncClient.h"
 #include "undo/EditLock.h"
@@ -20,6 +21,7 @@
 #include <QJsonArray>
 #include <QUndoStack>
 #include <QUuid>
+#include <QElapsedTimer>
 #include <QtTest>
 
 #include <memory>
@@ -67,19 +69,19 @@ struct Client {
     }
 
     // Runs one coordinator job; returns the abort message ("" on success).
-    QString run(const std::function<void()>& start)
+    QString run(const std::function<void()>& start, int timeoutMs = 15000)
     {
         const int before = finished;
         lastAbort.clear();
         start();
-        if (!QTest::qWaitFor([&] { return finished > before; }, 15000))
+        if (!QTest::qWaitFor([&] { return finished > before; }, timeoutMs))
             return QStringLiteral("timeout");
         QTest::qWait(50); // let the echoes of our own writes land
         return lastAbort;
     }
     QString submit(GraphCommand* cmd) { return run([&] { coord.submit(std::unique_ptr<GraphCommand>(cmd)); }); }
-    QString undo() { return run([&] { coord.requestUndo(); }); }
-    QString redo() { return run([&] { coord.requestRedo(); }); }
+    QString undo(int timeoutMs = 15000) { return run([&] { coord.requestUndo(); }, timeoutMs); }
+    QString redo(int timeoutMs = 15000) { return run([&] { coord.requestRedo(); }, timeoutMs); }
 
     QJsonObject props(const QString& id) const { return scene.currentProperties(id); }
 };
@@ -503,6 +505,42 @@ private slots:
         QTest::qWait(1500);
         QVERIFY(!second.isConnected()); // no reconnect loop
         QVERIFY(sync.isConnected());    // the first client is unaffected
+    }
+
+    // File > Import of a large table is ONE undoable step for everyone, also
+    // beyond 1000 objects (the server's per-message id limit was raised for it).
+    void largeImportUndoRedo()
+    {
+        Client a(QStringLiteral("E2E_A_") + uid().left(6));
+        Client b(QStringLiteral("E2E_B_") + uid().left(6));
+        const QString tag = uid().left(6);
+        QByteArray csv = "label,type,vendor,from,to\n";
+        for (int i = 0; i < 1100; ++i)
+            csv += QStringLiteral("imp-%1-%2,switch,Arista,,\n").arg(tag).arg(i).toUtf8();
+        for (int i = 0; i < 100; ++i)
+            csv += QStringLiteral("link-%1,,,imp-%2-%3,imp-%2-%4\n").arg(i).arg(tag).arg(i).arg(i + 1).toUtf8();
+        io::ImportedDiagram imported;
+        QString err;
+        QVERIFY2(io::parseCsv(csv, &imported, &err), qPrintable(err));
+        QCOMPARE(imported.records.size(), 1200);
+        const QString first = imported.records.first().id, last = imported.records.last().id;
+
+        QElapsedTimer t;
+        t.start();
+        QCOMPARE(a.run([&] { a.coord.submit(std::make_unique<CreateObjectsCommand>(&a.scene, imported.records, "Import")); },
+                       180000),
+                 QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(last) != nullptr, 30000);
+        qInfo("import of 1200 objects: %lld ms", t.elapsed());
+        QVERIFY(b.scene.node(first));
+
+        t.restart();
+        QCOMPARE(a.undo(180000), QString()); // locks + deletes all 1200 at once
+        QTRY_VERIFY_WITH_TIMEOUT(!b.scene.containsObject(first) && !b.scene.containsObject(last), 30000);
+        qInfo("undo of the import: %lld ms", t.elapsed());
+        QCOMPARE(a.redo(180000), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(last) != nullptr, 30000);
+        QCOMPARE(a.undo(180000), QString()); // leave the shared test database clean
     }
 };
 

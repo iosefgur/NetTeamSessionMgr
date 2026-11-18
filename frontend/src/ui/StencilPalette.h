@@ -61,6 +61,10 @@ public slots:
     void copySelected();
     void paste();
     void copyToOtherScope(); // My Shapes -> Team Shapes (publish) or back
+    // Visio stencils (.vssx/.vssm) <-> library categories (shown scope).
+    void importStencil();  // new category from a stencil (one undoable step)
+    void importStencilFile(const QString& path);
+    void exportStencil();  // the selected category as a stencil
     void updateActions(); // enabled state depends on connection, selection and clipboard
     void undoLibrary();   // asks first, then undoes the last library change
     void redoLibrary();

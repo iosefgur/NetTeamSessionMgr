@@ -207,19 +207,29 @@ void UndoCoordinator::runNext()
     Active& a = *m_active;
     const quint64 gen = m_generation;
 
-    if (a.createIdx < a.plan.creates.size()) {
-        const ObjectRecord rec = a.plan.creates.at(a.createIdx);
-        m_sync->create(rec, this, [this, gen, id = rec.id](const SyncClient::OpResult& r) {
+    if (a.createsDone < a.plan.creates.size()) {
+        // Pipelined: the server handles a socket's messages in order, so parents
+        // (sent first) still exist before their children; a window keeps large
+        // imports from waiting one round trip per object.
+        constexpr int kCreateWindow = 200;
+        while (a.createIdx < a.plan.creates.size() && a.createsInFlight < kCreateWindow) {
+            const ObjectRecord rec = a.plan.creates.at(a.createIdx++);
+            ++a.createsInFlight;
+            m_sync->create(rec, this, [this, gen, id = rec.id](const SyncClient::OpResult& r) {
+                if (gen != m_generation || !m_active)
+                    return;
+                --m_active->createsInFlight;
+                if (!r.success) {
+                    fail(tr("create rejected (%1) %2").arg(r.errorCode, r.message));
+                    return;
+                }
+                m_active->versions.insert(id, r.version);
+                ++m_active->createsDone;
+                runNext();
+            });
             if (gen != m_generation || !m_active)
-                return;
-            if (!r.success) {
-                fail(tr("create rejected (%1) %2").arg(r.errorCode, r.message));
-                return;
-            }
-            m_active->versions.insert(id, r.version);
-            ++m_active->createIdx;
-            runNext();
-        });
+                return; // a synchronous failure (disconnected) ended the job
+        }
         return;
     }
 

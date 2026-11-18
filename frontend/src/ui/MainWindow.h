@@ -49,6 +49,13 @@ public slots:
                          const QUrl& prefillServer = QUrl());
     void logOut();
 
+    // File > Import / Export (Visio drawings & templates, CSV, SVG, EMF, DXF).
+    // An import is added to the shared diagram as ONE undoable step.
+    void importDiagram();
+    bool importFile(const QString& path);
+    void exportDiagram();
+    bool exportFile(const QString& path, const QStringList& ids); // ids empty: whole diagram
+
 private:
     void clearSessionView();
 

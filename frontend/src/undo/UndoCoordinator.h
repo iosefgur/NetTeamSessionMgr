@@ -70,7 +70,9 @@ private:
         QStringList lockedIds;
         QStringList adopted; // see submit()
         QHash<QString, int> versions;
-        int createIdx = 0;
+        int createIdx = 0;      // next create to send
+        int createsDone = 0;    // creates acknowledged
+        int createsInFlight = 0;
         int updateIdx = 0;
         bool deletesDone = false;
     };

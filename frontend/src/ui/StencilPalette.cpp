@@ -2,6 +2,7 @@
 
 #include "model/LibraryHistory.h"
 #include "model/StencilLibrary.h"
+#include "io/VisioFormat.h"
 #include "net/SyncClient.h"
 #include "ui/Icons.h"
 #include "ui/StencilItemDialog.h"
@@ -9,6 +10,8 @@
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -561,7 +564,89 @@ void StencilPalette::showContextMenu(const QPoint& pos)
     menu.addAction(m_paste);
     menu.addSeparator();
     menu.addAction(m_copyToOther);
+    menu.addSeparator();
+    QAction* importAct = menu.addAction(tr("Import Visio Stencil..."), this, &StencilPalette::importStencil);
+    importAct->setEnabled(m_sync && m_sync->isConnected());
+    QAction* exportAct = menu.addAction(tr("Export Category as Visio Stencil..."), this, &StencilPalette::exportStencil);
+    exportAct->setEnabled(m_library->category(selectedCategoryId()) != nullptr);
     menu.exec(m_tree->viewport()->mapToGlobal(pos));
+}
+
+void StencilPalette::importStencil()
+{
+    if (!m_sync || !m_sync->isConnected()) {
+        QMessageBox::information(this, tr("Import Stencil"), tr("Connect to the server first."));
+        return;
+    }
+    const QString path = QFileDialog::getOpenFileName(this, tr("Import Visio Stencil"), QString(),
+                                                      tr("Visio stencils (*.vssx *.vssm)"));
+    if (!path.isEmpty())
+        importStencilFile(path);
+}
+
+void StencilPalette::importStencilFile(const QString& path)
+{
+    if (!m_sync || !m_sync->isConnected()) {
+        QMessageBox::information(this, tr("Import Stencil"), tr("Connect to the server first."));
+        return;
+    }
+    StencilCategory cat;
+    QStringList warnings;
+    QString error;
+    if (!io::readVisioStencil(path, &cat, &warnings, &error)) {
+        QMessageBox::warning(this, tr("Import Stencil"), tr("Cannot import %1:\n%2").arg(QFileInfo(path).fileName(), error));
+        return;
+    }
+    // Unique category name in the shown library.
+    QString name = cat.name.isEmpty() ? tr("Imported Shapes") : cat.name;
+    QStringList names;
+    for (const StencilCategory& c : m_library->categories())
+        names.append(c.name);
+    const QString baseName = name;
+    for (int i = 2; names.contains(name); ++i)
+        name = QStringLiteral("%1 (%2)").arg(baseName).arg(i).left(128);
+    cat.name = name;
+    cat.id = newUuid();
+    cat.sortOrder = m_library->nextCategoryOrder();
+    for (StencilItem& it : cat.items)
+        it.categoryId.clear(); // implied by the enclosing category
+    QString question = tr("Import %n shape(s) from \"%1\" into %2 as category \"%3\"?", nullptr, int(cat.items.size()))
+                           .arg(QFileInfo(path).fileName(), scopeTitle(currentScope()), cat.name);
+    if (!warnings.isEmpty())
+        question += QStringLiteral("\n\n") + warnings.join(QLatin1Char('\n'));
+    if (!confirm(tr("Import Stencil"), question))
+        return;
+    m_history->submit(newCommand(LibraryCommand::Category, cat.id, {}, cat.toJson(true),
+                                 tr("Import Stencil \"%1\"").arg(cat.name)));
+}
+
+void StencilPalette::exportStencil()
+{
+    const StencilCategory* cat = m_library->category(selectedCategoryId());
+    if (!cat) {
+        QMessageBox::information(this, tr("Export Stencil"), tr("Select a category (or one of its shapes) first."));
+        return;
+    }
+    QString selectedFilter;
+    QString path = QFileDialog::getSaveFileName(
+        this, tr("Export Category as Visio Stencil"), cat->name + QStringLiteral(".vssx"),
+        tr("Visio stencil (*.vssx);;Visio macro-enabled stencil (*.vssm)"), &selectedFilter);
+    if (path.isEmpty())
+        return;
+    io::VisioKind kind = io::visioKindForSuffix(QFileInfo(path).suffix());
+    if (!io::isVisioStencil(kind)) {
+        const bool macro = selectedFilter.contains(QLatin1String("vssm"));
+        path += macro ? QStringLiteral(".vssm") : QStringLiteral(".vssx");
+        kind = macro ? io::VisioKind::StencilMacro : io::VisioKind::Stencil;
+    }
+    QString error;
+    if (!io::writeVisioStencil(path, kind, *cat, &error)) {
+        QMessageBox::warning(this, tr("Export Stencil"), tr("Cannot write %1:\n%2").arg(path, error));
+        return;
+    }
+    emit m_history->statusMessage(tr("Exported %n shape(s) to %1", nullptr, int(cat->items.size()))
+                                 .arg(QFileInfo(path).fileName()),
+                             5000);
 }
 
 } // namespace visio

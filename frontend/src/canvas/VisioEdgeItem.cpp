@@ -2,6 +2,7 @@
 
 #include "canvas/TextStyle.h"
 #include "canvas/CoreAdapters.h"
+#include "canvas/VisioScene.h"
 
 #include <QFontMetricsF>
 #include <QJsonArray>
@@ -224,10 +225,15 @@ void VisioEdgeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
     painter->setRenderHint(QPainter::Antialiasing);
 
     QPen p = pen();
-    if (isLockedByOther())
+    const auto* vs = qobject_cast<const VisioScene*>(scene());
+    const bool exporting = vs && vs->isExporting();
+    if (exporting) {
+        // file export: the connector's own look only
+    } else if (isLockedByOther()) {
         p = QPen(QColor(0xDC, 0x26, 0x26), 2.0, Qt::DashLine);
-    else if (m_hasLocalLock || isSelected())
+    } else if (m_hasLocalLock || isSelected()) {
         p.setColor(QColor(0x25, 0x63, 0xEB));
+    }
     painter->setPen(p);
     painter->setBrush(Qt::NoBrush);
     painter->drawPath(path());
@@ -248,7 +254,7 @@ void VisioEdgeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
     }
 
     // Manual waypoints get small square handles.
-    if (hasManualWaypoints() && isSelected()) {
+    if (!exporting && hasManualWaypoints() && isSelected()) {
         painter->setPen(QPen(QColor(0x25, 0x63, 0xEB), 1.0));
         painter->setBrush(Qt::white);
         for (const QPointF& w : manualWaypoints())
@@ -256,7 +262,7 @@ void VisioEdgeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
     }
 
     const QRectF badge = badgeRect();
-    if (!badge.isNull()) {
+    if (!exporting && !badge.isNull()) {
         painter->setPen(Qt::NoPen);
         painter->setBrush(QColor(0xDC, 0x26, 0x26));
         painter->drawRoundedRect(badge, 4, 4);

@@ -40,6 +40,24 @@ visio_set_warnings(visio_core)
 # ---------------------------------------------------------------------------
 # visio_app: everything except main(), so GUI-level tests can link it.
 add_library(visio_app STATIC
+  src/io/ZipArchive.h
+  src/io/ZipArchive.cpp
+  src/io/VectorModel.h
+  src/io/VectorModel.cpp
+  src/io/SceneCapture.h
+  src/io/SceneCapture.cpp
+  src/io/SvgFormat.h
+  src/io/SvgFormat.cpp
+  src/io/EmfFormat.h
+  src/io/EmfFormat.cpp
+  src/io/DxfFormat.h
+  src/io/DxfFormat.cpp
+  src/io/ImportCommon.h
+  src/io/ImportCommon.cpp
+  src/io/CsvFormat.h
+  src/io/CsvFormat.cpp
+  src/io/VisioFormat.h
+  src/io/VisioFormat.cpp
   src/model/GraphTypes.h
   src/model/LibraryHistory.h
   src/model/LibraryHistory.cpp
@@ -89,6 +107,8 @@ add_library(visio_app STATIC
 )
 target_include_directories(visio_app PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(visio_app PUBLIC visio_core Qt6::Widgets Qt6::Network Qt6::WebSockets)
+# Qt6::CorePrivate: QZipReader/QZipWriter for the Visio (.vsdx) packages (io/ZipArchive only).
+target_link_libraries(visio_app PRIVATE Qt6::CorePrivate)
 visio_set_warnings(visio_app)
 
 add_executable(visio_designer WIN32 src/main.cpp)
@@ -131,7 +151,8 @@ if(VISIO_BUILD_TESTS)
   set(tst_undo_e2e_LIBS visio_app)
   set(tst_perf_LIBS visio_app)
   set(tst_canvaspan_LIBS visio_app)
-  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan)
+  set(tst_fileformats_LIBS visio_app)
+  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE ${${test_name}_LIBS} Qt6::Test)
     visio_set_warnings(${test_name})

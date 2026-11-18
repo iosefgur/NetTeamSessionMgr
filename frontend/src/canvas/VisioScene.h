@@ -96,6 +96,10 @@ public:
     void updateConnection(const QPointF& scenePos);
     void finishConnection(const QPointF& scenePos);
     bool isConnecting() const { return !m_connectSourceId.isEmpty(); }
+    // While true (file export), items paint only their content: no selection,
+    // lock or port decorations.
+    bool isExporting() const { return m_exporting; }
+    void setExporting(bool on) { m_exporting = on; }
     bool isHighlightedPort(const VisioNodeItem* node, core::PortSide side) const;
 
     // ---- routing ----
@@ -169,6 +173,7 @@ private:
 
     SyncClient* m_sync = nullptr; // not owned (sibling child of MainWindow)
     bool m_destroying = false;
+    bool m_exporting = false;
     bool m_showGrid = true;
     bool m_snapToGrid = true;
     bool m_smartGuides = true;
