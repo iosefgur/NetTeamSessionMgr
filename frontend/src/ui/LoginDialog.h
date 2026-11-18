@@ -20,7 +20,8 @@ class LoginDialog : public QDialog {
 public:
     explicit LoginDialog(QWidget* parent = nullptr);
 
-    // Pre-fill (command line / current session). Empty values keep the remembered ones.
+    // Pre-fill. The user name starts blank unless given (only --user on the command
+    // line does); an empty server keeps the remembered one.
     void setServer(const QUrl& server);
     void setUserId(const QString& userId);
     void setMessage(const QString& message); // e.g. "Your session expired"

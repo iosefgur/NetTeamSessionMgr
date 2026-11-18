@@ -28,3 +28,4 @@ venv/
 # OS
 Thumbs.db
 .DS_Store
+frontend/build-*/

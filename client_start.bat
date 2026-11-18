@@ -2,7 +2,8 @@
 rem Starts the desktop client. Works from any folder.
 rem Usage: client_start.bat [user_id] [server_url]
 rem   Opens the login dialog (log in or create an account). user_id and
-rem   server_url only pre-fill it; without them the last used values are shown.
+rem   server_url only pre-fill it; without them the user name is blank and
+rem   the last used server is shown.
 setlocal
 set "EXE=%~dp0frontend\build\app\visio_designer.exe"
 set "ARGS="

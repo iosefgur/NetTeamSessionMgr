@@ -103,6 +103,11 @@ public:
     void rerouteEdge(VisioEdgeItem* edge);
     void rerouteAll();
     void scheduleFullReroute();
+    void rerouteDirty(); // pending incremental pass now (normally run by a 60 ms debounce timer)
+    // Area an orthogonal connector between these ports is routed in (endpoints +
+    // detour margin). Only obstacles inside it can change its route, so changes
+    // elsewhere never need to reroute it (keeps 3000+ node diagrams interactive).
+    static QRectF routeWindow(const QPointF& sourcePort, const QPointF& targetPort);
     VisioNodeItem* effectiveEndpoint(const QString& nodeId) const;
 
     void showStatus(const QString& message, int timeoutMs = 4000) { emit statusMessage(message, timeoutMs); }
@@ -170,6 +175,24 @@ private:
     bool m_connectorTool = false;
     QHash<QString, VisioNodeItem*> m_nodes;
     QHash<QString, VisioEdgeItem*> m_edges;
+    QHash<QString, QList<VisioEdgeItem*>> m_edgesByNode; // node id -> attached edges
+
+    // Incremental rerouting: areas where obstacles appeared/moved/vanished since
+    // the last pass; connectors whose routeWindow() meets one are rerouted.
+    void noteNodeArea(VisioNodeItem* node);
+    void markDirty(const QRectF& sceneRect);
+    void growSceneRect(const QRectF& area); // content area always contains every shape
+    QVector<QRectF> m_dirtyAreas;
+    QHash<QString, QRectF> m_knownArea; // node id -> body rect at the last note
+
+    // Uniform grid over m_knownArea for obstacle lookups while routing
+    // (QGraphicsScene::items() also returns connectors/labels and sorts by z).
+    static constexpr qreal kIndexCell = 512.0;
+    QHash<quint64, QVector<VisioNodeItem*>> m_nodeGrid;
+    void indexArea(VisioNodeItem* node, const QRectF& area, bool insert);
+    QVector<VisioNodeItem*> nodesIn(const QRectF& sceneRect) const;
+    bool m_fullRerouteDue = false;
+    bool m_bulkLoading = false; // loadSnapshot: route every edge once at the end
     QHash<QString, QString> m_pendingParent; // child id -> parent id not yet known
     QVector<QLineF> m_guides;
     QStringList m_searchHits;

@@ -282,7 +282,7 @@ void VisioNodeItem::applyCollapsedVisibility()
             child->setVisible(!collapsed);
     }
     if (VisioScene* vs = visioScene())
-        vs->scheduleFullReroute();
+        vs->nodeGeometryChanged(this); // hidden/shown children: dirty areas + their edges
 }
 
 void VisioNodeItem::setLockState(const QString& lockedBy, bool local)
