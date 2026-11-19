@@ -84,6 +84,8 @@ add_library(visio_app STATIC
   src/undo/EditLock.cpp
   src/undo/UndoCoordinator.h
   src/undo/UndoCoordinator.cpp
+  src/ui/ConnectDialog.h
+  src/ui/ConnectDialog.cpp
   src/ui/FindPane.h
   src/ui/FindPane.cpp
   src/ui/FormatDialogs.h
@@ -152,7 +154,9 @@ if(VISIO_BUILD_TESTS)
   set(tst_perf_LIBS visio_app)
   set(tst_canvaspan_LIBS visio_app)
   set(tst_fileformats_LIBS visio_app)
-  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats)
+  set(tst_findperf_LIBS visio_app)
+  set(tst_connect_LIBS visio_app)
+  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats tst_findperf tst_connect)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE ${${test_name}_LIBS} Qt6::Test)
     visio_set_warnings(${test_name})

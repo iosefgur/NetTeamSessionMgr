@@ -587,7 +587,8 @@ void VisioNodeItem::mousePressEvent(QGraphicsSceneMouseEvent* event)
     }
 
     core::PortSide side = core::PortSide::East;
-    if (vs->connectorTool() && !isContainer() && !portAt(event->scenePos(), kPortHitRadius, &side)) {
+    const qreal grab = vs->portHitRadius(this);
+    if (vs->connectorTool() && !isContainer() && !portAt(event->scenePos(), grab, &side)) {
         // Connector tool: start from the port nearest to the click.
         qreal best = 1e18;
         for (core::PortSide s : kAllPorts) {
@@ -602,7 +603,7 @@ void VisioNodeItem::mousePressEvent(QGraphicsSceneMouseEvent* event)
         event->accept();
         return;
     }
-    if (portAt(event->scenePos(), kPortHitRadius, &side)) {
+    if (portAt(event->scenePos(), grab, &side)) {
         m_mode = Mode::Connecting;
         vs->beginConnection(this, side);
         event->accept();

@@ -112,6 +112,12 @@ public:
     // detour margin). Only obstacles inside it can change its route, so changes
     // elsewhere never need to reroute it (keeps 3000+ node diagrams interactive).
     static QRectF routeWindow(const QPointF& sourcePort, const QPointF& targetPort);
+    // Zoom of the (first) view; 1 without a view. Hit areas use it so they stay
+    // usable on screen when zoomed far out.
+    qreal viewScale() const;
+    // Radius (scene units) for grabbing a port of `node` to start a connector:
+    // kPortHitRadius screen pixels, but never more than 30% of the shape.
+    qreal portHitRadius(const VisioNodeItem* node) const;
     VisioNodeItem* effectiveEndpoint(const QString& nodeId) const;
 
     void showStatus(const QString& message, int timeoutMs = 4000) { emit statusMessage(message, timeoutMs); }

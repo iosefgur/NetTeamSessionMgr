@@ -17,6 +17,7 @@
 #include "undo/EditLock.h"
 #include "undo/GraphCommands.h"
 #include "undo/UndoCoordinator.h"
+#include "ui/MainWindow.h"
 
 #include <QJsonArray>
 #include <QUndoStack>
@@ -541,6 +542,40 @@ private slots:
         QCOMPARE(a.redo(180000), QString());
         QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(last) != nullptr, 30000);
         QCOMPARE(a.undo(180000), QString()); // leave the shared test database clean
+    }
+
+    // Home > Connect Shapes: two selected shapes far apart are connected without
+    // dragging; the other user receives the connector (left shape = source).
+    void connectSelectedShapes()
+    {
+        Client a(QStringLiteral("E2E_A_") + uid().left(6));
+        const QString left = uid(), right = uid();
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {nodeRec(left, 0, 0), nodeRec(right, 9000, 3000)}, "Add")),
+                 QString());
+
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_W_") + uid().left(6);
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        MainWindow w;
+        w.show();
+        w.connectTo(server, user, login.token);
+        QTRY_VERIFY_WITH_TIMEOUT(w.scene()->node(left) && w.scene()->node(right), 10000);
+        w.scene()->node(right)->setSelected(true); // selection order must not matter
+        w.scene()->node(left)->setSelected(true);
+        QCoreApplication::processEvents();
+        w.connectSelectedShapes();
+        QString edgeId;
+        QTRY_VERIFY_WITH_TIMEOUT(!(edgeId = [&] {
+                                      for (VisioEdgeItem* e : a.scene.allEdges())
+                                          if (e->endpoints().sourceNodeId == left && e->endpoints().targetNodeId == right)
+                                              return e->id();
+                                      return QString();
+                                  }()).isEmpty(),
+                                 10000);
+        const VisioEdgeItem* e = a.scene.edge(edgeId);
+        QCOMPARE(e->endpoints().sourcePort, QString("EAST")); // right shape is mostly to the right
+        QCOMPARE(e->endpoints().targetPort, QString("WEST"));
     }
 };
 

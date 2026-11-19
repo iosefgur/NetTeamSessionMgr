@@ -150,11 +150,20 @@ void FindPane::run(bool selectHits)
     });
 
     QStringList ids;
+    for (const Hit& h : std::as_const(hits))
+        ids.append(h.id);
+    // The list shows the first kListLimit hits (a one-letter query can match every
+    // object); highlighting and Select All still cover all of them.
+    constexpr int kListLimit = 1000;
     QTreeWidgetItem* restore = nullptr;
     {
         const QSignalBlocker block(m_results);
+        m_results->setUpdatesEnabled(false);
         m_results->clear();
+        int listed = 0;
         for (const Hit& h : std::as_const(hits)) {
+            if (listed++ >= kListLimit)
+                break;
             auto* top = new QTreeWidgetItem(m_results);
             top->setText(0, h.name);
             top->setIcon(0, visioIcon(h.connector ? QStringLiteral("connector") : QStringLiteral("item_add")));
@@ -172,15 +181,20 @@ void FindPane::run(bool selectHits)
                 child->setData(0, FieldRole, m.field);
             }
             top->setExpanded(h.matches.size() > 1 && hits.size() <= 20);
-            ids.append(h.id);
             if (h.id == current)
                 restore = top;
         }
         if (restore)
             m_results->setCurrentItem(restore);
+        m_results->setUpdatesEnabled(true);
     }
 
-    m_summary->setText(q.trimmed().isEmpty() ? QString() : tr("%n object(s) found", nullptr, int(ids.size())));
+    if (q.trimmed().isEmpty())
+        m_summary->clear();
+    else if (ids.size() > kListLimit)
+        m_summary->setText(tr("%1 objects found (first %2 listed)").arg(ids.size()).arg(kListLimit));
+    else
+        m_summary->setText(tr("%n object(s) found", nullptr, int(ids.size())));
     if (ids != m_hitIds) {
         m_hitIds = ids;
         emit hitsChanged(ids);

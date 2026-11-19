@@ -13,7 +13,9 @@
 #include "model/LibraryHistory.h"
 #include "model/NodeDefaults.h"
 #include "model/ObjectSearch.h"
+#include "ui/ConnectDialog.h"
 #include "ui/FindPane.h"
+#include "io/ImportCommon.h"
 #include "ui/FormatDialogs.h"
 #include "ui/LoginDialog.h"
 #include "io/CsvFormat.h"
@@ -163,7 +165,14 @@ MainWindow::MainWindow(QWidget* parent)
         m_fitOnLoad = false;
         QTimer::singleShot(0, m_view, &CanvasView::zoomToFit); // after the view has laid out the new items
     });
-    connect(m_scene, &QGraphicsScene::selectionChanged, this, &MainWindow::updateActions);
+    // Selecting N items emits selectionChanged N times; updating the ribbon each
+    // time scans the whole selection (O(N^2): minutes for a Find hit list of
+    // thousands). Coalesce into one update per event-loop pass.
+    auto* actionsTimer = new QTimer(this);
+    actionsTimer->setSingleShot(true);
+    actionsTimer->setInterval(0);
+    connect(actionsTimer, &QTimer::timeout, this, &MainWindow::updateActions);
+    connect(m_scene, &QGraphicsScene::selectionChanged, actionsTimer, qOverload<>(&QTimer::start));
 
     connect(m_coordinator, &UndoCoordinator::statusMessage, this, &MainWindow::showStatus);
     connect(m_coordinator, &UndoCoordinator::availabilityChanged, this, &MainWindow::updateActions);
@@ -431,10 +440,14 @@ void MainWindow::buildActions()
     connect(m_pointerAction, &QAction::triggered, this, [this] { setTool(Tool::Pointer); });
     connect(m_moveAction, &QAction::triggered, this, [this] { setTool(Tool::Move); });
     connect(m_connectorAction, &QAction::triggered, this, [this] { setTool(Tool::Connector); });
+    m_connectShapesAction = makeAction(QStringLiteral("connect"), tr("Connect Shapes"),
+                                       tr("Connect Shapes: connect the two selected shapes (no dragging needed)"));
+    connect(m_connectShapesAction, &QAction::triggered, this, &MainWindow::connectSelectedShapes);
     RibbonGroup* toolsGroup = m_ribbon->addGroup(home, tr("Tools"));
     toolsGroup->addLargeAction(m_pointerAction);
     toolsGroup->addLargeAction(m_moveAction);
     toolsGroup->addLargeAction(m_connectorAction);
+    toolsGroup->addLargeAction(m_connectShapesAction);
     setTool(m_scene->connectorTool() ? Tool::Connector : Tool::Pointer);
 
     // Connector: routing style, arrows, full properties dialog (connectors only).
@@ -962,6 +975,8 @@ void MainWindow::updateActions()
         a->setEnabled(targets >= 2);
     for (QAction* a : std::as_const(m_needsThree))
         a->setEnabled(targets >= 3);
+    if (m_connectShapesAction)
+        m_connectShapesAction->setEnabled(nodes.size() == 2 && m_sync->isConnected());
     syncFontControls();
 }
 
@@ -1342,6 +1357,47 @@ void MainWindow::onStencilDropped(const QJsonObject& item, const QPointF& sceneP
                                                                  tr("Add %1").arg(label)));
 }
 
+void MainWindow::connectToDialog(const QString& sourceId)
+{
+    if (!m_scene->node(sourceId))
+        return;
+    ConnectDialog dlg(m_scene, sourceId, this);
+    if (dlg.exec() != QDialog::Accepted || dlg.targetId().isEmpty())
+        return;
+    connectShapes(sourceId, dlg.targetId());
+}
+
+void MainWindow::connectSelectedShapes()
+{
+    QList<VisioNodeItem*> nodes = m_scene->selectedNodes();
+    if (nodes.size() != 2) {
+        showStatus(tr("Select exactly two shapes to connect"), 4000);
+        return;
+    }
+    // Reading order: the left (or upper) shape is the source.
+    std::sort(nodes.begin(), nodes.end(), [](const VisioNodeItem* a, const VisioNodeItem* b) {
+        const QPointF pa = a->bodySceneRect().center(), pb = b->bodySceneRect().center();
+        return std::abs(pa.x() - pb.x()) > 1.0 ? pa.x() < pb.x() : pa.y() < pb.y();
+    });
+    connectShapes(nodes[0]->id(), nodes[1]->id());
+}
+
+void MainWindow::connectShapes(const QString& sourceId, const QString& targetId)
+{
+    const VisioNodeItem* s = m_scene->node(sourceId);
+    const VisioNodeItem* t = m_scene->node(targetId);
+    if (!s || !t || s == t)
+        return;
+    if (!m_sync->isConnected()) {
+        showStatus(tr("Not connected to the server"), 4000);
+        return;
+    }
+    QString sp, tp;
+    io::choosePorts(s->bodySceneRect(), t->bodySceneRect(), &sp, &tp);
+    onConnectionRequested(sourceId, sp, targetId, tp);
+    showStatus(tr("Connected \"%1\" to \"%2\"").arg(s->label(), t->label()), 4000);
+}
+
 void MainWindow::onConnectionRequested(const QString& sourceId, const QString& sourcePort, const QString& targetId,
                                        const QString& targetPort)
 {
@@ -1389,6 +1445,7 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
 {
     QMenu menu(this);
     QAction* renameAct = nullptr;
+    QAction* connectToAct = nullptr;
     QAction* collapseAct = nullptr;
     QAction* resetAct = nullptr;
     QAction* freezeAct = nullptr;
@@ -1412,6 +1469,7 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
 
     if (VisioNodeItem* n = m_scene->node(objectId)) {
         renameAct = menu.addAction(tr("Rename..."));
+        connectToAct = menu.addAction(visioIcon(QStringLiteral("connect")), tr("Connect to..."));
         if (n->isContainer())
             collapseAct = menu.addAction(n->isCollapsed() ? tr("Expand") : tr("Collapse"));
 
@@ -1457,6 +1515,8 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
         return;
     if (chosen == renameAct) {
         renameObject(objectId);
+    } else if (chosen && chosen == connectToAct) {
+        connectToDialog(objectId);
     } else if (dataValueActs.contains(chosen)) {
         if (chosen->isCheckable())
             setShapeDataBool(objectId, dataValueActs.value(chosen), chosen->isChecked());

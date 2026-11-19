@@ -49,6 +49,11 @@ public slots:
                          const QUrl& prefillServer = QUrl());
     void logOut();
 
+    // Connect without dragging (shapes far apart / tiny at the current zoom).
+    void connectToDialog(const QString& sourceId); // pick the target by name
+    void connectSelectedShapes();                  // exactly two shapes selected
+    void connectShapes(const QString& sourceId, const QString& targetId);
+
     // File > Import / Export (Visio drawings & templates, CSV, SVG, EMF, DXF).
     // An import is added to the shared diagram as ONE undoable step.
     void importDiagram();
@@ -141,6 +146,7 @@ private:
     QList<QWidget*> m_needsConnectorWidgets;
     QAction* m_pointerAction = nullptr;
     QAction* m_connectorAction = nullptr;
+    QAction* m_connectShapesAction = nullptr; // enabled with exactly two shapes selected
     QAction* m_moveAction = nullptr;
     FindPane* m_findPane = nullptr;       // inside a dock
     class QDockWidget* m_findDock = nullptr;

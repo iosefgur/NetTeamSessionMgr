@@ -928,9 +928,52 @@ void VisioScene::nodeGeometryChanged(VisioNodeItem* n)
 // Connector creation
 // ---------------------------------------------------------------------------
 
+qreal VisioScene::viewScale() const
+{
+    const QList<QGraphicsView*> vs = views();
+    if (vs.isEmpty())
+        return 1.0;
+    const qreal s = std::abs(vs.first()->transform().m11());
+    return s > 0.001 ? s : 1.0;
+}
+
+qreal VisioScene::portHitRadius(const VisioNodeItem* node) const
+{
+    const QSizeF size = node->bodyRect().size();
+    const qreal cap = 0.3 * std::min(size.width(), size.height());
+    return std::max(VisioNodeItem::kPortHitRadius, std::min(VisioNodeItem::kPortHitRadius / viewScale(), cap));
+}
+
 bool VisioScene::findMagneticPort(const QPointF& scenePos, VisioNodeItem** out, core::PortSide* side) const
 {
-    qreal best = kMagnetRadius;
+    // Over a shape's body: its nearest port (the innermost shape wins, so a device
+    // inside a container is picked over the container). Lets a connector be
+    // dropped on shapes that are tiny at the current zoom.
+    VisioNodeItem* under = nullptr;
+    for (QGraphicsItem* it : items(scenePos)) {
+        if (it->type() != VisioNodeItem::Type)
+            continue;
+        auto* n = static_cast<VisioNodeItem*>(it);
+        if (n->id() == m_connectSourceId || !n->isVisible() || !n->bodySceneRect().contains(scenePos))
+            continue;
+        if (!under || under->isAncestorOf(n))
+            under = n;
+    }
+    if (under) {
+        qreal bestD = 1e18;
+        for (core::PortSide s : {core::PortSide::North, core::PortSide::South, core::PortSide::East,
+                                 core::PortSide::West}) {
+            const qreal d = QLineF(under->portScenePos(s), scenePos).length();
+            if (d < bestD) {
+                bestD = d;
+                *side = s;
+            }
+        }
+        *out = under;
+        return true;
+    }
+    // Near a port: magnet radius in screen pixels.
+    qreal best = kMagnetRadius / viewScale();
     bool found = false;
     for (VisioNodeItem* n : m_nodes) {
         if (n->id() == m_connectSourceId || !n->isVisible())

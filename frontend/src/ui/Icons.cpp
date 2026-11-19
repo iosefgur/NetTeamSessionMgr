@@ -1,5 +1,6 @@
 #include "ui/Icons.h"
 
+#include <QHash>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
@@ -274,13 +275,17 @@ void paintIcon(QPainter& p, const QString& n)
 
 QIcon visioIcon(const QString& name)
 {
+    // Icons are immutable per name: paint once (lists of thousands of rows ask often).
+    static QHash<QString, QIcon> cache;
+    if (const auto it = cache.constFind(name); it != cache.constEnd())
+        return *it;
     QPixmap pm(48, 48);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.scale(2.0, 2.0); // draw in a 24x24 design grid, render at 2x for HiDPI
     paintIcon(p, name);
     p.end();
-    return QIcon(pm);
+    return *cache.insert(name, QIcon(pm));
 }
 
 QIcon colorIcon(const QString& name, const QColor& color)
