@@ -149,6 +149,14 @@ public:
     bool connectorTool() const { return m_connectorTool; }
     void setShowGrid(bool on);
 
+    // ---- line jumps (hops where connectors cross; Visio default: on) ----
+    static constexpr qreal kJumpRadius = 6.0;
+    void setLineJumps(bool on);
+    bool lineJumps() const { return m_lineJumps; }
+    void scheduleLineJumps();   // routes changed: recompute once they settle
+    void flushPendingRoutes() { flushReroutes(); } // tests: deferred re-routes now
+    void updateLineJumps();     // now (visible connectors of the current page)
+
     // ---- pages & layers (model/Pages.h) ----
     // Only the current page's objects are shown; layers hide / lock objects on it.
     // Without a page model every object is shown (tests, older servers).
@@ -251,6 +259,15 @@ private:
     QStringList m_searchHits;
     QHash<QString, QString> m_problems; // see setProblemMarkers()
     QPointer<PageSet> m_pages;
+    // Bursts (a 3000-shape Re-Layout echo, an undo step): connectors are re-routed
+    // once, on the next event-loop pass, instead of once per moved end.
+    int m_deferReroutes = 0;
+    QSet<QString> m_rerouteSoon;
+    QTimer* m_rerouteSoonTimer = nullptr;
+    void rerouteSoon(VisioEdgeItem* e);
+    void flushReroutes();
+    bool m_lineJumps = true;
+    QTimer* m_jumpTimer = nullptr;
     QString m_currentPage;
     QVector<Layer> m_shownLayers; // layers of the current page as last applied
     QHash<QString, QString> m_activeLayer; // page id -> layer id

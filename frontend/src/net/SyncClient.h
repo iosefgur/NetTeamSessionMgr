@@ -51,6 +51,12 @@ public:
         QString errorCode;       // ERROR.code, TIMEOUT or DISCONNECTED
         QString message;
         QStringList errorIds;    // ERROR.ids (e.g. ids still missing a lock on DELETE)
+        QHash<QString, int> versions; // UPDATE_BATCH: new version per object
+    };
+    struct BatchItem {
+        QString id;
+        QJsonObject properties;
+        std::optional<int> expectedVersion;
     };
 
     using LockCallback = std::function<void(const LockResult&)>;
@@ -70,6 +76,10 @@ public:
     int create(const ObjectRecord& record, QObject* context, OpCallback cb);
     int update(const QString& id, const QJsonObject& properties, std::optional<int> expectedVersion,
                QObject* context = nullptr, OpCallback cb = {});
+    // v1.9: many UPDATEs in one server transaction, all or nothing. Every object's
+    // OBJECT_UPDATED arrives as usual (pendingUpdateCount() counts them until then);
+    // cb gets UPDATE_BATCH_ACK (versions) or the ERROR (CONFLICT / LOCK_REQUIRED / ...).
+    int updateBatch(const QVector<BatchItem>& items, QObject* context, OpCallback cb);
     int remove(QStringList ids, QObject* context, OpCallback cb);
     void unlock(QStringList ids);
 
@@ -121,7 +131,7 @@ signals:
 
 private:
     QNetworkRequest request() const; // m_url + Authorization header
-    enum class OpKind { Create, Update, Delete, Library };
+    enum class OpKind { Create, Update, Delete, Library, Batch };
     struct PendingLock {
         QPointer<QObject> context;
         bool hadContext = false;
@@ -133,6 +143,7 @@ private:
         bool hadContext = false;
         OpCallback cb;
         QString id; // UPDATE/CREATE target
+        QStringList batchIds; // OpKind::Batch: objects still waiting for their echo
     };
 
     int nextReqId() { return m_nextReqId++; }

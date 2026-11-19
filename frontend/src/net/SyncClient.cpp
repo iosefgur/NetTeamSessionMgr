@@ -235,6 +235,37 @@ int SyncClient::update(const QString& id, const QJsonObject& properties, std::op
     return reqId;
 }
 
+int SyncClient::updateBatch(const QVector<BatchItem>& items, QObject* context, OpCallback cb)
+{
+    const int reqId = nextReqId();
+    PendingOp op{OpKind::Batch, context, context != nullptr, std::move(cb), QString()};
+    QJsonArray arr;
+    for (const BatchItem& item : items) {
+        QJsonObject o{{QStringLiteral("id"), item.id}, {QStringLiteral("properties"), item.properties}};
+        if (item.expectedVersion)
+            o.insert(QStringLiteral("expected_version"), *item.expectedVersion);
+        arr.append(o);
+        op.batchIds.append(item.id);
+    }
+    m_ops.insert(reqId, op);
+    const QJsonObject msg{{QStringLiteral("action"), QStringLiteral("UPDATE_BATCH")},
+                          {QStringLiteral("req_id"), reqId},
+                          {QStringLiteral("items"), arr}};
+    if (!send(msg)) {
+        QTimer::singleShot(0, this, [this, reqId] {
+            OpResult r;
+            r.errorCode = QStringLiteral("DISCONNECTED");
+            r.message = tr("Not connected to the server");
+            resolveOp(reqId, r);
+        });
+        return reqId;
+    }
+    for (const BatchItem& item : items) // own echoes are recognised like single UPDATEs
+        m_updateFifo[item.id].append(reqId);
+    armTimeout(reqId, kOpTimeoutMs + int(items.size()) * 5); // big batches take a little longer
+    return reqId;
+}
+
 int SyncClient::remove(QStringList ids, QObject* context, OpCallback cb)
 {
     const int reqId = nextReqId();
@@ -299,7 +330,16 @@ void SyncClient::resolveLock(int reqId, const LockResult& result)
 
 void SyncClient::dropFromQueues(int reqId, const PendingOp& op)
 {
-    if (op.kind == OpKind::Update) {
+    if (op.kind == OpKind::Batch) {
+        for (const QString& id : op.batchIds) {
+            auto it = m_updateFifo.find(id);
+            if (it != m_updateFifo.end()) {
+                it->removeAll(reqId);
+                if (it->isEmpty())
+                    m_updateFifo.erase(it);
+            }
+        }
+    } else if (op.kind == OpKind::Update) {
         auto it = m_updateFifo.find(op.id);
         if (it != m_updateFifo.end()) {
             it->removeAll(reqId);
@@ -448,6 +488,15 @@ void SyncClient::onTextMessage(const QString& text)
         emit objectsUnlocked(stringList(msg.value(QStringLiteral("ids"))));
     } else if (event == QLatin1String("OBJECT_UPDATED")) {
         handleUpdated(msg);
+    } else if (event == QLatin1String("UPDATE_BATCH_ACK")) {
+        if (const auto reqId = reqIdOf(msg)) {
+            OpResult r;
+            r.success = true;
+            const QJsonObject versions = msg.value(QStringLiteral("versions")).toObject();
+            for (auto it = versions.constBegin(); it != versions.constEnd(); ++it)
+                r.versions.insert(it.key(), it.value().toInt());
+            resolveOp(*reqId, r);
+        }
     } else if (event == QLatin1String("CONFLICT")) {
         handleConflict(msg);
     } else if (event == QLatin1String("OBJECT_CREATED")) {
@@ -516,11 +565,27 @@ void SyncClient::handleUpdated(const QJsonObject& msg)
         auto it = m_updateFifo.find(id);
         if (it != m_updateFifo.end() && !it->isEmpty()) {
             const int reqId = it->first();
-            OpResult r;
-            r.success = true;
-            r.version = version;
-            r.properties = props;
-            resolveOp(reqId, r);
+            const auto op = m_ops.find(reqId);
+            if (op != m_ops.end() && op->kind == OpKind::Batch) {
+                // One object of a batch: listeners still see it pending (the undo
+                // command applies the whole batch locally on the ACK), then it is not.
+                emit objectUpdated(id, props, version, by);
+                auto again = m_updateFifo.find(id);
+                if (again != m_updateFifo.end()) {
+                    again->removeAll(reqId);
+                    if (again->isEmpty())
+                        m_updateFifo.erase(again);
+                }
+                if (const auto stillOp = m_ops.find(reqId); stillOp != m_ops.end())
+                    stillOp->batchIds.removeOne(id);
+                return;
+            } else {
+                OpResult r;
+                r.success = true;
+                r.version = version;
+                r.properties = props;
+                resolveOp(reqId, r);
+            }
         }
     }
     emit objectUpdated(id, props, version, by);

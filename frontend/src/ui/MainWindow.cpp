@@ -5,6 +5,7 @@
 #include "canvas/VisioScene.h"
 #include "canvas/CoreAdapters.h"
 #include "core/GuideSnap.h"
+#include "core/Layout.h"
 #include "model/StencilLibrary.h"
 #include "net/AuthClient.h"
 #include "net/SyncClient.h"
@@ -768,6 +769,40 @@ void MainWindow::buildActions()
     connect(m_ungroupAction, &QAction::triggered, this, &MainWindow::ungroupSelection);
     arrange->addSmallActions({m_groupAction, m_ungroupAction});
     m_needsSelectionWidgets << alignBtn << positionBtn;
+
+    // ================= Design =================
+    const int design = m_ribbon->addTab(tr("Design"));
+    auto* layoutMenu = new QMenu(this);
+    const std::vector<std::tuple<QString, QString, core::LayoutStyle>> layoutStyles{
+        {QStringLiteral("layout_hierarchy"), tr("Hierarchy - Top to Bottom"), core::LayoutStyle::HierarchyTopDown},
+        {QStringLiteral("layout_hierarchy_lr"), tr("Hierarchy - Left to Right"), core::LayoutStyle::HierarchyLeftRight},
+        {QStringLiteral("layout_radial"), tr("Radial"), core::LayoutStyle::Radial},
+        {QStringLiteral("layout_circular"), tr("Circular"), core::LayoutStyle::Circular},
+        {QStringLiteral("layout_grid"), tr("Compact Grid"), core::LayoutStyle::Grid}};
+    for (const auto& [icon, text, how] : layoutStyles) {
+        QAction* a = layoutMenu->addAction(visioIcon(icon), text);
+        a->setObjectName(QStringLiteral("layout_%1").arg(int(how)));
+        connect(a, &QAction::triggered, this, [this, how = how] { reLayout(int(how)); });
+    }
+    layoutMenu->addSeparator();
+    auto* spacing = new QActionGroup(this);
+    for (const auto& [label, factor] : std::vector<std::pair<QString, double>>{
+             {tr("Spacing: Compact"), 0.6}, {tr("Spacing: Normal"), 1.0}, {tr("Spacing: Wide"), 1.6}}) {
+        QAction* a = layoutMenu->addAction(label);
+        a->setCheckable(true);
+        a->setChecked(factor == m_layoutSpacing);
+        spacing->addAction(a);
+        connect(a, &QAction::triggered, this, [this, f = factor] { m_layoutSpacing = f; });
+    }
+    m_lineJumpsAction = makeAction(QStringLiteral("line_jumps"), tr("Line Jumps"),
+                                   tr("Line Jumps: a small hop where connectors cross"));
+    m_lineJumpsAction->setCheckable(true);
+    m_lineJumpsAction->setChecked(m_scene->lineJumps());
+    connect(m_lineJumpsAction, &QAction::toggled, m_scene, &VisioScene::setLineJumps);
+    RibbonGroup* layoutGroup = m_ribbon->addGroup(design, tr("Layout"));
+    layoutGroup->addLargeMenu(visioIcon(QStringLiteral("layout_hierarchy")), tr("Re-Layout"), layoutMenu)
+        ->setToolTip(tr("Re-Layout the page (or the selected shapes): hierarchy, radial, circular or grid"));
+    layoutGroup->addLargeAction(m_lineJumpsAction);
 
     // ================= View =================
     const int view = m_ribbon->addTab(tr("View"));
@@ -2363,6 +2398,116 @@ void MainWindow::assignLayers()
     if (changes.isEmpty())
         return;
     m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, tr("Assign to Layer")),
+                          lock->takeIds());
+}
+
+// ---------------------------------------------------------------------------
+// Re-Layout
+// ---------------------------------------------------------------------------
+
+void MainWindow::reLayout(int styleValue)
+{
+    const auto style = core::LayoutStyle(styleValue);
+    // Targets: the selected top-level shapes (2+), or every shape on the page.
+    // Container contents move with their container (laid out as one block).
+    auto topLevel = [](VisioNodeItem* n) {
+        while (n && n->parentItem() && n->parentItem()->type() == VisioNodeItem::Type)
+            n = static_cast<VisioNodeItem*>(n->parentItem());
+        return n;
+    };
+    QVector<VisioNodeItem*> targets;
+    QSet<VisioNodeItem*> chosen;
+    for (VisioNodeItem* n : m_scene->selectedNodes())
+        if (VisioNodeItem* t = topLevel(n); t && t->isVisible() && !chosen.contains(t)) {
+            chosen.insert(t);
+            targets.append(t);
+        }
+    const bool selectionOnly = targets.size() >= 2;
+    if (!selectionOnly) {
+        targets.clear();
+        chosen.clear();
+        for (VisioNodeItem* n : m_scene->allNodes())
+            if (!n->parentItem() && n->isVisible() && !m_scene->isLayerLocked(n->id())) {
+                chosen.insert(n);
+                targets.append(n);
+            }
+    }
+    if (targets.size() < 2) {
+        showStatus(tr("Nothing to lay out: the page needs at least two shapes"), 4000);
+        return;
+    }
+    std::sort(targets.begin(), targets.end(),
+              [](const VisioNodeItem* a, const VisioNodeItem* b) { return a->id() < b->id(); }); // deterministic
+    QHash<VisioNodeItem*, int> index;
+    std::vector<core::LayoutNode> nodes;
+    QRectF before;
+    for (VisioNodeItem* n : std::as_const(targets)) {
+        index.insert(n, int(nodes.size()));
+        const QRectF r = n->bodySceneRect();
+        nodes.push_back({r.width(), r.height()});
+        before = before.isNull() ? r : before.united(r);
+    }
+    std::vector<std::pair<int, int>> links;
+    QStringList resetRoutes; // connectors among the moved shapes with manual elbows
+    for (VisioEdgeItem* e : m_scene->allEdges()) {
+        VisioNodeItem* s = topLevel(m_scene->node(e->endpoints().sourceNodeId));
+        VisioNodeItem* t = topLevel(m_scene->node(e->endpoints().targetNodeId));
+        if (!s || !t || s == t || !index.contains(s) || !index.contains(t))
+            continue;
+        links.push_back({index.value(s), index.value(t)});
+        if (e->hasManualWaypoints())
+            resetRoutes.append(e->id());
+    }
+    core::LayoutOptions opt;
+    opt.style = style;
+    opt.gapX = 60.0 * m_layoutSpacing;
+    opt.gapY = 100.0 * m_layoutSpacing;
+    opt.grid = m_scene->snapToGrid() ? VisioScene::kGridSize : 0.0;
+    opt.origin = {before.left(), before.top()}; // the layout stays where the shapes were
+    const std::vector<core::Point> placed = core::layoutGraph(nodes, links, opt);
+
+    QVector<MultiPropertyCommand::Change> changes;
+    QStringList ids;
+    for (VisioNodeItem* n : std::as_const(targets)) {
+        const core::Point p = placed[size_t(index.value(n))];
+        // x / y are the top-left of the node in its parent's frame (top level: scene).
+        const QPointF offset = n->bodySceneRect().topLeft() - n->scenePos();
+        const QPointF to(p.x - offset.x(), p.y - offset.y());
+        if (QLineF(to, n->pos()).length() < 0.5)
+            continue;
+        changes.append({n->id(), QJsonObject{{QStringLiteral("x"), n->pos().x()}, {QStringLiteral("y"), n->pos().y()}},
+                        QJsonObject{{QStringLiteral("x"), to.x()}, {QStringLiteral("y"), to.y()}}});
+        ids.append(n->id());
+    }
+    for (const QString& id : std::as_const(resetRoutes)) {
+        changes.append({id, QJsonObject{{QStringLiteral("waypoints"), m_scene->edge(id)->properties().value(QStringLiteral("waypoints"))}},
+                        QJsonObject{{QStringLiteral("waypoints"), QJsonArray()}}});
+        ids.append(id);
+    }
+    if (changes.isEmpty()) {
+        showStatus(tr("Already laid out"), 3000);
+        return;
+    }
+    auto lock = beginEdit(ids, selectionOnly ? tr("the selection") : tr("the page"));
+    if (!lock)
+        return;
+    QString name;
+    switch (style) {
+    case core::LayoutStyle::HierarchyTopDown:
+    case core::LayoutStyle::HierarchyLeftRight: name = tr("Hierarchy"); break;
+    case core::LayoutStyle::Radial: name = tr("Radial"); break;
+    case core::LayoutStyle::Circular: name = tr("Circular"); break;
+    case core::LayoutStyle::Grid: name = tr("Compact Grid"); break;
+    }
+    // Show the result once the server confirmed it.
+    auto conn = std::make_shared<QMetaObject::Connection>();
+    *conn = connect(m_coordinator, &UndoCoordinator::busyChanged, this, [this, conn](bool busy) {
+        if (busy)
+            return;
+        disconnect(*conn);
+        m_view->zoomToFit();
+    });
+    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, tr("Re-Layout: %1").arg(name)),
                           lock->takeIds());
 }
 

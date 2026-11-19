@@ -9,6 +9,8 @@
 #include <QTimer>
 #include <QUndoStack>
 
+#include <algorithm>
+
 namespace visio {
 
 UndoCoordinator::UndoCoordinator(QUndoStack* stack, VisioScene* scene, SyncClient* sync, QObject* parent)
@@ -238,27 +240,53 @@ void UndoCoordinator::runNext()
         return;
     }
 
-    if (a.updateIdx < a.plan.updates.size()) {
-        const NetPlan::Update u = a.plan.updates.at(a.updateIdx);
-        const int version =
-            u.expectedVersion == NetPlan::kCurrentVersion ? m_scene->knownVersion(u.id) : u.expectedVersion;
-        const std::optional<int> expected = version > 0 ? std::optional<int>(version) : std::nullopt;
-        m_sync->update(u.id, u.properties, expected, this, [this, gen, id = u.id](const SyncClient::OpResult& r) {
+    if (a.updatesDone < a.plan.updates.size() && a.plan.updates.size() >= 2 && !a.batchUnsupported &&
+        a.updateIdx == 0 && a.updatesInFlight == 0) {
+        // Several objects (Re-Layout, Bulk Edit, align, group, their undo): one
+        // UPDATE_BATCH per chunk - one transaction, all or nothing on the server.
+        QSet<QString> unique;
+        for (const NetPlan::Update& u : a.plan.updates)
+            unique.insert(u.id);
+        if (unique.size() == a.plan.updates.size()) {
+            sendBatch(0);
+            return;
+        }
+    }
+
+    if (a.updatesDone < a.plan.updates.size()) {
+        // Pipelined like the creates (each targets its own object; the server
+        // answers a socket in order): a 3000-shape re-layout or its undo does not
+        // wait one round trip per shape.
+        constexpr int kUpdateWindow = 200;
+        while (a.updateIdx < a.plan.updates.size() && a.updatesInFlight < kUpdateWindow &&
+               !a.updatingIds.contains(a.plan.updates.at(a.updateIdx).id)) {
+            const NetPlan::Update u = a.plan.updates.at(a.updateIdx++);
+            a.updatingIds.insert(u.id);
+            const int version =
+                u.expectedVersion == NetPlan::kCurrentVersion ? m_scene->knownVersion(u.id) : u.expectedVersion;
+            const std::optional<int> expected = version > 0 ? std::optional<int>(version) : std::nullopt;
+            ++a.updatesInFlight;
+            m_sync->update(u.id, u.properties, expected, this, [this, gen, id = u.id](const SyncClient::OpResult& r) {
+                if (gen != m_generation || !m_active)
+                    return;
+                --m_active->updatesInFlight;
+                m_active->updatingIds.remove(id);
+                if (r.conflict) {
+                    // Rule 3: never overwrite a newer edit; do not apply locally.
+                    fail(tr("%1 was changed by another user (server is at v%2)").arg(id).arg(r.version));
+                    return;
+                }
+                if (!r.success) {
+                    fail(tr("update rejected (%1) %2").arg(r.errorCode, r.message));
+                    return;
+                }
+                m_active->versions.insert(id, r.version);
+                ++m_active->updatesDone;
+                runNext();
+            });
             if (gen != m_generation || !m_active)
-                return;
-            if (r.conflict) {
-                // Rule 3: never overwrite a newer edit; do not apply locally.
-                fail(tr("%1 was changed by another user (server is at v%2)").arg(id).arg(r.version));
-                return;
-            }
-            if (!r.success) {
-                fail(tr("update rejected (%1) %2").arg(r.errorCode, r.message));
-                return;
-            }
-            m_active->versions.insert(id, r.version);
-            ++m_active->updateIdx;
-            runNext();
-        });
+                return; // a synchronous failure (disconnected) ended the job
+        }
         return;
     }
 
@@ -271,6 +299,40 @@ void UndoCoordinator::runNext()
         return;
     }
     succeed();
+}
+
+void UndoCoordinator::sendBatch(int from)
+{
+    constexpr int kBatchSize = 5000;
+    Active& a = *m_active;
+    QVector<SyncClient::BatchItem> items;
+    const int to = std::min(int(a.plan.updates.size()), from + kBatchSize);
+    for (int i = from; i < to; ++i) {
+        const NetPlan::Update& u = a.plan.updates.at(i);
+        const int version =
+            u.expectedVersion == NetPlan::kCurrentVersion ? m_scene->knownVersion(u.id) : u.expectedVersion;
+        items.append({u.id, u.properties, version > 0 ? std::optional<int>(version) : std::nullopt});
+    }
+    const quint64 gen = m_generation;
+    m_sync->updateBatch(items, this, [this, gen, to](const SyncClient::OpResult& r) {
+        if (gen != m_generation || !m_active)
+            return;
+        if (!r.success) {
+            if (r.errorCode == QLatin1String("CONFLICT"))
+                fail(tr("%1 was changed by another user").arg(r.errorIds.value(0)));
+            else
+                fail(tr("update rejected (%1) %2").arg(r.errorCode, r.message));
+            return;
+        }
+        for (auto it = r.versions.constBegin(); it != r.versions.constEnd(); ++it)
+            m_active->versions.insert(it.key(), it.value());
+        m_active->updatesDone = to;
+        m_active->updateIdx = to;
+        if (to < m_active->plan.updates.size())
+            sendBatch(to);
+        else
+            runNext();
+    });
 }
 
 void UndoCoordinator::sendPageOp(const QJsonObject& op, bool before)

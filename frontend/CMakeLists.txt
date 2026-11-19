@@ -31,6 +31,10 @@ add_library(visio_core STATIC
   src/core/GuideSnap.cpp
   src/core/Arrange.h
   src/core/Arrange.cpp
+  src/core/Layout.h
+  src/core/Layout.cpp
+  src/core/LineJumps.h
+  src/core/LineJumps.cpp
 )
 target_include_directories(visio_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 visio_set_warnings(visio_core)
@@ -179,7 +183,8 @@ if(VISIO_BUILD_TESTS)
   set(tst_validation_LIBS visio_app)
   set(tst_clipboard_LIBS visio_app)
   set(tst_pages_LIBS visio_app)
-  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats tst_findperf tst_connect tst_validation tst_clipboard tst_pages)
+  set(tst_layout_LIBS visio_app)
+  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats tst_findperf tst_connect tst_validation tst_clipboard tst_pages tst_layout)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE ${${test_name}_LIBS} Qt6::Test)
     visio_set_warnings(${test_name})

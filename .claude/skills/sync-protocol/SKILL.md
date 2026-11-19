@@ -189,3 +189,13 @@ Team-wide rules for the Problems pane. The server only stores/broadcasts them; e
 - Rule 3 for pages: `PageSet` counts page lists in which another user changed a page; undo / redo is refused when that happened after the command last applied (versions alone are not enough: a re-created page restarts at version 1).
 - New objects get the current page and the user's active layer (local setting); pasted copies drop the source's `page` / `layers`.
 - Layers: hidden when ALL of an object's layers are hidden; locked (not selectable / draggable / editable) when ANY is locked; exports skip objects only on non-printing layers; `color` overrides the shape outline.
+
+## Batch Updates (v1.9; `handle_update_batch` in `backend/server.py`, client `SyncClient::updateBatch`)
+- `{"action":"UPDATE_BATCH","req_id","items":[{"id","properties","expected_version"?}]}` (1..20000 items, each id once): one transaction, rows locked `ORDER BY id FOR UPDATE` (CLAUDE.md rule 1), **all or nothing**.
+- Success: the usual `OBJECT_UPDATED` per object to everyone (`updated_by` = requester), then `{"event":"UPDATE_BATCH_ACK","req_id","versions":{id: version}}` to the requester.
+- Rejection: one `ERROR` with `action:"UPDATE_BATCH"` and the offending `ids`: `NOT_FOUND`, `LOCK_REQUIRED` (every object needs the requester's active lock), `CONFLICT` (an `expected_version` mismatch), `INVALID_MESSAGE` (duplicate ids). Nothing is written.
+- Client: `UndoCoordinator` sends a command's updates of 2+ distinct objects as `UPDATE_BATCH` chunks of 5000 (Re-Layout, Bulk Edit, align, group, undo / redo of moves); single updates and drags still use `UPDATE`. A batch's own echoes count as pending updates until they arrive (they are not applied twice). Bursts of updates re-route each connector once per event-loop pass.
+
+## Re-Layout & Line Jumps (client only; no message changes)
+- Re-Layout (`core/Layout`, Design tab): hierarchy (top-down / left-right), radial, circular, compact grid, for the selection (2+ shapes) or the whole current page; container contents move with their container. One `MultiPropertyCommand` (x / y, plus `waypoints: []` for manually routed connectors among the moved shapes) under an `EditLock` -> `UPDATE_BATCH`.
+- Line jumps (`core/LineJumps`): computed locally for visible connectors 80 ms after routing settles; the more horizontal segment hops. Not stored in the database; a per-user view option (Design > Line Jumps).

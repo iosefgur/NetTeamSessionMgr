@@ -12,6 +12,7 @@
 #include "model/LibraryHistory.h"
 #include "model/StencilLibrary.h"
 #include "model/ValidationRules.h"
+#include "core/Layout.h"
 #include "io/CsvFormat.h"
 #include "net/AuthClient.h"
 #include "net/SyncClient.h"
@@ -758,6 +759,8 @@ private slots:
             QTest::qWait(60);
         }
         send(QEvent::MouseButtonRelease, grab + QPointF(100, 200), Qt::NoButton);
+        // The move becomes an undo step once the server confirmed every shape.
+        QTRY_VERIFY_WITH_TIMEOUT(stack->index() > 0 && stack->text(stack->index() - 1).startsWith("Move 3"), 10000);
         waitIdle();
         AGREE(n1, "x", X + 100);
         AGREE(n1, "y", 200);
@@ -873,6 +876,83 @@ private slots:
         auto* cleanup = new DeletePageCommand(&b.scene, &pb, page.id, "Delete Page");
         QCOMPARE(b.submit(cleanup), QString());
         QTRY_VERIFY_WITH_TIMEOUT(pa.page(page.id) == nullptr, 5000);
+    }
+    // Re-Layout of a 300-shape network in the real window: one undo step, B sees
+    // every shape moved without overlaps, and undo puts them all back.
+    void reLayoutLargeNetwork()
+    {
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_L_") + uid().left(6);
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        Client b(QStringLiteral("E2E_LB_") + uid().left(6));
+        // A new page of its own, so other tests' shapes are not laid out too.
+        PageSet pb;
+        b.scene.setPages(&pb);
+        QObject::connect(&b.sync, &SyncClient::pagesReceived, &pb, &PageSet::setFromJson);
+        b.sync.requestPages();
+        QTRY_VERIFY_WITH_TIMEOUT(pb.loaded(), 5000);
+        Page page;
+        page.id = uid();
+        page.name = QStringLiteral("Layout ") + page.id.left(4);
+        page.sortOrder = pb.nextSortOrder();
+        QCOMPARE(b.submit(new PageCommand(&b.scene, &pb, {{page.id, {}, page.toJson()}}, "New Page")), QString());
+        b.scene.setCurrentPage(page.id);
+        // 300 shapes in one long row (a bad layout), linked as a tree.
+        QVector<ObjectRecord> recs;
+        QStringList ids;
+        for (int i = 0; i < 300; ++i) {
+            ids.append(uid());
+            recs.append(nodeRec(ids.last(), i * 40, 0)); // overlapping (120 wide every 40)
+        }
+        for (int i = 1; i < 300; ++i)
+            recs.append(edgeRec(uid(), ids[(i - 1) / 4], ids[i]));
+        QCOMPARE(b.submit(new CreateObjectsCommand(&b.scene, recs, "Add")), QString());
+
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.connectTo(server, user, login.token);
+        VisioScene* scene = w.scene();
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(ids.last()) != nullptr, 10000);
+        auto* pages = w.findChild<PageSet*>();
+        QTRY_VERIFY_WITH_TIMEOUT(pages->page(page.id) != nullptr, 5000);
+        w.selectObjects({ids.first()}, false); // shows that page
+        scene->clearSelection();
+        auto* coord = w.findChild<UndoCoordinator*>();
+        auto* stack = w.findChild<QUndoStack*>();
+        QElapsedTimer t;
+        t.start();
+        w.reLayout(int(core::LayoutStyle::HierarchyTopDown));
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->count() == 1, 20000);
+        qInfo("Re-Layout of 300 shapes confirmed in %lld ms", t.elapsed());
+        QCOMPARE(stack->text(0), QString("Re-Layout: Hierarchy"));
+
+        auto overlapping = [&](VisioScene& s) {
+            QVector<QRectF> rects;
+            for (const QString& id : ids) {
+                const QJsonObject p = s.currentProperties(id);
+                rects.append(QRectF(p.value("x").toDouble(), p.value("y").toDouble(), 120, 70));
+            }
+            int count = 0;
+            for (int i = 0; i < rects.size(); ++i)
+                for (int j = i + 1; j < rects.size(); ++j)
+                    count += rects[i].intersects(rects[j]);
+            return count;
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(overlapping(b.scene), 0, 10000); // B: the server has the layout
+        QVERIFY(b.props(ids[1]).value("y").toDouble() > b.props(ids[0]).value("y").toDouble()); // a tree, top down
+
+        t.restart();
+        coord->requestUndo();
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->index() == 0, 20000);
+        qInfo("Undo of the Re-Layout confirmed in %lld ms", t.elapsed());
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(ids[299]).value("x").toInt(), 299 * 40, 10000);
+        QVERIFY(overlapping(b.scene) > 0); // the old (bad) layout is back
+
+        // Clean up: delete the page with its shapes.
+        QCOMPARE(b.submit(new DeletePageCommand(&b.scene, &pb, page.id, "Delete Page")), QString());
     }
 };
 

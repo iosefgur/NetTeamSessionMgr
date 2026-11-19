@@ -3,6 +3,7 @@
 #include "canvas/CoreAdapters.h"
 #include "canvas/VisioEdgeItem.h"
 #include "canvas/VisioNodeItem.h"
+#include "core/LineJumps.h"
 #include "core/OrthoRouter.h"
 #include "model/Clipboard.h"
 #include "model/Pages.h"
@@ -36,6 +37,16 @@ VisioScene::VisioScene(SyncClient* sync, QObject* parent)
     m_rerouteTimer->setSingleShot(true);
     m_rerouteTimer->setInterval(60);
     connect(m_rerouteTimer, &QTimer::timeout, this, &VisioScene::rerouteDirty);
+    m_rerouteSoonTimer = new QTimer(this);
+    m_rerouteSoonTimer->setSingleShot(true);
+    m_rerouteSoonTimer->setInterval(0);
+    connect(m_rerouteSoonTimer, &QTimer::timeout, this, &VisioScene::flushReroutes);
+    // Line jumps: recomputed for all visible connectors once routing has settled
+    // (a drag reroutes every 50 ms; the timer restarts until it stops).
+    m_jumpTimer = new QTimer(this);
+    m_jumpTimer->setSingleShot(true);
+    m_jumpTimer->setInterval(80);
+    connect(m_jumpTimer, &QTimer::timeout, this, &VisioScene::updateLineJumps);
     // Group selection: once per event-loop pass (selecting N items emits N signals).
     m_groupSelTimer = new QTimer(this);
     m_groupSelTimer->setSingleShot(true);
@@ -358,6 +369,8 @@ void VisioScene::removeObjectsLocal(const QStringList& ids)
 
 void VisioScene::applyPropertiesLocal(const QString& id, const QJsonObject& props, int version)
 {
+    ++m_deferReroutes; // an undo step applies many objects: route once afterwards
+    const auto done = qScopeGuard([this] { --m_deferReroutes; });
     if (VisioNodeItem* n = node(id)) {
         n->applyProperties(props);
         n->setConfirmedProperties(n->properties());
@@ -369,7 +382,7 @@ void VisioScene::applyPropertiesLocal(const QString& id, const QJsonObject& prop
         e->setConfirmedProperties(e->properties());
         if (version > e->version())
             e->setVersion(version);
-        rerouteEdge(e);
+        rerouteSoon(e);
         emit objectChanged(id);
     }
 }
@@ -444,6 +457,66 @@ void VisioScene::loadSnapshot(const QJsonArray& objects, const QJsonArray& edges
     showStatus(tr("Loaded %1 objects").arg(m_nodes.size() + m_edges.size()), 3000);
 }
 
+void VisioScene::rerouteSoon(VisioEdgeItem* e)
+{
+    m_rerouteSoon.insert(e->id());
+    if (!m_rerouteSoonTimer->isActive())
+        m_rerouteSoonTimer->start();
+}
+
+void VisioScene::flushReroutes()
+{
+    m_rerouteSoonTimer->stop();
+    const QSet<QString> ids = std::exchange(m_rerouteSoon, {});
+    for (const QString& id : ids)
+        if (VisioEdgeItem* e = edge(id)) // may have been deleted meanwhile
+            rerouteEdge(e);
+}
+
+void VisioScene::setLineJumps(bool on)
+{
+    if (on == m_lineJumps)
+        return;
+    m_lineJumps = on;
+    updateLineJumps();
+}
+
+void VisioScene::scheduleLineJumps()
+{
+    if (m_jumpTimer && !m_destroying && !m_bulkLoading)
+        m_jumpTimer->start();
+}
+
+void VisioScene::updateLineJumps()
+{
+    if (m_destroying)
+        return;
+    m_jumpTimer->stop();
+    QVector<VisioEdgeItem*> shown;
+    std::vector<std::vector<core::Point>> routes;
+    for (VisioEdgeItem* e : std::as_const(m_edges)) {
+        if (!m_lineJumps || !e->isVisible() || e->routingStyle() == QLatin1String("curved")) {
+            e->setJumps({}, 0.0);
+            continue;
+        }
+        shown.append(e);
+        std::vector<core::Point> pts;
+        for (const QPointF& p : e->route())
+            pts.push_back({p.x(), p.y()});
+        routes.push_back(std::move(pts));
+    }
+    const core::LineJumps jumps = core::computeLineJumps(routes, kJumpRadius);
+    for (int i = 0; i < shown.size(); ++i) {
+        QVector<QVector<qreal>> perSegment;
+        bool any = false;
+        for (const auto& seg : jumps[size_t(i)]) {
+            perSegment.append(QVector<qreal>(seg.begin(), seg.end()));
+            any = any || !seg.empty();
+        }
+        shown[i]->setJumps(any ? perSegment : QVector<QVector<qreal>>(), kJumpRadius);
+    }
+}
+
 void VisioScene::rebuildIndexAndRoutes()
 {
     m_knownArea.clear();
@@ -457,6 +530,7 @@ void VisioScene::rebuildIndexAndRoutes()
     m_fullRerouteDue = false;
     m_rerouteTimer->stop();
     rerouteAll(); // each connector exactly once
+    scheduleLineJumps();
 }
 
 // ---------------------------------------------------------------------------
@@ -656,6 +730,8 @@ void VisioScene::onObjectUpdated(const QString& id, const QJsonObject& props, in
     // item already shows; only adopt their version until the last one lands.
     const bool skipVisual = own && (m_sync->pendingUpdateCount(id) > 0 || (n && n->isDragging()));
 
+    ++m_deferReroutes; // updates come in bursts (another user's Re-Layout): route once per pass
+    const auto done = qScopeGuard([this] { --m_deferReroutes; });
     if (n) {
         n->setVersion(version);
         n->setConfirmedProperties(props);
@@ -666,7 +742,7 @@ void VisioScene::onObjectUpdated(const QString& id, const QJsonObject& props, in
         e->setConfirmedProperties(props);
         if (!skipVisual) {
             e->applyProperties(props);
-            rerouteEdge(e);
+            rerouteSoon(e);
         }
     }
     // Moved obstacles: connectors near the old/new area are rerouted by the
@@ -1259,8 +1335,12 @@ void VisioScene::nodeGeometryChanged(VisioNodeItem* n)
         for (const QString& d : descendantIds(n->id()))
             for (VisioEdgeItem* e : edgesAttachedTo(d))
                 affected.insert(e);
-    for (VisioEdgeItem* e : affected)
-        rerouteEdge(e);
+    for (VisioEdgeItem* e : affected) {
+        if (m_deferReroutes > 0)
+            rerouteSoon(e);
+        else
+            rerouteEdge(e);
+    }
     // Find-hit halos are foreground drawings around (and slightly outside) the
     // items; repaint so a moving hit does not leave halo trails.
     if (!m_searchHits.isEmpty())

@@ -104,6 +104,21 @@ class UpdateMsg(_Msg):
     expected_version: int | None = None
 
 
+class UpdateItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: uuid.UUID
+    properties: dict[str, Any]
+    expected_version: int | None = None
+
+
+class UpdateBatchMsg(_Msg):
+    """v1.9: many UPDATEs in one transaction (Re-Layout, bulk edits and their undo).
+    All or nothing: any missing object, missing lock or version mismatch rejects
+    the whole batch."""
+    action: Literal["UPDATE_BATCH"]
+    items: Annotated[list[UpdateItem], Field(min_length=1, max_length=MAX_IDS_PER_MESSAGE)]
+
+
 class DeleteMsg(_Msg):
     action: Literal["DELETE"]
     ids: IdList
@@ -186,7 +201,7 @@ class PageDeleteMsg(_Msg):
 
 
 ClientMessage = Annotated[
-    Union[LockMsg, CreateMsg, UpdateMsg, DeleteMsg, UnlockMsg,
+    Union[LockMsg, CreateMsg, UpdateMsg, UpdateBatchMsg, DeleteMsg, UnlockMsg,
           LibraryGetMsg, CategoryUpsertMsg, CategoryDeleteMsg, ItemUpsertMsg, ItemDeleteMsg,
           RulesGetMsg, RuleUpsertMsg, RuleDeleteMsg, PagesGetMsg, PageUpsertMsg, PageDeleteMsg],
     Field(discriminator="action"),
@@ -540,6 +555,63 @@ async def handle_update(pool: asyncpg.Pool, mgr: ConnectionManager, client: Clie
     })
 
 
+async def handle_update_batch(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client,
+                              msg: UpdateBatchMsg) -> None:
+    """All items in one transaction; rows locked in sorted id order (CLAUDE.md rule 1).
+    Everyone gets the usual OBJECT_UPDATED per object; the requester then gets
+    UPDATE_BATCH_ACK {req_id, versions}. A rejection is one ERROR (code CONFLICT /
+    LOCK_REQUIRED / NOT_FOUND / INVALID_MESSAGE) listing the offending ids."""
+
+    def err(code: str, message: str, ids: Sequence[str]) -> None:
+        mgr.unicast(client, error_event(code, message, action="UPDATE_BATCH", req_id=msg.req_id, ids=list(ids)))
+
+    items = {str(i.id): i for i in msg.items}
+    if len(items) != len(msg.items):
+        err("INVALID_MESSAGE", "an object may appear only once per batch", [])
+        return
+    ids = sorted_ids(items)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            rows = await conn.fetch(
+                "SELECT id, version, locked_by, "
+                "(lock_expires_at IS NOT NULL AND lock_expires_at > clock_timestamp()) AS lock_active "
+                "FROM graph_objects WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+                ids,
+            )
+            found = {str(r["id"]): r for r in rows}
+            missing = [i for i in ids if i not in found]
+            if missing:
+                err("NOT_FOUND", "some objects do not exist", missing)
+                return
+            not_held = [i for i in ids if not _held_by(found[i], client.user_id)]
+            if not_held:
+                err("LOCK_REQUIRED", "you must hold an active lock on every object of the batch", not_held)
+                return
+            stale = [i for i in ids if items[i].expected_version is not None
+                     and items[i].expected_version != found[i]["version"]]
+            if stale:
+                err("CONFLICT", "objects were changed by someone else", stale)
+                return
+            updated = await conn.fetch(
+                "UPDATE graph_objects AS g SET properties = g.properties || u.patch, "
+                "version = g.version + 1, updated_at = now(), "
+                "lock_expires_at = clock_timestamp() + make_interval(secs => $3) "
+                "FROM unnest($1::uuid[], $2::jsonb[]) AS u(id, patch) WHERE g.id = u.id "
+                "RETURNING g.id, g.properties, g.version",
+                ids, [items[i].properties for i in ids], float(LOCK_TTL_SECONDS),
+            )
+    versions: dict[str, int] = {}
+    for r in updated:
+        oid = str(r["id"])
+        versions[oid] = r["version"]
+        mgr.broadcast({
+            "event": "OBJECT_UPDATED", "id": oid,
+            "properties": r["properties"], "version": r["version"],
+            "updated_by": client.user_id,
+        })
+    mgr.unicast(client, {"event": "UPDATE_BATCH_ACK", "req_id": msg.req_id, "versions": versions})
+
+
 async def handle_create(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: CreateMsg) -> None:
     oid = str(msg.id)
     refs = [r for r in (msg.parent_id, msg.source_node_id, msg.target_node_id) if r is not None]
@@ -848,6 +920,7 @@ async def handle_page_delete(pool: asyncpg.Pool, mgr: ConnectionManager, client:
 
 
 HANDLERS = {
+    "UPDATE_BATCH": handle_update_batch,
     "PAGES_GET": handle_pages_get,
     "PAGE_UPSERT": handle_page_upsert,
     "PAGE_DELETE": handle_page_delete,

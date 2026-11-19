@@ -83,6 +83,9 @@ public slots:
     void deletePage(const QString& pageId); // with everything on it (undoable)
     void movePage(const QString& pageId, int delta);
     void showLayersDialog();                // Layer Properties of the current page
+    // Re-Layout (Design tab): the selected shapes (2+) or the whole current page,
+    // in one undoable step; style is a core::LayoutStyle value.
+    void reLayout(int style);
     void assignLayers();                    // put the selection on layers
     void ungroupSelection();   // Ctrl+Shift+U: removes the outermost group
 
@@ -180,6 +183,7 @@ private:
     QAction* m_duplicateAction = nullptr;
     QAction* m_selectAllAction = nullptr;
     QAction* m_groupAction = nullptr;
+    QAction* m_lineJumpsAction = nullptr;
     QAction* m_prevViewAction = nullptr; // view history (CanvasView), not the drawing's undo
     QAction* m_nextViewAction = nullptr;
     QAction* m_ungroupAction = nullptr;
@@ -202,6 +206,7 @@ private:
     QString m_shownPage;                       // page whose view is on screen
     QHash<QString, QPair<qreal, QPointF>> m_pageViews; // page -> zoom, centre
     QString m_showPageWhenCreated;             // a new page: switch to it once it exists
+    double m_layoutSpacing = 1.0;              // Re-Layout gaps: 0.6 compact, 1 normal, 1.6 wide
     void rebuildPageTabs();
     void applyPageOrder(const QStringList& orderedIds, const QString& text);
     class RuleHistory* m_ruleHistory = nullptr; // child

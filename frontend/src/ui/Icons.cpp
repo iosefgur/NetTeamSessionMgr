@@ -254,6 +254,38 @@ void paintIcon(QPainter& p, const QString& n)
             p.drawLine(QPointF(14, 19), QPointF(17, 22));
             p.drawLine(QPointF(17, 22), QPointF(22, 15));
         }
+    } else if (n.startsWith(QLatin1String("layout_"))) {
+        // small boxes connected in the layout's shape
+        QVector<QPointF> c;
+        if (n == QLatin1String("layout_hierarchy"))
+            c = {{12, 5}, {6, 18}, {18, 18}};
+        else if (n == QLatin1String("layout_hierarchy_lr"))
+            c = {{5, 12}, {18, 6}, {18, 18}};
+        else if (n == QLatin1String("layout_radial"))
+            c = {{12, 12}, {4, 5}, {20, 5}, {4, 19}, {20, 19}};
+        else if (n == QLatin1String("layout_circular"))
+            c = {{12, 4}, {20, 12}, {12, 20}, {4, 12}};
+        else
+            c = {{6, 6}, {18, 6}, {6, 18}, {18, 18}};
+        p.setPen(QPen(kInk, 1.2));
+        if (n == QLatin1String("layout_circular")) {
+            p.drawEllipse(QPointF(12, 12), 8, 8);
+        } else if (n != QLatin1String("layout_grid")) {
+            for (int i = 1; i < c.size(); ++i)
+                p.drawLine(c.first(), c[i]);
+        }
+        for (const QPointF& pt : c)
+            box(p, QRectF(pt.x() - 3, pt.y() - 2.5, 6, 5));
+    } else if (n == QLatin1String("line_jumps")) {
+        p.setPen(QPen(kInk, 1.8, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(12, 2), QPointF(12, 22));
+        QPainterPath hop;
+        hop.moveTo(2, 14);
+        hop.lineTo(8, 14);
+        hop.cubicTo(8, 8.5, 16, 8.5, 16, 14);
+        hop.lineTo(22, 14);
+        p.setPen(QPen(kBlue, 2.0, Qt::SolidLine, Qt::RoundCap));
+        p.drawPath(hop);
     } else if (n == QLatin1String("select_all")) {
         p.setPen(QPen(kBlue, 1.0, Qt::DashLine));
         p.drawRect(QRectF(2.5, 2.5, 19, 19));

@@ -5,6 +5,7 @@
 #include "canvas/VisioScene.h"
 
 #include <QFontMetricsF>
+#include <QStyleOptionGraphicsItem>
 #include <QJsonArray>
 #include <QPainter>
 #include <QPainterPathStroker>
@@ -131,13 +132,64 @@ void VisioEdgeItem::setRoute(const QPolygonF& polyline)
 {
     prepareGeometryChange();
     m_route = polyline;
-    QPainterPath path;
+    QPainterPath plain;
     if (!polyline.isEmpty()) {
-        path.moveTo(polyline.first());
+        plain.moveTo(polyline.first());
         for (int i = 1; i < polyline.size(); ++i)
-            path.lineTo(polyline.at(i));
+            plain.lineTo(polyline.at(i));
     }
-    setPath(path);
+    setPath(plain);
+    m_jumps.clear(); // recomputed by the scene once routing settles
+    m_hopPath = QPainterPath();
+    if (auto* vs = qobject_cast<VisioScene*>(scene()))
+        vs->scheduleLineJumps();
+}
+
+void VisioEdgeItem::setJumps(const QVector<QVector<qreal>>& perSegment, qreal radius)
+{
+    if (perSegment == m_jumps && radius == m_jumpRadius)
+        return;
+    // Hops stay inside the connector's margin: no geometry change (re-indexing
+    // thousands of connectors is what made hops expensive), just a repaint.
+    m_jumps = perSegment;
+    m_jumpRadius = radius;
+    rebuildHopPath();
+    update();
+}
+
+int VisioEdgeItem::jumpCount() const
+{
+    int n = 0;
+    for (const auto& seg : m_jumps)
+        n += int(seg.size());
+    return n;
+}
+
+void VisioEdgeItem::rebuildHopPath()
+{
+    m_hopPath = QPainterPath();
+    if (m_jumps.isEmpty() || m_route.isEmpty() || m_jumpRadius <= 0.0)
+        return;
+    m_hopPath.moveTo(m_route.first());
+    for (int i = 1; i < m_route.size(); ++i) {
+        const QPointF a = m_route.at(i - 1), b = m_route.at(i);
+        const QVector<qreal> hops = i - 1 < m_jumps.size() ? m_jumps.at(i - 1) : QVector<qreal>();
+        const qreal len = QLineF(a, b).length();
+        if (!hops.isEmpty() && len > 0.0) {
+            const QPointF d = (b - a) / len;
+            // The hop bulges up (or left for vertical segments), like Visio.
+            QPointF n(d.y(), -d.x());
+            if (n.y() > 1e-9 || (std::abs(n.y()) <= 1e-9 && n.x() > 0))
+                n = -n;
+            const qreal r = m_jumpRadius, k = r * 4.0 / 3.0; // cubic ~ half circle
+            for (const qreal t : hops) {
+                const QPointF s = a + d * (t - r), e = a + d * (t + r);
+                m_hopPath.lineTo(s);
+                m_hopPath.cubicTo(s + n * k, e + n * k, e);
+            }
+        }
+        m_hopPath.lineTo(b);
+    }
 }
 
 QRectF VisioEdgeItem::badgeRect() const
@@ -218,7 +270,7 @@ QPainterPath VisioEdgeItem::shape() const
     return stroker.createStroke(path());
 }
 
-void VisioEdgeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QWidget*)
+void VisioEdgeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget*)
 {
     if (m_route.size() < 2)
         return;
@@ -236,7 +288,10 @@ void VisioEdgeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
     }
     painter->setPen(p);
     painter->setBrush(Qt::NoBrush);
-    painter->drawPath(path());
+    // Hops smaller than ~2 screen pixels are invisible but costly to draw (thousands
+    // of curves on a zoomed-out network): draw the plain route then.
+    const qreal lod = option ? option->levelOfDetailFromTransform(painter->worldTransform()) : 1.0;
+    painter->drawPath(!m_hopPath.isEmpty() && m_jumpRadius * lod >= 2.0 ? m_hopPath : path());
 
     drawArrow(painter, m_route.last(), m_route.at(m_route.size() - 2),
               m_props.value(QStringLiteral("end_arrow")).toString(QStringLiteral("arrow")), p.color());

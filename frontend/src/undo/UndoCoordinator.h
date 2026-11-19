@@ -19,6 +19,7 @@
 
 #include <QObject>
 #include <QPointer>
+#include <QSet>
 
 #include <deque>
 #include <memory>
@@ -73,7 +74,11 @@ private:
         int createIdx = 0;      // next create to send
         int createsDone = 0;    // creates acknowledged
         int createsInFlight = 0;
-        int updateIdx = 0;
+        int updateIdx = 0;       // next update to send
+        int updatesDone = 0;     // updates acknowledged
+        int updatesInFlight = 0;
+        QSet<QString> updatingIds; // in flight: a second update of one id waits (its expected_version)
+        bool batchUnsupported = false;
         bool deletesDone = false;
         int pageBeforeIdx = 0;
         int pageAfterIdx = 0;
@@ -87,6 +92,7 @@ private:
     void runNext();
     void sendDelete();
     void sendPageOp(const QJsonObject& op, bool before);
+    void sendBatch(int from); // UPDATE_BATCH of plan.updates[from, from + chunk)
     void succeed();
     void fail(const QString& reason);
     void finish();

@@ -9,6 +9,7 @@
 #include <QGraphicsPathItem>
 #include <QJsonObject>
 #include <QPolygonF>
+#include <QVector>
 
 namespace visio {
 
@@ -54,6 +55,12 @@ public:
     // Sets the polyline (scene coordinates) and rebuilds the QPainterPath.
     void setRoute(const QPolygonF& polyline);
     QPolygonF route() const { return m_route; }
+    // Line jumps (hops) over crossing connectors: per route segment, the distances
+    // along it where a hop of `radius` is drawn. Cleared by setRoute().
+    void setJumps(const QVector<QVector<qreal>>& perSegment, qreal radius);
+    const QVector<QVector<qreal>>& jumps() const { return m_jumps; }
+    int jumpCount() const;
+    const QPainterPath& hopPath() const { return m_hopPath; } // empty = no hops
 
     QRectF boundingRect() const override;
     QPainterPath shape() const override;
@@ -73,6 +80,10 @@ private:
     QString m_lockedBy;
     bool m_hasLocalLock = false;
     QPolygonF m_route;
+    QVector<QVector<qreal>> m_jumps;
+    QPainterPath m_hopPath; // the route with hops, drawn when hops are at least ~2 px
+    qreal m_jumpRadius = 0.0;
+    void rebuildHopPath();
 };
 
 } // namespace visio
