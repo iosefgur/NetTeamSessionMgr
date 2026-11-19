@@ -19,4 +19,8 @@ QIcon visioIcon(const QString& name);
 // Icon with a colour swatch bar under the glyph (fill / line / text colour buttons).
 QIcon colorIcon(const QString& name, const QColor& color);
 
+// Validation severity ("error" | "warning" | "info"): colour and round "!" / "i" icon.
+QColor severityColor(const QString& severity);
+QIcon severityIcon(const QString& severity);
+
 } // namespace visio

@@ -106,6 +106,8 @@ add_library(visio_app STATIC
   src/ui/Icons.cpp
   src/ui/PropertyTable.h
   src/ui/PropertyTable.cpp
+  src/ui/ShapeDataDialog.h
+  src/ui/ShapeDataDialog.cpp
   src/ui/StencilItemDialog.h
   src/ui/StencilItemDialog.cpp
   src/ui/Ribbon.h

@@ -7,6 +7,7 @@
 #include <QRegularExpression>
 #include <QSet>
 
+#include <algorithm>
 #include <optional>
 
 namespace visio {
@@ -157,9 +158,11 @@ private:
         return n ? (n->label.isEmpty() ? n->shape : n->label) : QStringLiteral("?");
     }
 
-    void issue(const QString& objectId, bool connector, const QString& message, const QStringList& related = {})
+    void issue(const QString& objectId, bool connector, const QString& message, const QStringList& related = {},
+               const QString& property = {}, const QString& relatedProperty = {})
     {
-        m_out.append({m_rule->id, m_rule->name, m_rule->severity, objectId, connector, message, related});
+        m_out.append({m_rule->id, m_rule->name, m_rule->severity, objectId, connector, message, related, property,
+                      relatedProperty});
     }
     void ruleBroken(const QString& why) { issue(QString(), false, QObject::tr("rule problem: %1").arg(why)); }
 
@@ -177,7 +180,7 @@ private:
             return ruleBroken(QObject::tr("no property chosen"));
         for (const GraphView::Node& n : m_g.nodes)
             if (applies(*m_rule, n) && dataText(n.data, p).isEmpty())
-                issue(n.id, false, QObject::tr("%1 is empty").arg(p));
+                issue(n.id, false, QObject::tr("%1 is empty").arg(p), {}, p);
     }
 
     void pattern()
@@ -197,7 +200,8 @@ private:
             const QString v = dataText(n.data, p);
             if (v.isEmpty() ? !allowEmpty : !re.match(v).hasMatch())
                 issue(n.id, false, v.isEmpty() ? QObject::tr("%1 is empty").arg(p)
-                                               : QObject::tr("%1 \"%2\" is not a valid %3").arg(p, v, preset));
+                                               : QObject::tr("%1 \"%2\" is not a valid %3").arg(p, v, preset),
+                      {}, p);
         }
     }
 
@@ -211,7 +215,7 @@ private:
             const double ports = dataText(n.data, p).toDouble(&ok);
             const int used = m_degree.value(n.id);
             if (ok && ports > 0 && used > ports)
-                issue(n.id, false, QObject::tr("%1 connections but %2 = %3").arg(used).arg(p).arg(ports));
+                issue(n.id, false, QObject::tr("%1 connections but %2 = %3").arg(used).arg(p).arg(ports), {}, p);
         }
     }
 
@@ -245,7 +249,7 @@ private:
                       QObject::tr("%1 %2 also used by %3%4")
                           .arg(p, dataText(node(id)->data, p), names.join(QStringLiteral(", ")),
                                others.size() > 3 ? QObject::tr(" and %1 more").arg(others.size() - 3) : QString()),
-                      others);
+                      others, p);
             }
         }
     }
@@ -269,7 +273,7 @@ private:
                       QObject::tr("%1: %2 (%3) vs %4 (%5)")
                           .arg(p, va.isEmpty() ? QStringLiteral("-") : va, name(a->id),
                                vb.isEmpty() ? QStringLiteral("-") : vb, name(b->id)),
-                      {a->id, b->id});
+                      {a->id, b->id}, {}, p);
         }
     }
 
@@ -294,7 +298,7 @@ private:
                       QObject::tr("%1 (%2) and %3 (%4) are not in the same /%5")
                           .arg(ipText(ia->first), name(a->id), ipText(ib->first), name(b->id))
                           .arg(prefix),
-                      {a->id, b->id});
+                      {a->id, b->id}, {}, p);
         }
     }
 
@@ -321,33 +325,38 @@ private:
                 }
             }
             if (!bad.isEmpty())
-                issue(e.id, true, QObject::tr("%1 %2, but %3").arg(lp, lv, bad.join(QStringLiteral("; "))), related);
+                issue(e.id, true, QObject::tr("%1 %2, but %3").arg(lp, lv, bad.join(QStringLiteral("; "))), related,
+                      lp, dp);
         }
     }
 
     void interfaceUnique()
     {
-        QHash<QString, QStringList> used; // "device\ninterface" -> edges
-        auto add = [&used](const QString& device, const QString& iface, const QString& edge) {
+        // "device\ninterface" -> (edge, its data key naming that interface)
+        QHash<QString, QVector<std::pair<QString, QString>>> used;
+        auto add = [&used](const QString& device, const QString& key, const GraphView::Edge& e) {
+            const QString iface = dataText(e.data, key);
             if (!iface.isEmpty())
-                used[device + QLatin1Char('\n') + norm(iface)].append(edge);
+                used[device + QLatin1Char('\n') + norm(iface)].append({e.id, key});
         };
         for (const GraphView::Edge& e : m_g.edges) {
-            add(e.source, dataText(e.data, QStringLiteral("source_interface")), e.id);
-            add(e.target, dataText(e.data, QStringLiteral("target_interface")), e.id);
+            add(e.source, QStringLiteral("source_interface"), e);
+            add(e.target, QStringLiteral("target_interface"), e);
         }
         for (auto it = used.constBegin(); it != used.constEnd(); ++it) {
             if (it->size() < 2)
                 continue;
             const QString device = it.key().section(QLatin1Char('\n'), 0, 0);
             const QString iface = it.key().section(QLatin1Char('\n'), 1);
-            for (const QString& edge : *it) {
-                QStringList others = *it;
-                others.removeOne(edge);
+            for (const auto& [edge, key] : *it) {
+                QStringList others;
+                for (const auto& other : *it)
+                    if (other.first != edge)
+                        others.append(other.first);
                 issue(edge, true,
                       QObject::tr("interface %1 of %2 is used by %n other connection(s)", nullptr, int(others.size()))
                           .arg(iface, name(device)),
-                      QStringList{device} + others);
+                      QStringList{device} + others, key);
             }
         }
     }
@@ -359,7 +368,8 @@ private:
             return ruleBroken(QObject::tr("no connector property chosen"));
         for (const GraphView::Edge& e : m_g.edges)
             if (dataText(e.data, p).isEmpty())
-                issue(e.id, true, QObject::tr("%1 is empty (%2 → %3)").arg(p, name(e.source), name(e.target)));
+                issue(e.id, true, QObject::tr("%1 is empty (%2 → %3)").arg(p, name(e.source), name(e.target)), {},
+                      p);
     }
 
     const GraphView& m_g;
@@ -379,6 +389,62 @@ QVector<ValidationIssue> validate(const GraphView& graph, const QVector<Validati
         if (r.enabled)
             run.rule(r);
     return out;
+}
+
+QMap<QString, PropertyProblem> propertyProblems(const QVector<ValidationIssue>& issues, const QString& objectId)
+{
+    auto rank = [](const QString& s) { return s == QLatin1String("error") ? 0 : s == QLatin1String("warning") ? 1 : 2; };
+    QMap<QString, PropertyProblem> out;
+    auto add = [&](const QString& key, const ValidationIssue& i, const QString& text) {
+        PropertyProblem& p = out[key];
+        if (p.severity.isEmpty() || rank(i.severity) < rank(p.severity))
+            p.severity = i.severity;
+        const QString line = QStringLiteral("%1 (%2)").arg(text, i.ruleName);
+        if (!p.messages.contains(line))
+            p.messages.append(line);
+    };
+    for (const ValidationIssue& i : issues) {
+        if (i.objectId.isEmpty())
+            continue;
+        if (i.objectId == objectId)
+            add(i.property, i, i.message);
+        else if (!i.relatedProperty.isEmpty() && i.connector && i.related.contains(objectId))
+            add(i.relatedProperty, i, QObject::tr("connection: %1").arg(i.message));
+    }
+    return out;
+}
+
+QHash<QString, QString> problemTips(const QVector<ValidationIssue>& issues, const QHash<QString, QString>& names,
+                                    int maxLines)
+{
+    auto rank = [](const QString& s) { return s == QLatin1String("error") ? 0 : s == QLatin1String("warning") ? 1 : 2; };
+    QHash<QString, QVector<const ValidationIssue*>> byObject;
+    for (const ValidationIssue& i : issues)
+        if (!i.objectId.isEmpty())
+            byObject[i.objectId].append(&i);
+    QHash<QString, QString> tips;
+    tips.reserve(byObject.size());
+    for (auto it = byObject.begin(); it != byObject.end(); ++it) {
+        QVector<const ValidationIssue*>& list = it.value();
+        std::stable_sort(list.begin(), list.end(), [&](const ValidationIssue* a, const ValidationIssue* b) {
+            return rank(a->severity) < rank(b->severity);
+        });
+        QString html = QStringLiteral("<b>%1</b>").arg(names.value(it.key()).toHtmlEscaped());
+        for (int k = 0; k < list.size() && k < maxLines; ++k) {
+            const ValidationIssue* i = list.at(k);
+            const int r = rank(i->severity);
+            const QString color = r == 0 ? QStringLiteral("#DC2626") : r == 1 ? QStringLiteral("#D97706")
+                                                                              : QStringLiteral("#2563EB");
+            const QString sev = r == 0 ? QStringLiteral("Error") : r == 1 ? QStringLiteral("Warning")
+                                                                          : QStringLiteral("Info");
+            html += QStringLiteral("<br><span style=\"color:%1\"><b>%2:</b></span> %3 <i>(%4)</i>")
+                        .arg(color, sev, i->message.toHtmlEscaped(), i->ruleName.toHtmlEscaped());
+        }
+        if (list.size() > maxLines)
+            html += QStringLiteral("<br>... and %1 more (see the Problems pane)").arg(list.size() - maxLines);
+        tips.insert(it.key(), html);
+    }
+    return tips;
 }
 
 } // namespace visio

@@ -1112,12 +1112,42 @@ void VisioScene::drawBackground(QPainter* painter, const QRectF& rect)
     painter->drawLines(major);
 }
 
-void VisioScene::setProblemMarkers(const QHash<QString, QString>& markers)
+void VisioScene::setProblemMarkers(const QHash<QString, QString>& markers, const QHash<QString, QString>& tips)
 {
+    m_problemTips = tips;
     if (markers == m_problems)
         return;
     m_problems = markers;
     repaintViews();
+}
+
+bool VisioScene::problemBadgeCenter(const QString& id, QPointF* at) const
+{
+    if (const VisioNodeItem* n = node(id)) {
+        if (!n->isVisible())
+            return false;
+        *at = n->bodySceneRect().topRight();
+        return true;
+    }
+    if (const VisioEdgeItem* e = edge(id)) {
+        const QPolygonF route = e->route();
+        if (!e->isVisible() || route.size() < 2)
+            return false;
+        *at = (route.at(route.size() / 2 - (route.size() % 2 ? 0 : 1)) + route.at(route.size() / 2)) / 2;
+        return true;
+    }
+    return false;
+}
+
+QString VisioScene::problemBadgeAt(const QPointF& scenePos) const
+{
+    const qreal r = 9.0 / viewScale(); // as drawn in drawForeground
+    for (auto it = m_problems.constBegin(); it != m_problems.constEnd(); ++it) {
+        QPointF at;
+        if (problemBadgeCenter(it.key(), &at) && QLineF(at, scenePos).length() <= r)
+            return it.key();
+    }
+    return {};
 }
 
 void VisioScene::setSearchHits(const QStringList& ids)
@@ -1178,18 +1208,8 @@ void VisioScene::drawForeground(QPainter* painter, const QRectF& rect)
         painter->setFont(f);
         for (auto it = m_problems.constBegin(); it != m_problems.constEnd(); ++it) {
             QPointF at;
-            if (const VisioNodeItem* n = node(it.key())) {
-                if (!n->isVisible())
-                    continue;
-                at = n->bodySceneRect().topRight();
-            } else if (const VisioEdgeItem* e = edge(it.key())) {
-                if (!e->isVisible() || e->route().size() < 2)
-                    continue;
-                const QPolygonF route = e->route();
-                at = (route.at(route.size() / 2 - (route.size() % 2 ? 0 : 1)) + route.at(route.size() / 2)) / 2;
-            } else {
+            if (!problemBadgeCenter(it.key(), &at))
                 continue;
-            }
             const QRectF badge(at.x() - r, at.y() - r, 2 * r, 2 * r);
             if (!badge.intersects(rect))
                 continue;

@@ -3,6 +3,8 @@
 #include "ui/Icons.h"
 
 #include <QComboBox>
+#include <QHash>
+#include <QPixmap>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QSet>
@@ -17,6 +19,17 @@ namespace visio {
 
 namespace {
 enum Column { kName = 0, kType = 1, kValue = 2 };
+constexpr int kSeverityRole = Qt::UserRole + 1;
+
+QIcon blankIcon()
+{
+    static const QIcon icon = [] {
+        QPixmap pm(32, 32);
+        pm.fill(Qt::transparent);
+        return QIcon(pm);
+    }();
+    return icon;
+}
 enum class Kind { Text, Number, Bool };
 
 Kind kindOf(const QJsonValue& v)
@@ -94,7 +107,13 @@ PropertyTable::PropertyTable(QWidget* parent)
 
     connect(m_add, &QToolButton::clicked, this, &PropertyTable::addEmptyRow);
     connect(m_remove, &QToolButton::clicked, this, &PropertyTable::removeSelectedRows);
-    connect(m_table, &QTableWidget::itemChanged, this, [this](QTableWidgetItem*) { emitEdited(); });
+    connect(m_table, &QTableWidget::itemChanged, this, [this](QTableWidgetItem* item) {
+        if (m_loading)
+            return;
+        if (item && item->column() == kName)
+            applyMarkers(); // a renamed row gets the marker of its new name
+        emitEdited();
+    });
 }
 
 void PropertyTable::setReadOnly(bool readOnly)
@@ -125,6 +144,45 @@ void PropertyTable::setProperties(const QJsonObject& props, const QStringList& k
         if (!props.value(k).isNull())
             addRow(k, props.value(k));
     m_loading = false;
+    applyMarkers();
+}
+
+void PropertyTable::setRowMarkers(const QHash<QString, RowMarker>& markers)
+{
+    m_markers = markers;
+    applyMarkers();
+}
+
+void PropertyTable::applyMarkers()
+{
+    const bool wasLoading = m_loading;
+    m_loading = true; // icon / tooltip changes are not user edits
+    for (int r = 0; r < m_table->rowCount(); ++r) {
+        QTableWidgetItem* item = m_table->item(r, kName);
+        if (!item)
+            continue;
+        const auto it = m_markers.constFind(item->text().trimmed());
+        if (it == m_markers.constEnd()) {
+            // While any row is marked, unmarked names keep an empty icon slot so they line up.
+            item->setIcon(m_markers.isEmpty() ? QIcon() : blankIcon());
+            item->setToolTip(QString());
+            item->setData(kSeverityRole, QString());
+            continue;
+        }
+        if (item->data(kSeverityRole).toString() != it->severity)
+            item->setIcon(severityIcon(it->severity));
+        item->setData(kSeverityRole, it->severity);
+        item->setToolTip(it->tip);
+    }
+    m_loading = wasLoading;
+}
+
+QString PropertyTable::rowMarkerSeverity(const QString& key) const
+{
+    for (int r = 0; r < m_table->rowCount(); ++r)
+        if (const QTableWidgetItem* item = m_table->item(r, kName); item && item->text().trimmed() == key)
+            return item->data(kSeverityRole).toString();
+    return {};
 }
 
 void PropertyTable::addRow(const QString& name, const QJsonValue& value)
@@ -132,6 +190,7 @@ void PropertyTable::addRow(const QString& name, const QJsonValue& value)
     const int row = m_table->rowCount();
     m_table->insertRow(row);
     m_table->setItem(row, kName, new QTableWidgetItem(name)); // table takes ownership
+    m_table->item(row, kName)->setData(kSeverityRole, QString());
     m_table->setItem(row, kValue, new QTableWidgetItem(displayValue(value)));
     auto* type = new QComboBox(m_table); // cell widget, owned by the table
     type->addItems({tr("Text"), tr("Number"), tr("Yes/No")});

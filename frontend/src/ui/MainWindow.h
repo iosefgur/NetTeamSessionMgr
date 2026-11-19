@@ -9,6 +9,8 @@
 #include <memory>
 #include <vector>
 
+#include <QMap>
+
 class QAction;
 class QLabel;
 class QComboBox;
@@ -19,6 +21,7 @@ class QUndoStack;
 namespace visio {
 
 class CanvasView;
+struct PropertyProblem;
 class FindPane;
 class Ribbon;
 class VisioNodeItem;
@@ -118,6 +121,9 @@ private:
     void renameObject(const QString& id);
     // Shape Data ("data" property): edit one value, or the whole table.
     void editShapeDataValue(const QString& id, const QString& key);
+    // Validation problems of one object's data (key "" = not about one property);
+    // empty when the team rules aren't loaded.
+    QMap<QString, PropertyProblem> objectProblems(const QString& id) const;
     void setShapeDataBool(const QString& id, const QString& key, bool value);
     void editShapeDataTable(const QString& id);
     void submitShapeData(const QString& id, const QJsonObject& newData, const QString& text,

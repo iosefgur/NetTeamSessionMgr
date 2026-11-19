@@ -51,6 +51,8 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    // Tooltip: the validation problems of the shape / connector (or badge) under the mouse.
+    bool viewportEvent(QEvent* event) override;
 
 private:
     // Scroll range = the scene's content area plus one viewport (at the current

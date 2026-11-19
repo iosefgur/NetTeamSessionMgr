@@ -2,6 +2,7 @@
 
 #include "canvas/VisioEdgeItem.h"
 #include "canvas/VisioNodeItem.h"
+#include "canvas/VisioScene.h"
 #include "ui/StencilPalette.h"
 
 #include <QApplication>
@@ -9,6 +10,8 @@
 #include <QKeyEvent>
 #include <QRubberBand>
 #include <QScrollBar>
+#include <QHelpEvent>
+#include <QToolTip>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
@@ -158,6 +161,30 @@ void CanvasView::wheelEvent(QWheelEvent* event)
         return;
     }
     QGraphicsView::wheelEvent(event);
+}
+
+bool CanvasView::viewportEvent(QEvent* event)
+{
+    if (event->type() == QEvent::ToolTip) {
+        auto* help = static_cast<QHelpEvent*>(event);
+        auto* vs = qobject_cast<VisioScene*>(scene());
+        QString tip;
+        if (vs) {
+            QString id = vs->problemBadgeAt(mapToScene(help->pos()));
+            if (id.isEmpty())
+                id = objectIdAt(help->pos());
+            if (!id.isEmpty())
+                tip = vs->problemTip(id);
+        }
+        if (!tip.isEmpty()) {
+            QToolTip::showText(help->globalPos(), tip, viewport());
+            return true;
+        }
+        QToolTip::hideText();
+        event->ignore();
+        return true;
+    }
+    return QGraphicsView::viewportEvent(event);
 }
 
 QString CanvasView::objectIdAt(const QPoint& viewPos) const

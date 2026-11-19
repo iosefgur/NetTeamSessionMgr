@@ -25,36 +25,6 @@ int rank(const QString& severity)
     return severity == QLatin1String("error") ? 0 : severity == QLatin1String("warning") ? 1 : 2;
 }
 
-QColor severityColor(const QString& severity)
-{
-    return severity == QLatin1String("error")     ? QColor(0xDC, 0x26, 0x26)
-           : severity == QLatin1String("warning") ? QColor(0xF5, 0x9E, 0x0B)
-                                                  : QColor(0x25, 0x63, 0xEB);
-}
-
-QIcon severityIcon(const QString& severity)
-{
-    static QHash<QString, QIcon> cache;
-    if (cache.contains(severity))
-        return cache.value(severity);
-    QPixmap pm(32, 32);
-    pm.fill(Qt::transparent);
-    QPainter p(&pm);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.setPen(Qt::NoPen);
-    p.setBrush(severityColor(severity));
-    p.drawEllipse(QRectF(4, 4, 24, 24));
-    p.setPen(QPen(Qt::white, 3.5, Qt::SolidLine, Qt::RoundCap));
-    if (severity == QLatin1String("info")) {
-        p.drawLine(QPointF(16, 14), QPointF(16, 23));
-        p.drawPoint(QPointF(16, 9.5));
-    } else {
-        p.drawLine(QPointF(16, 9), QPointF(16, 18));
-        p.drawPoint(QPointF(16, 23));
-    }
-    p.end();
-    return cache[severity] = QIcon(pm);
-}
 } // namespace
 
 ProblemsPane::ProblemsPane(QWidget* parent)

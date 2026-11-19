@@ -22,6 +22,15 @@ public:
     QJsonObject properties() const;               // rows with an empty name are skipped
     void setReadOnly(bool readOnly);
 
+    // Validation problems: a severity icon and a tooltip on the Name cell of these
+    // keys (rows of other keys are cleared). Kept when rows are renamed / re-set.
+    struct RowMarker {
+        QString severity; // error | warning | info
+        QString tip;
+    };
+    void setRowMarkers(const QHash<QString, RowMarker>& markers);
+    QString rowMarkerSeverity(const QString& key) const; // "" = no marker (for tests)
+
 signals:
     void edited(); // any user change (cell edit, type change, add, remove)
 
@@ -30,10 +39,12 @@ private:
     void addEmptyRow();
     void removeSelectedRows();
     void emitEdited();
+    void applyMarkers();
 
     QTableWidget* m_table = nullptr;
     QToolButton* m_add = nullptr;
     QToolButton* m_remove = nullptr;
+    QHash<QString, RowMarker> m_markers;
     bool m_loading = false;
     bool m_readOnly = false;
 };

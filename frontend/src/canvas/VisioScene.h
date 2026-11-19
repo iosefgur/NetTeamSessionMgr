@@ -81,7 +81,11 @@ public:
     // ---- Find pane: hits are outlined in drawForeground (ids that vanish are skipped) ----
     void setSearchHits(const QStringList& ids);
     // Validation results drawn on the canvas: id -> "error" | "warning" | "info".
-    void setProblemMarkers(const QHash<QString, QString>& markers);
+    // tips: id -> tooltip text (rich text) shown when hovering the object or its badge.
+    void setProblemMarkers(const QHash<QString, QString>& markers, const QHash<QString, QString>& tips = {});
+    QString problemTip(const QString& id) const { return m_problemTips.value(id); }
+    // Object whose problem badge covers scenePos ("" = none); badges stick out of shapes.
+    QString problemBadgeAt(const QPointF& scenePos) const;
     void repaintViews(); // full repaint of every attached view
     const QStringList& searchHits() const { return m_searchHits; }
     QRectF visibleSceneRect() const;
@@ -210,6 +214,8 @@ private:
     QVector<QLineF> m_guides;
     QStringList m_searchHits;
     QHash<QString, QString> m_problems; // see setProblemMarkers()
+    QHash<QString, QString> m_problemTips;
+    bool problemBadgeCenter(const QString& id, QPointF* at) const;
     QHash<QString, int> m_foreignVersion; // see lastForeignVersion()
 
     // Drag bookkeeping for lock heartbeats.

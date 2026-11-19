@@ -3,6 +3,9 @@
 #include "model/Validator.h"
 #include "ui/BulkEditDialog.h"
 #include "ui/ProblemsPane.h"
+#include "ui/PropertyTable.h"
+#include "ui/ShapeDataDialog.h"
+#include "canvas/VisioNodeItem.h"
 #include "canvas/VisioScene.h"
 #include "ui/CanvasView.h"
 #include "ui/MainWindow.h"
@@ -11,8 +14,16 @@
 #include <QDockWidget>
 
 #include <QElapsedTimer>
+#include <QHelpEvent>
+#include <QComboBox>
 #include <QJsonArray>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
+#include <QTimer>
 #include <QSignalSpy>
+#include <QToolTip>
+#include <QTableWidget>
 #include <QTreeWidget>
 #include <QtTest>
 
@@ -182,6 +193,119 @@ private slots:
         QCOMPARE(pane.selectedObjectIds().size(), 3);
     }
 
+    void problemTipsText()
+    {
+        QVector<ValidationIssue> issues;
+        issues.append({"r1", "Vendor missing", "warning", "a", false, "vendor is empty", {}});
+        issues.append({"r2", "IP <bad>", "error", "a", false, "ip_address 10.0.0.999 is not an IPv4 address", {}});
+        issues.append({"r3", "Broken", "error", "", false, "rule is broken", {}});
+        for (int k = 0; k < 20; ++k)
+            issues.append({"r4", "Many", "info", "b", false, QString("note %1").arg(k), {}});
+        const auto tips = problemTips(issues, {{"a", "Core <1>"}, {"b", "Edge"}}, 12);
+        QCOMPARE(tips.size(), 2); // the broken rule has no object
+        const QString a = tips.value("a");
+        QVERIFY(a.startsWith("<b>Core &lt;1&gt;</b>")); // names / messages are escaped
+        QVERIFY(a.contains("IP &lt;bad&gt;"));
+        QVERIFY(a.indexOf("Error:") < a.indexOf("Warning:"));
+        QVERIFY(tips.value("b").contains("note 11"));
+        QVERIFY(!tips.value("b").contains("note 12"));
+        QVERIFY(tips.value("b").contains("and 8 more"));
+    }
+
+    // The rules of the Shape Data markers test: one per kind that blames a property.
+    static QVector<ValidationRule> propertyRules()
+    {
+        return {
+            rule("required", {{"property", "vendor"}}, "warning"),
+            rule("pattern", {{"property", "ip_address"}, {"preset", "ipv4"}}),
+            rule("unique", {{"property", "hostname"}, {"ignore_case", true}}),
+            rule("ends_equal", {{"property", "sfp"}}, "warning"),
+            rule("link_matches_ends", {{"link_property", "speed"}, {"device_property", "speed"}}),
+            rule("interface_unique", {}),
+            rule("link_required", {{"property", "vlan"}}, "info"),
+            rule("unconnected", {}, "warning"),
+        };
+    }
+
+    void propertyProblemsPerKey()
+    {
+        const GraphView g = network();
+        const QVector<ValidationIssue> issues = validate(g, propertyRules());
+        auto keys = [&](const QString& id) {
+            const auto pp = propertyProblems(issues, id);
+            QStringList k;
+            for (auto it = pp.constBegin(); it != pp.constEnd(); ++it)
+                k.append(QString("%1=%2").arg(it.key().isEmpty() ? "-" : it.key(), it->severity));
+            return k.join(' ');
+        };
+        // s1: own vendor/hostname, plus device properties blamed by its links (sfp vs s2, speed vs link a)
+        QCOMPARE(keys("s1"), QString("hostname=error sfp=warning speed=error vendor=warning"));
+        QCOMPARE(keys("s2"), QString("sfp=warning"));
+        QCOMPARE(keys("s3"), QString("-=warning ip_address=error")); // not connected + bad address
+        // connectors: the interface key that clashes, the empty VLAN, the link speed
+        QCOMPARE(keys("a"), QString("speed=error target_interface=error vlan=info"));
+        QCOMPARE(keys("b"), QString("-=warning source_interface=error")); // "-": the ends' sfp differ
+        const auto s1 = propertyProblems(issues, "s1");
+        QVERIFY(s1.value("speed").messages.first().startsWith("connection: speed 10G"));
+        QVERIFY(s1.value("hostname").messages.first().endsWith("(unique)"));
+    }
+
+    void shapeDataDialogMarksProperties()
+    {
+        const GraphView g = network();
+        ShapeDataDialog dlg("Shape Data - S1", "s1", g.nodes[1].data, {"vendor"}, g, propertyRules());
+        PropertyTable* t = dlg.table();
+        QCOMPARE(t->rowMarkerSeverity("vendor"), QString("warning"));
+        QCOMPARE(t->rowMarkerSeverity("hostname"), QString("error"));
+        QCOMPARE(t->rowMarkerSeverity("speed"), QString("error"));
+        QCOMPARE(t->rowMarkerSeverity("ip_address"), QString()); // fine
+        QVERIFY(dlg.summaryText().contains("4 properties to fix"));
+        QVERIFY(!dlg.changed());
+
+        // Fix the vendor and the hostname: their markers go away at once, the others stay.
+        auto* table = dlg.findChild<QTableWidget*>();
+        QVERIFY(table);
+        auto setValue = [&](const QString& key, const QString& value) {
+            for (int r = 0; r < table->rowCount(); ++r)
+                if (table->item(r, 0)->text() == key)
+                    return table->item(r, 2)->setText(value);
+            QFAIL(qPrintable("no row " + key));
+        };
+        setValue("vendor", "Arista");
+        QCOMPARE(t->rowMarkerSeverity("vendor"), QString());
+        setValue("hostname", "dist-1");
+        QCOMPARE(t->rowMarkerSeverity("hostname"), QString());
+        QCOMPARE(t->rowMarkerSeverity("speed"), QString("error")); // 10G on link a, but links b, c are 1G
+        QCOMPARE(t->rowMarkerSeverity("sfp"), QString("warning"));
+        QVERIFY(dlg.summaryText().contains("2 properties to fix"));
+        QVERIFY(dlg.changed());
+        QCOMPARE(dlg.data().value("vendor").toString(), QString("Arista"));
+
+        // A flagged property the shape doesn't have is offered as an empty row (not a change by itself).
+        ShapeDataDialog s4("Shape Data - S4", "s4", g.nodes[4].data, {}, g, propertyRules());
+        QCOMPARE(s4.table()->rowMarkerSeverity("vendor"), QString("warning"));
+        QVERIFY(s4.data().contains("vendor"));
+        QVERIFY(!s4.changed());
+
+        // Problems that aren't about one property are listed above the table.
+        ShapeDataDialog s3("Shape Data - S3", "s3", g.nodes[3].data, {}, g, propertyRules());
+        QVERIFY2(s3.summaryText().contains("not connected"), qPrintable(s3.summaryText()));
+        QCOMPARE(s3.table()->rowMarkerSeverity("ip_address"), QString("error"));
+
+        // Without rules: a plain editor.
+        ShapeDataDialog plain("Shape Data - S1", "s1", g.nodes[1].data, {}, g, {});
+        QCOMPARE(plain.table()->rowMarkerSeverity("vendor"), QString());
+        QVERIFY(plain.summaryText().isEmpty());
+
+        const QString out = qEnvironmentVariable("VISIO_IO_OUT");
+        if (!out.isEmpty()) {
+            ShapeDataDialog shot("Shape Data - S1", "s1", g.nodes[1].data, {"vendor"}, g, propertyRules());
+            shot.show();
+            QVERIFY(QTest::qWaitForWindowExposed(&shot));
+            shot.grab().save(QDir(out).filePath("shape_data_markers.png"));
+        }
+    }
+
     void bulkEditLogic()
     {
         const QJsonObject data{{"vendor", ""}, {"vlan", "10"}};
@@ -256,10 +380,121 @@ private slots:
         dock->show();
         auto* pane = w.findChild<ProblemsPane*>();
         QTRY_COMPARE(pane->issues().size(), 5); // Lonely x2, Access vendor, duplicate IP x2
+
+        // Hovering a shape with problems shows them in a tooltip; a clean spot shows none.
+        auto* view = w.findChild<CanvasView*>();
+        QVERIFY(view);
+        view->zoomToFit();
+        QTest::qWait(50);
+        auto hoverTip = [&](const QPointF& scenePos) {
+            QToolTip::hideText(); // hides after a short delay
+            QElapsedTimer t;
+            t.start();
+            while (QToolTip::isVisible() && t.elapsed() < 2000)
+                QTest::qWait(20);
+            const QPoint vp = view->mapFromScene(scenePos);
+            QHelpEvent help(QEvent::ToolTip, vp, view->viewport()->mapToGlobal(vp));
+            QApplication::sendEvent(view->viewport(), &help);
+            return QToolTip::isVisible() ? QToolTip::text() : QString();
+        };
+        const QString lonelyTip = hoverTip(QPointF(670, 240)); // body of "Lonely"
+        QVERIFY2(lonelyTip.contains("Lonely") && lonelyTip.contains("Warning:") && lonelyTip.contains("Error:"),
+                 qPrintable(lonelyTip));
+        QVERIFY(lonelyTip.indexOf("Error:") < lonelyTip.indexOf("Warning:")); // worst first
+        QVERIFY(lonelyTip.contains("10.0.0.999"));
+        QVERIFY2(hoverTip(QPointF(70, 40)).contains("Core"), "duplicate IP on Core");
+        QVERIFY(hoverTip(QPointF(500, 400)).isEmpty()); // empty canvas
+        // The badge sticks out of the shape's top-right corner and has the same tooltip.
+        const QPointF badge = w.scene()->node("11111111-0000-0000-0000-000000000003")->bodySceneRect().topRight();
+        const qreal outside = 5.0 / view->zoom();
+        QCOMPARE(hoverTip(badge + QPointF(outside, -outside)), lonelyTip);
+        // Closing the Problems pane removes badges and tooltips.
+        dock->hide();
+        QTRY_VERIFY(hoverTip(QPointF(670, 240)).isEmpty());
+        dock->show();
+        QTRY_VERIFY(!hoverTip(QPointF(670, 240)).isEmpty());
+
+        // Bulk Edit of three problem shapes: problem properties first, with icons; the preview
+        // tells how many objects the change fixes.
+        {
+            const QStringList three{"11111111-0000-0000-0000-000000000001", "11111111-0000-0000-0000-000000000002",
+                                    "11111111-0000-0000-0000-000000000003"};
+            BulkEditDialog bulk(w.scene(), three, rules->rules());
+            auto* combo = bulk.findChild<QComboBox*>();
+            QVERIFY(combo);
+            QCOMPARE(combo->itemText(0), QString("ip_address")); // error, 3 objects: listed first and chosen
+            QVERIFY(!combo->itemIcon(0).isNull());
+            QCOMPARE(combo->itemText(1), QString("vendor"));      // warning, 1 object
+            QVERIFY(!combo->itemIcon(1).isNull());
+            QVERIFY(combo->itemIcon(combo->findText("type")).isNull());
+            QVERIFY(combo->itemData(1, Qt::ToolTipRole).toString().contains("1 of 3"));
+            QCOMPARE(bulk.problems().value("ip_address").objects.size(), 3);
+            QVERIFY2(bulk.problemText().contains("3 of 3"), qPrintable(bulk.problemText()));
+            QVERIFY(bulk.findChild<QLabel*>("bulkOtherProblems")); // Lonely is not connected
+            auto* value = bulk.findChild<QLineEdit*>();
+            bulk.setKey("vendor");
+            value->setText("Cisco");
+            QVERIFY2(bulk.previewText().contains("Fixes the 1 problem(s) with vendor"), qPrintable(bulk.previewText()));
+            bulk.setKey("ip_address");
+            value->setText("10.0.0.5"); // the same address everywhere: still duplicates
+            QVERIFY2(bulk.previewText().contains("3 of 3 object(s) will still have problems"),
+                     qPrintable(bulk.previewText()));
+            bulk.setKey("hostname");
+            QVERIFY(bulk.problemText().isEmpty());
+            const QString out = qEnvironmentVariable("VISIO_IO_OUT");
+            if (!out.isEmpty()) {
+                bulk.setKey("ip_address");
+                bulk.show();
+                QVERIFY(QTest::qWaitForWindowExposed(&bulk));
+                bulk.grab().save(QDir(out).filePath("bulk_edit_problems.png"));
+            }
+        }
+
+        // Right-click > Shape Data: problem properties carry a severity icon and their messages.
+        bool menuIcon = false;
+        QStringList menuLines;
+        QTimer::singleShot(300, [&] {
+            if (auto* popup = qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+                if (auto* data = popup->findChild<QMenu*>("shapeDataMenu")) {
+                    menuIcon = !data->icon().isNull();
+                    for (QAction* a : data->actions())
+                        if (!a->isSeparator())
+                            menuLines.append(QString("%1|%2|%3").arg(a->text(), a->icon().isNull() ? "-" : "icon",
+                                                                     a->toolTip()));
+                }
+                popup->close();
+            }
+        });
+        emit view->contextMenuRequestedFor("11111111-0000-0000-0000-000000000002", QCursor::pos()); // Access 1
+        QVERIFY(menuIcon);
+        auto lineOf = [&](const QString& prefix) {
+            for (const QString& l : std::as_const(menuLines))
+                if (l.startsWith(prefix))
+                    return l;
+            return QString();
+        };
+        QVERIFY2(lineOf("vendor:").contains("|icon|vendor is empty (required)"), qPrintable(menuLines.join(QLatin1Char(10))));
+        QVERIFY2(lineOf("ip_address:").contains("|icon|ip_address 10.0.0.1 also used by Core"),
+                 qPrintable(menuLines.join(QLatin1Char(10))));
+        QVERIFY2(lineOf("type:").contains("|-|"), qPrintable(menuLines.join(QLatin1Char(10))));
+
+        // A shape with a problem that isn't about one property lists it at the top.
+        menuLines.clear();
+        QTimer::singleShot(300, [&] {
+            if (auto* popup = qobject_cast<QMenu*>(QApplication::activePopupWidget())) {
+                if (auto* data = popup->findChild<QMenu*>("shapeDataMenu"))
+                    for (QAction* a : data->actions())
+                        if (!a->isSeparator())
+                            menuLines.append(a->text());
+                popup->close();
+            }
+        });
+        emit view->contextMenuRequestedFor("11111111-0000-0000-0000-000000000003", QCursor::pos()); // Lonely
+        QVERIFY2(!menuLines.isEmpty() && menuLines.first() == "not connected (unconnected)",
+                 qPrintable(menuLines.join(QLatin1Char(10))));
         const QString out = qEnvironmentVariable("VISIO_IO_OUT");
         if (!out.isEmpty()) {
-            if (auto* view = w.findChild<CanvasView*>())
-                view->zoomToFit();
+            view->zoomToFit();
             QTest::qWait(200);
             w.grab().save(QDir(out).filePath("problems_pane.png"));
         }

@@ -31,6 +31,7 @@
 #include "io/VisioFormat.h"
 #include "ui/Icons.h"
 #include "ui/PropertyTable.h"
+#include "ui/ShapeDataDialog.h"
 #include "ui/Ribbon.h"
 #include "ui/StencilPalette.h"
 #include "undo/EditLock.h"
@@ -1480,7 +1481,11 @@ void MainWindow::runValidation()
             markers.insert(i.objectId, i.severity);
     }
     m_problems->setIssues(issues, names);
-    m_scene->setProblemMarkers(m_problemsDock->isVisible() ? markers : QHash<QString, QString>());
+    if (!m_problemsDock->isVisible()) {
+        m_scene->setProblemMarkers({});
+        return;
+    }
+    m_scene->setProblemMarkers(markers, problemTips(issues, names));
 }
 
 void MainWindow::showRulesDialog()
@@ -1516,7 +1521,7 @@ void MainWindow::bulkEdit(const QStringList& requested)
         showStatus(tr("Select the shapes / connectors to edit first (e.g. a rule in the Problems pane)"), 5000);
         return;
     }
-    BulkEditDialog dlg(m_scene, ids, this);
+    BulkEditDialog dlg(m_scene, ids, m_rules->loaded() ? m_rules->rules() : QVector<ValidationRule>(), this);
     if (dlg.exec() != QDialog::Accepted)
         return;
     auto lock = beginEdit(ids, tr("the selected objects"));
@@ -1660,7 +1665,25 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
             collapseAct = menu.addAction(n->isCollapsed() ? tr("Expand") : tr("Collapse"));
 
         QMenu* dataMenu = menu.addMenu(tr("Shape Data"));
-        const QJsonObject shapeData = shapeDataOf(n);
+        dataMenu->setObjectName(QStringLiteral("shapeDataMenu"));
+        dataMenu->setToolTipsVisible(true);
+        // Properties a team rule complains about get a severity icon + the messages as tooltip.
+        const QMap<QString, PropertyProblem> problems = objectProblems(objectId);
+        QJsonObject shapeData = shapeDataOf(n);
+        for (auto it = problems.constBegin(); it != problems.constEnd(); ++it)
+            if (!it.key().isEmpty() && !shapeData.contains(it.key()))
+                shapeData.insert(it.key(), QString()); // e.g. a required property the shape lacks
+        QString worst;
+        for (const PropertyProblem& p : problems)
+            if (worst.isEmpty() || p.severity == QLatin1String("error") ||
+                (p.severity == QLatin1String("warning") && worst == QLatin1String("info")))
+                worst = p.severity;
+        if (!worst.isEmpty())
+            dataMenu->setIcon(severityIcon(worst));
+        for (const QString& key : problems.value(QString()).messages) // e.g. "not connected"
+            dataMenu->addAction(severityIcon(problems.value(QString()).severity), key)->setEnabled(false);
+        if (problems.contains(QString()))
+            dataMenu->addSeparator();
         for (const QString& key : orderedDataKeys(shapeData)) {
             const QJsonValue value = shapeData.value(key);
             QAction* a = nullptr;
@@ -1674,6 +1697,10 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
                     shown = shown.left(37) + QStringLiteral("...");
                 a = dataMenu->addAction(tr("%1: %2...").arg(key, shown));
             }
+            if (problems.contains(key)) {
+                a->setIcon(severityIcon(problems.value(key).severity));
+                a->setToolTip(problems.value(key).messages.join(QLatin1Char('\n')));
+            }
             dataValueActs.insert(a, key);
         }
         if (shapeData.isEmpty())
@@ -1686,6 +1713,20 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
         fontAct = menu.addAction(visioIcon(QStringLiteral("text")), tr("Font..."));
         connPropsAct = menu.addAction(visioIcon(QStringLiteral("connect")), tr("Connector Properties..."));
         connDataAct = menu.addAction(tr("Connector Data..."));
+        const QMap<QString, PropertyProblem> problems = objectProblems(objectId);
+        QString worst;
+        QStringList lines;
+        for (const PropertyProblem& p : problems) {
+            if (worst.isEmpty() || p.severity == QLatin1String("error") ||
+                (p.severity == QLatin1String("warning") && worst == QLatin1String("info")))
+                worst = p.severity;
+            lines += p.messages;
+        }
+        if (!worst.isEmpty()) {
+            menu.setToolTipsVisible(true);
+            connDataAct->setIcon(severityIcon(worst));
+            connDataAct->setToolTip(lines.join(QLatin1Char('\n')));
+        }
         menu.addSeparator();
         resetAct = menu.addAction(tr("Reset Routing"));
         resetAct->setEnabled(e->hasManualWaypoints());
@@ -1804,17 +1845,19 @@ void MainWindow::editShapeDataValue(const QString& id, const QString& key)
     if (!n)
         return;
     const QJsonValue oldValue = shapeDataOf(n).value(key);
+    QString prompt = tr("%1:").arg(key);
+    if (const QStringList issues = objectProblems(id).value(key).messages; !issues.isEmpty())
+        prompt = tr("To fix:\n%1\n\n%2").arg(issues.join(QLatin1Char('\n')), prompt);
     bool ok = false;
     QJsonValue newValue;
     if (oldValue.isDouble() && key == kDataPortCount) {
-        newValue = QInputDialog::getInt(this, tr("Shape Data"), tr("%1:").arg(key), oldValue.toInt(), 0, 100000, 1,
-                                        &ok);
+        newValue = QInputDialog::getInt(this, tr("Shape Data"), prompt, oldValue.toInt(), 0, 100000, 1, &ok);
     } else if (oldValue.isDouble()) {
-        const double v = QInputDialog::getDouble(this, tr("Shape Data"), tr("%1:").arg(key), oldValue.toDouble(),
-                                                 -1e12, 1e12, 6, &ok);
+        const double v = QInputDialog::getDouble(this, tr("Shape Data"), prompt, oldValue.toDouble(), -1e12, 1e12, 6,
+                                                 &ok);
         newValue = v;
     } else {
-        const QString v = QInputDialog::getText(this, tr("Shape Data"), tr("%1:").arg(key), QLineEdit::Normal,
+        const QString v = QInputDialog::getText(this, tr("Shape Data"), prompt, QLineEdit::Normal,
                                                 oldValue.toVariant().toString(), &ok);
         newValue = v;
     }
@@ -1828,6 +1871,13 @@ void MainWindow::editShapeDataValue(const QString& id, const QString& key)
     submitShapeData(id, shapeData, tr("Set %1").arg(key), lock.get());
 }
 
+QMap<QString, PropertyProblem> MainWindow::objectProblems(const QString& id) const
+{
+    if (!m_rules->loaded() || m_rules->rules().isEmpty() || !m_scene->containsObject(id))
+        return {};
+    return propertyProblems(validate(graphViewOf(m_scene), m_rules->rules()), id);
+}
+
 void MainWindow::editShapeDataTable(const QString& id)
 {
     const bool connector = m_scene->edge(id) != nullptr;
@@ -1838,22 +1888,16 @@ void MainWindow::editShapeDataTable(const QString& id)
         return;
     if (!m_scene->containsObject(id))
         return;
-    QDialog dlg(this);
     const QString label = m_scene->currentProperties(id).value(QStringLiteral("label")).toString();
-    dlg.setWindowTitle(connector ? tr("Connector Data - %1").arg(label) : tr("Shape Data - %1").arg(label));
-    auto* layout = new QVBoxLayout(&dlg);
-    auto* table = new PropertyTable(&dlg);
-    table->setProperties(objectDataOf(m_scene, id), connector ? defaultConnectorDataKeys() : defaultNodeDataKeys());
-    layout->addWidget(table);
-    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-    layout->addWidget(buttons);
-    dlg.resize(460, 320);
-    if (dlg.exec() != QDialog::Accepted)
+    // Properties a team rule complains about are marked (re-checked as values change).
+    const bool checking = m_rules->loaded() && !m_rules->rules().isEmpty();
+    ShapeDataDialog dlg(connector ? tr("Connector Data - %1").arg(label) : tr("Shape Data - %1").arg(label), id,
+                        objectDataOf(m_scene, id), connector ? defaultConnectorDataKeys() : defaultNodeDataKeys(),
+                        checking ? graphViewOf(m_scene) : GraphView(),
+                        checking ? m_rules->rules() : QVector<ValidationRule>(), this);
+    if (dlg.exec() != QDialog::Accepted || !dlg.changed()) // an offered empty row alone isn't a change
         return;
-    submitShapeData(id, table->properties(), connector ? tr("Edit Connector Data") : tr("Edit Shape Data"),
-                    lock.get());
+    submitShapeData(id, dlg.data(), connector ? tr("Edit Connector Data") : tr("Edit Shape Data"), lock.get());
 }
 
 void MainWindow::toggleCollapse(const QString& id)
