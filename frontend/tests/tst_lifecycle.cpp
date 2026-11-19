@@ -88,7 +88,8 @@ private slots:
         QJsonArray objects{obj("11111111-1111-1111-1111-111111111111", "NODE", nodeProps(0, 0)),
                            obj(far, "NODE", nodeProps(9000, 6000))};
         w.scene()->loadSnapshot(objects, {});
-        QTRY_VERIFY(view->zoom() < 0.2);
+        // Fitted synchronously, before the event loop could paint the old view (no flicker).
+        QVERIFY(view->zoom() < 0.2);
         const QRectF visible = view->mapToScene(view->viewport()->rect()).boundingRect();
         QVERIFY(visible.contains(w.scene()->itemsBoundingRect()));
 

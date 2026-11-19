@@ -9,6 +9,7 @@
 #include "core/Geometry.h"
 
 #include <QElapsedTimer>
+#include <QVector>
 #include <QGraphicsItem>
 #include <QJsonObject>
 #include <QStringList>
@@ -37,6 +38,7 @@ public:
     static constexpr qreal kPortRadius = 5.0;
     static constexpr qreal kPortHitRadius = 9.0;
     static constexpr qreal kHeaderHeight = 26.0;
+    static constexpr int kLiveFollowers = 20; // followers sent live while dragging (more: on release)
 
     VisioNodeItem(const QString& id, const QString& objectType, QGraphicsItem* parent = nullptr);
 
@@ -74,7 +76,9 @@ public:
 
     // ---- drag protocol hooks (called by VisioScene) ----
     bool isDragging() const { return m_mode == Mode::Dragging; }
-    bool acceptDragLock(const QStringList& ids); // false => drag already ended, caller unlocks
+    // followers: other shapes moved along (selection / group members), already locked.
+    bool acceptDragLock(const QStringList& ids, const QStringList& followers = {}); // false => caller unlocks
+    void setPosUnsnapped(const QPointF& pos); // follower move: keeps relative positions
     void dragLockDenied();
 
     QRectF boundingRect() const override;
@@ -124,6 +128,7 @@ private:
     QPointF m_pressScenePos;
     QPointF m_pressPos;
     QStringList m_dragLockIds;
+    QVector<QPair<QString, QPointF>> m_followers; // id, position at drag start
     QElapsedTimer m_throttle; // 50ms UPDATE throttle (CLAUDE.md rule 4)
 };
 

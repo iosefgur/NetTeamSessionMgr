@@ -5,8 +5,10 @@
 #include <QUrl>
 
 #include "core/Arrange.h"
+#include "model/GraphTypes.h"
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <QMap>
@@ -61,6 +63,15 @@ public slots:
     void runValidation();
     void showRulesDialog();
     void bulkEdit(const QStringList& ids); // set/remove one data value on many objects (one undo step)
+
+    // ---- clipboard & groups (one undo step each; see model/Clipboard.h) ----
+    void copySelection();      // Ctrl+C: selection -> system clipboard
+    void cutSelection();       // Ctrl+X: copy + delete
+    void pasteClipboard();     // Ctrl+V: at the mouse (or the window centre)
+    void duplicateSelection(); // Ctrl+D: copy next to the original, no clipboard
+    void selectAll();          // Ctrl+A
+    void groupSelection();     // Ctrl+G
+    void ungroupSelection();   // Ctrl+Shift+U: removes the outermost group
 
     // File > Import / Export (Visio drawings & templates, CSV, SVG, EMF, DXF).
     // An import is added to the shared diagram as ONE undoable step.
@@ -124,6 +135,9 @@ private:
     // Validation problems of one object's data (key "" = not about one property);
     // empty when the team rules aren't loaded.
     QMap<QString, PropertyProblem> objectProblems(const QString& id) const;
+    // Creates `records` as one undoable step and selects them when they exist.
+    void createPasted(const QVector<ObjectRecord>& records, const QString& text);
+    QPointF pasteTarget() const; // scene point a paste is centred on
     void setShapeDataBool(const QString& id, const QString& key, bool value);
     void editShapeDataTable(const QString& id);
     void submitShapeData(const QString& id, const QJsonObject& newData, const QString& text,
@@ -148,6 +162,17 @@ private:
     QAction* m_undoAction = nullptr;
     QAction* m_redoAction = nullptr;
     QAction* m_deleteAction = nullptr;
+    QAction* m_cutAction = nullptr;
+    QAction* m_copyAction = nullptr;
+    QAction* m_pasteAction = nullptr;
+    QAction* m_duplicateAction = nullptr;
+    QAction* m_selectAllAction = nullptr;
+    QAction* m_groupAction = nullptr;
+    QAction* m_prevViewAction = nullptr; // view history (CanvasView), not the drawing's undo
+    QAction* m_nextViewAction = nullptr;
+    QAction* m_ungroupAction = nullptr;
+    std::optional<QPointF> m_pasteHint; // scene position of a right click (paste there)
+    QStringList m_selectWhenCreated;    // pasted objects: select them once they exist
     QAction* m_boldAction = nullptr;
     QAction* m_italicAction = nullptr;
     QAction* m_underlineAction = nullptr;

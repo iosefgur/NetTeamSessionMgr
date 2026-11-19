@@ -19,8 +19,14 @@
 #include "undo/GraphCommands.h"
 #include "undo/UndoCoordinator.h"
 #include "ui/MainWindow.h"
+#include "ui/CanvasView.h"
+#include "model/Clipboard.h"
 
 #include <QJsonArray>
+#include <QApplication>
+#include <QRandomGenerator>
+#include <QMimeData>
+#include <QClipboard>
 #include <QUndoStack>
 #include <QUuid>
 #include <QElapsedTimer>
@@ -627,6 +633,165 @@ private slots:
         QTRY_VERIFY(!ha.busy());
         ha.undo(); // leave the shared database clean
         QTRY_VERIFY_WITH_TIMEOUT(rb.rule(r.id) == nullptr, 5000);
+    }
+    // Copy / Paste / Duplicate / Cut, Group / Ungroup and a multi-shape mouse drag in
+    // the real window; B checks what the server stored. Every step is one undo step.
+    void clipboardGroupsAndMultiDrag()
+    {
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_W_") + uid().left(6);
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        Client b(QStringLiteral("E2E_WB_") + uid().left(6));
+        Client maker(QStringLiteral("E2E_WM_") + uid().left(6));
+
+        // Three shapes far away from anything else, two of them connected.
+        const QString n1 = uid(), n2 = uid(), n3 = uid(), e1 = uid();
+        const int X = 20000 + QRandomGenerator::global()->bounded(1000) * 20;
+        QCOMPARE(maker.submit(new CreateObjectsCommand(&maker.scene,
+                                                       {nodeRec(n1, X, 0), nodeRec(n2, X + 200, 0),
+                                                        nodeRec(n3, X + 400, 0), edgeRec(e1, n1, n2)},
+                                                       "Add")),
+                 QString());
+
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.connectTo(server, user, login.token);
+        VisioScene* scene = w.scene();
+        struct WindowView { // for AGREE(): what the window shows
+            VisioScene* s;
+            QJsonObject props(const QString& id) const { return s->currentProperties(id); }
+        } a{scene};
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(n3) != nullptr, 10000);
+        auto* coord = w.findChild<UndoCoordinator*>();
+        auto* stack = w.findChild<QUndoStack*>();
+        QVERIFY(coord && stack);
+        auto waitIdle = [&] { QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy(), 15000); QTest::qWait(100); };
+        auto undo = [&] { coord->requestUndo(); waitIdle(); };
+        auto redo = [&] { coord->requestRedo(); waitIdle(); };
+        auto select = [&](const QStringList& ids) {
+            scene->clearSelection();
+            for (const QString& id : ids) {
+                if (VisioNodeItem* n = scene->node(id))
+                    n->setSelected(true);
+                else if (VisioEdgeItem* e = scene->edge(id))
+                    e->setSelected(true);
+            }
+            QTest::qWait(20); // group selection runs once per event-loop pass
+        };
+        auto nodesAt = [](VisioScene& s, qreal x0, qreal x1) {
+            int count = 0;
+            for (const VisioNodeItem* n : s.allNodes()) {
+                const qreal x = n->properties().value("x").toDouble();
+                if (x >= x0 && x <= x1)
+                    ++count;
+            }
+            return count;
+        };
+
+        // ---- Copy n1 + n2 (+ their connector) and paste: B sees 2 new shapes + 1 connector.
+        const int nodesBefore = int(b.scene.allNodes().size());
+        const int edgesBefore = int(b.scene.allEdges().size());
+        select({n1, n2});
+        w.copySelection();
+        QVERIFY(QApplication::clipboard()->mimeData()->hasFormat(kClipMime));
+        const int depth0 = stack->count();
+        w.pasteClipboard();
+        waitIdle();
+        QCOMPARE(stack->count(), depth0 + 1);
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size()), nodesBefore + 2, 5000);
+        QCOMPARE(int(b.scene.allEdges().size()), edgesBefore + 1);
+        // The pasted objects are selected (the originals are not).
+        QTRY_COMPARE(scene->selectedNodes().size(), 2);
+        QVERIFY(!scene->node(n1)->isSelected());
+        QCOMPARE(scene->selectedEdges().size(), 1);
+        undo(); // removes the pasted copies everywhere
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size()), nodesBefore, 5000);
+        QCOMPARE(int(b.scene.allEdges().size()), edgesBefore);
+        redo();
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size()), nodesBefore + 2, 5000);
+        undo();
+
+        // ---- Duplicate n3: one grid square down-right, no clipboard involved.
+        select({n3});
+        w.duplicateSelection();
+        waitIdle();
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size()), nodesBefore + 1, 5000);
+        QCOMPARE(nodesAt(b.scene, X + 420, X + 420), 1); // x + 20
+        undo();
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size()), nodesBefore, 5000);
+
+        // ---- Group n1, n2, n3: B sees the same group id on all of them.
+        select({n1, n2, n3});
+        w.groupSelection();
+        waitIdle();
+        QTRY_VERIFY_WITH_TIMEOUT(!clip::outermostGroup(b.props(n3)).isEmpty(), 5000);
+        const QString g = clip::outermostGroup(b.props(n1));
+        QCOMPARE(clip::outermostGroup(b.props(n2)), g);
+        QCOMPARE(clip::outermostGroup(b.props(n3)), g);
+        // Selecting one member selects the group.
+        select({n2});
+        QTRY_COMPARE(scene->selectedNodes().size(), 3);
+
+        // ---- Drag n1 with the mouse: the whole group moves; one undo step puts it back.
+        auto* view = w.findChild<CanvasView*>();
+        QVERIFY(view);
+        view->zoomToRect(QRectF(X - 100, -200, 900, 500));
+        QTest::qWait(100);
+        scene->clearSelection();
+        QTest::qWait(20);
+        auto* vp = view->viewport();
+        auto send = [&](QEvent::Type type, const QPointF& scenePos, Qt::MouseButtons buttons) {
+            const QPoint pos = view->mapFromScene(scenePos);
+            QMouseEvent ev(type, QPointF(pos), QPointF(vp->mapToGlobal(pos)), Qt::LeftButton, buttons, Qt::NoModifier);
+            QApplication::sendEvent(vp, &ev);
+        };
+        const QPointF grab = scene->node(n1)->bodySceneRect().center();
+        send(QEvent::MouseButtonPress, grab, Qt::LeftButton);
+        QTest::qWait(400); // LOCK_ACK for the whole group
+        for (int i = 1; i <= 5; ++i) {
+            send(QEvent::MouseMove, grab + QPointF(i * 20, i * 40), Qt::LeftButton);
+            QTest::qWait(60);
+        }
+        send(QEvent::MouseButtonRelease, grab + QPointF(100, 200), Qt::NoButton);
+        waitIdle();
+        AGREE(n1, "x", X + 100);
+        AGREE(n1, "y", 200);
+        AGREE(n2, "x", X + 300); // followers keep their offsets
+        AGREE(n3, "x", X + 500);
+        AGREE(n3, "y", 200);
+        QVERIFY2(stack->text(stack->index() - 1).startsWith("Move 3"), qPrintable(stack->text(stack->index() - 1)));
+        undo(); // one step: all three back
+        AGREE(n1, "x", X);
+        AGREE(n2, "x", X + 200);
+        AGREE(n3, "y", 0);
+        redo();
+        AGREE(n3, "x", X + 500);
+        undo();
+
+        // ---- Ungroup, then undo the ungroup (group back), then undo the group.
+        select({n1, n2, n3});
+        w.ungroupSelection();
+        waitIdle();
+        QTRY_VERIFY_WITH_TIMEOUT(clip::outermostGroup(b.props(n1)).isEmpty(), 5000);
+        undo();
+        QTRY_COMPARE_WITH_TIMEOUT(clip::outermostGroup(b.props(n1)), g, 5000);
+        undo(); // the Group step
+        QTRY_VERIFY_WITH_TIMEOUT(clip::outermostGroup(b.props(n2)).isEmpty(), 5000);
+
+        // ---- Cut n3: copied and deleted in one step; paste brings a copy back.
+        select({n3});
+        w.cutSelection();
+        waitIdle();
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n3) == nullptr, 5000);
+        w.pasteClipboard();
+        waitIdle();
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size()), nodesBefore, 5000); // n3 gone, copy added
+        undo(); // paste
+        undo(); // cut
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n3) != nullptr, 5000);
     }
 };
 

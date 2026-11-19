@@ -211,6 +211,33 @@ void paintIcon(QPainter& p, const QString& n)
             p.setPen(QPen(kInk, 1.2));
             p.drawLine(QPointF(12, 7.5 + i * 5), QPointF(18, 7.5 + i * 5));
         }
+    } else if (n == QLatin1String("group") || n == QLatin1String("ungroup")) {
+        const bool group = n == QLatin1String("group");
+        box(p, group ? QRectF(5, 6, 7, 6) : QRectF(3, 4, 7, 6));
+        box(p, group ? QRectF(11, 12, 8, 6) : QRectF(14, 14, 7, 6));
+        p.setPen(QPen(kBlue, 1.0, Qt::DashLine));
+        if (group) {
+            p.drawRect(QRectF(2.5, 3.5, 19, 17));
+        } else {
+            p.drawRect(QRectF(1.5, 2.5, 10, 9));
+            p.drawRect(QRectF(12.5, 12.5, 10, 9));
+        }
+    } else if (n == QLatin1String("view_back") || n == QLatin1String("view_forward")) {
+        // a small window frame with an arrow pointing back / forward
+        const bool back = n == QLatin1String("view_back");
+        p.setPen(QPen(kInk, 1.2));
+        p.setBrush(QColor(0xBF, 0xDB, 0xFE));
+        p.drawRect(QRectF(back ? 10.5 : 2.5, 4.5, 11, 9));
+        p.setPen(QPen(kBlue, 2.2, Qt::SolidLine, Qt::RoundCap));
+        const qreal y = 17.5;
+        p.drawLine(QPointF(back ? 18 : 6, y), QPointF(back ? 5 : 19, y));
+        arrowHead(p, QPointF(back ? 3 : 21, y), QPointF(back ? -1 : 1, 0), 4.5);
+    } else if (n == QLatin1String("select_all")) {
+        p.setPen(QPen(kBlue, 1.0, Qt::DashLine));
+        p.drawRect(QRectF(2.5, 2.5, 19, 19));
+        box(p, QRectF(5, 5, 6, 5));
+        box(p, QRectF(13, 13, 6, 5));
+        box(p, QRectF(13, 5, 6, 5));
     } else if (n == QLatin1String("bulk_edit")) {
         p.setPen(QPen(kInk, 1.2));
         for (int i = 2; i >= 0; --i) {

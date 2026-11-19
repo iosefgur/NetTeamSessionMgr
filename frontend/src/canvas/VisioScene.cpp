@@ -4,6 +4,7 @@
 #include "canvas/VisioEdgeItem.h"
 #include "canvas/VisioNodeItem.h"
 #include "core/OrthoRouter.h"
+#include "model/Clipboard.h"
 #include "net/SyncClient.h"
 
 #include <QDebug>
@@ -15,6 +16,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <memory>
 #include <utility>
 
 namespace visio {
@@ -33,6 +35,15 @@ VisioScene::VisioScene(SyncClient* sync, QObject* parent)
     m_rerouteTimer->setSingleShot(true);
     m_rerouteTimer->setInterval(60);
     connect(m_rerouteTimer, &QTimer::timeout, this, &VisioScene::rerouteDirty);
+    // Group selection: once per event-loop pass (selecting N items emits N signals).
+    m_groupSelTimer = new QTimer(this);
+    m_groupSelTimer->setSingleShot(true);
+    m_groupSelTimer->setInterval(0);
+    connect(m_groupSelTimer, &QTimer::timeout, this, &VisioScene::applyGroupSelection);
+    connect(this, &QGraphicsScene::selectionChanged, this, [this] {
+        if (!m_applyingGroupSel)
+            m_groupSelTimer->start();
+    });
 
     if (m_sync) {
         connect(m_sync, &SyncClient::initGraph, this, &VisioScene::loadSnapshot);
@@ -563,10 +574,39 @@ void VisioScene::heartbeatLocks()
 // Drag protocol
 // ---------------------------------------------------------------------------
 
-void VisioScene::requestDragLock(VisioNodeItem* n)
+QStringList VisioScene::dragFollowers(const VisioNodeItem* leader) const
+{
+    QStringList ids;
+    for (const VisioNodeItem* n : selectedNodes())
+        ids.append(n->id());
+    if (!ids.contains(leader->id()))
+        ids.append(leader->id());
+    ids = clip::withGroupMembers(this, ids);
+    QSet<const VisioNodeItem*> moving;
+    for (const QString& id : std::as_const(ids))
+        if (const VisioNodeItem* n = node(id); n && n->isVisible())
+            moving.insert(n);
+    auto ancestorMoving = [&moving](const VisioNodeItem* n) {
+        for (const QGraphicsItem* p = n->parentItem(); p; p = p->parentItem())
+            if (p->type() == VisioNodeItem::Type && moving.contains(static_cast<const VisioNodeItem*>(p)))
+                return true;
+        return false;
+    };
+    if (ancestorMoving(leader))
+        return {}; // dragging a shape inside a selected container: just that shape
+    QStringList out;
+    for (const VisioNodeItem* n : std::as_const(moving))
+        if (n != leader && !ancestorMoving(n)) // contents move with their container
+            out.append(n->id());
+    return SyncClient::sortedUnique(out);
+}
+
+void VisioScene::requestDragLock(VisioNodeItem* n, const QStringList& followers)
 {
     const QString id = n->id();
-    m_sync->lock(QStringList{id}, this, [this, id](const SyncClient::LockResult& r) {
+    // One LOCK for the whole moving set (sorted ids, CLAUDE.md rule 1).
+    m_sync->lock(SyncClient::sortedUnique(QStringList{id} + followers), this,
+                 [this, id, followers](const SyncClient::LockResult& r) {
         VisioNodeItem* target = node(id);
         if (!r.success) {
             if (target)
@@ -578,7 +618,7 @@ void VisioScene::requestDragLock(VisioNodeItem* n)
             return;
         }
         markLocalLocks(r.ids); // full closure incl. container descendants
-        if (!target || !target->acceptDragLock(r.ids)) {
+        if (!target || !target->acceptDragLock(r.ids, followers)) {
             unlockObjects(r.ids); // mouse was released before LOCK_ACK arrived
             return;
         }
@@ -593,7 +633,8 @@ void VisioScene::sendLiveGeometry(VisioNodeItem* n)
     m_sync->update(n->id(), n->geometryProperties(), std::nullopt);
 }
 
-void VisioScene::commitNodeDrag(VisioNodeItem* n, const QPointF& fromPos, bool moved, const QStringList& lockIds)
+void VisioScene::commitNodeDrag(VisioNodeItem* n, const QPointF& fromPos, bool moved, const QStringList& lockIds,
+                                const QVector<QPair<QString, QPointF>>& followers)
 {
     const QString id = n->id();
     const QPointF to = n->pos();
@@ -601,7 +642,45 @@ void VisioScene::commitNodeDrag(VisioNodeItem* n, const QPointF& fromPos, bool m
     if (m_dragLocks.isEmpty())
         m_heartbeat->stop();
 
-    if (moved && to != fromPos) {
+    if (moved && !followers.isEmpty()) {
+        // Several shapes: one final UPDATE each; the confirmed ones become one undo step.
+        QVector<NodeMove> moves{{id, fromPos, to, 0}};
+        for (const auto& f : followers)
+            if (const VisioNodeItem* fn = node(f.first); fn && fn->pos() != f.second)
+                moves.append({f.first, f.second, fn->pos(), 0});
+        struct Pending {
+            QVector<NodeMove> confirmed;
+            int left = 0;
+            int rejected = 0;
+        };
+        auto state = std::make_shared<Pending>();
+        state->left = int(moves.size());
+        for (const NodeMove& m : std::as_const(moves)) {
+            const VisioNodeItem* mn = node(m.id);
+            if (!mn) {
+                --state->left;
+                continue;
+            }
+            m_sync->update(m.id, mn->geometryProperties(), std::nullopt, this,
+                           [this, m, state](const SyncClient::OpResult& r) {
+                               if (r.success) {
+                                   NodeMove done = m;
+                                   done.version = r.version;
+                                   state->confirmed.append(done);
+                               } else {
+                                   ++state->rejected;
+                                   if (VisioNodeItem* target = node(m.id))
+                                       target->applyProperties(target->confirmedProperties());
+                               }
+                               if (--state->left > 0)
+                                   return;
+                               if (state->rejected)
+                                   showStatus(tr("%n shape(s) could not be moved", nullptr, state->rejected), 6000);
+                               if (!state->confirmed.isEmpty())
+                                   emit movesCommitted(state->confirmed);
+                           });
+        }
+    } else if (moved && to != fromPos) {
         // Final UPDATE (always sent, regardless of the throttle).
         m_sync->update(id, n->geometryProperties(), std::nullopt, this,
                        [this, id, fromPos, to](const SyncClient::OpResult& r) {
@@ -617,6 +696,95 @@ void VisioScene::commitNodeDrag(VisioNodeItem* n, const QPointF& fromPos, bool m
     unlockObjects(lockIds); // server processes UPDATE before UNLOCK (in-order per socket)
     if (!m_dirtyAreas.isEmpty())
         m_rerouteTimer->start();
+}
+
+void VisioScene::applyGroupSelection()
+{
+    QSet<QString> now;
+    for (const QGraphicsItem* it : selectedItems()) {
+        if (it->type() == VisioNodeItem::Type)
+            now.insert(static_cast<const VisioNodeItem*>(it)->id());
+        else if (it->type() == VisioEdgeItem::Type)
+            now.insert(static_cast<const VisioEdgeItem*>(it)->id());
+    }
+    // Groups whose selection changed in this pass.
+    QSet<QString> touched;
+    auto note = [this, &touched](const QString& id) {
+        if (const QString g = clip::outermostGroup(currentProperties(id)); !g.isEmpty())
+            touched.insert(g);
+    };
+    for (const QString& id : std::as_const(now))
+        if (!m_prevSelection.contains(id))
+            note(id);
+    QSet<QString> removed;
+    for (const QString& id : std::as_const(m_prevSelection))
+        if (!now.contains(id)) {
+            removed.insert(id);
+            note(id);
+        }
+    QHash<QString, QStringList> members;
+    if (!touched.isEmpty()) {
+        members = clip::groupMembers(this);
+        m_applyingGroupSel = true;
+        for (const QString& g : std::as_const(touched)) {
+            const QStringList ids = members.value(g);
+            int selectedNow = 0, removedNow = 0;
+            for (const QString& id : ids) {
+                selectedNow += now.contains(id);
+                removedNow += removed.contains(id);
+            }
+            // Ctrl+click on a member of a selected group deselects the group; a plain
+            // click (Qt keeps only the clicked item) or a new selection selects all of it.
+            const bool select = selectedNow > 0 && !(removedNow > 0 && removedNow < selectedNow);
+            for (const QString& id : ids) {
+                QGraphicsItem* item = node(id);
+                if (!item)
+                    item = edge(id);
+                if (item && item->isVisible() && item->isSelected() != select)
+                    item->setSelected(select);
+            }
+        }
+        m_applyingGroupSel = false;
+        now.clear();
+        for (const QGraphicsItem* it : selectedItems()) {
+            if (it->type() == VisioNodeItem::Type)
+                now.insert(static_cast<const VisioNodeItem*>(it)->id());
+            else if (it->type() == VisioEdgeItem::Type)
+                now.insert(static_cast<const VisioEdgeItem*>(it)->id());
+        }
+    }
+    m_prevSelection = now;
+    // Frames of the selected groups (drawn in drawForeground).
+    QSet<QString> groups;
+    for (const QString& id : std::as_const(now))
+        if (const QString g = clip::outermostGroup(currentProperties(id)); !g.isEmpty())
+            groups.insert(g);
+    QHash<QString, QStringList> frames;
+    if (!groups.isEmpty()) {
+        if (members.isEmpty())
+            members = clip::groupMembers(this);
+        for (const QString& g : std::as_const(groups))
+            frames.insert(g, members.value(g));
+    }
+    if (frames != m_selectedGroups || !frames.isEmpty()) {
+        m_selectedGroups = frames;
+        repaintViews();
+    }
+}
+
+QRectF VisioScene::groupFrame(const QString& groupId) const
+{
+    QRectF r;
+    for (const QString& id : m_selectedGroups.value(groupId)) {
+        QRectF b;
+        if (const VisioNodeItem* n = node(id); n && n->isVisible())
+            b = n->bodySceneRect();
+        else if (const VisioEdgeItem* e = edge(id); e && e->isVisible())
+            b = e->route().boundingRect();
+        if (!b.isNull())
+            r = r.isNull() ? b : r.united(b);
+    }
+    return r;
 }
 
 bool VisioScene::hasActiveInteraction() const
@@ -660,7 +828,7 @@ QRectF VisioScene::visibleSceneRect() const
     return view->mapToScene(view->viewport()->rect()).boundingRect();
 }
 
-std::vector<core::Rect> VisioScene::guideCandidates(const VisioNodeItem* moving) const
+std::vector<core::Rect> VisioScene::guideCandidates(const VisioNodeItem* moving, const QSet<QString>& exclude) const
 {
     std::vector<core::Rect> out;
     if (!m_smartGuides)
@@ -670,7 +838,7 @@ std::vector<core::Rect> VisioScene::guideCandidates(const VisioNodeItem* moving)
         if (it->type() != VisioNodeItem::Type || it == moving || !it->isVisible())
             continue;
         const auto* n = static_cast<const VisioNodeItem*>(it);
-        if (moving->isAncestorOf(n) || n->isAncestorOf(moving))
+        if (moving->isAncestorOf(n) || n->isAncestorOf(moving) || exclude.contains(n->id()))
             continue;
         out.push_back(toCore(n->bodySceneRect()));
     }
@@ -1192,6 +1360,22 @@ void VisioScene::drawForeground(QPainter* painter, const QRectF& rect)
                 painter->setPen(halo);
                 painter->drawPath(e->mapToScene(e->path()));
             }
+        }
+        painter->restore();
+    }
+
+    if (!m_selectedGroups.isEmpty()) {
+        // Selected groups: a dashed frame around all of their members.
+        painter->save();
+        QPen pen(QColor(0x25, 0x63, 0xEB), 1.2, Qt::DashLine);
+        pen.setCosmetic(true);
+        painter->setPen(pen);
+        painter->setBrush(Qt::NoBrush);
+        const qreal pad = 6.0 / viewScale();
+        for (auto it = m_selectedGroups.constBegin(); it != m_selectedGroups.constEnd(); ++it) {
+            const QRectF frame = groupFrame(it.key()).adjusted(-pad, -pad, pad, pad);
+            if (!frame.isNull() && frame.intersects(rect))
+                painter->drawRect(frame);
         }
         painter->restore();
     }

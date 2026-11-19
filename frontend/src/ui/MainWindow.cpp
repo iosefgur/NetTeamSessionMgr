@@ -10,6 +10,7 @@
 #include "net/SyncClient.h"
 #include "ui/CanvasView.h"
 #include "canvas/TextStyle.h"
+#include "model/Clipboard.h"
 #include "model/LibraryHistory.h"
 #include "model/NodeDefaults.h"
 #include "model/ObjectSearch.h"
@@ -40,6 +41,10 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
+#include <QCursor>
+#include <QJsonDocument>
+#include <QMimeData>
 #include <QActionGroup>
 #include <QColorDialog>
 #include <QComboBox>
@@ -58,6 +63,8 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
+#include <QScopeGuard>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QSlider>
@@ -70,8 +77,10 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <tuple>
+#include <utility>
 
 namespace visio {
 
@@ -180,7 +189,7 @@ MainWindow::MainWindow(QWidget* parent)
         else if (const VisioEdgeItem* e = m_scene->edge(id))
             r = e->sceneBoundingRect();
         if (!r.isNull())
-            m_view->zoomToRect(r, std::max(r.width(), r.height()) * 1.5 + 120);
+            m_view->zoomToRect(r, std::max(r.width(), r.height()) * 1.5 + 120, tr("Zoom to Problem"));
     });
     connect(m_problems, &ProblemsPane::bulkEditRequested, this, [this] {
         QStringList ids = m_problems->selectedObjectIds();
@@ -222,6 +231,20 @@ MainWindow::MainWindow(QWidget* parent)
 
     connect(m_scene, &VisioScene::statusMessage, this, &MainWindow::showStatus);
     connect(m_scene, &VisioScene::moveCommitted, this, &MainWindow::onMoveCommitted);
+    connect(m_scene, &VisioScene::movesCommitted, this, [this](const QVector<NodeMove>& moves) {
+        m_coordinator->submit(std::make_unique<MoveNodesCommand>(m_scene, moves));
+    });
+    connect(m_scene, &VisioScene::objectsChanged, this, [this] {
+        if (m_selectWhenCreated.isEmpty())
+            return;
+        for (const QString& id : std::as_const(m_selectWhenCreated))
+            if (!m_scene->containsObject(id))
+                return;
+        const QStringList ids = std::exchange(m_selectWhenCreated, {});
+        selectObjects(ids, false);
+    });
+    // Group / ungroup / their undo change the "groups" property: refresh the frames.
+    connect(m_undoStack, &QUndoStack::indexChanged, m_scene, &VisioScene::applyGroupSelection);
     connect(m_scene, &VisioScene::connectionRequested, this, &MainWindow::onConnectionRequested);
     connect(m_scene, &VisioScene::graphReset, m_coordinator, &UndoCoordinator::reset);
     // Start of a session: show the whole diagram (Fit to Window). Reconnects after a
@@ -230,7 +253,13 @@ MainWindow::MainWindow(QWidget* parent)
         if (!m_fitOnLoad)
             return;
         m_fitOnLoad = false;
-        QTimer::singleShot(0, m_view, &CanvasView::zoomToFit); // after the view has laid out the new items
+        // Right away, before control returns to the event loop: the snapshot was loaded
+        // synchronously, so the first paint already shows the fitted view (a deferred
+        // fit painted the diagram at the old view first and then jumped: flicker).
+        if (m_view->viewport()->width() > 1 && m_view->viewport()->height() > 1)
+            m_view->zoomToFit();
+        else // window not laid out yet: fit once it is
+            QTimer::singleShot(0, m_view, &CanvasView::zoomToFit);
     });
     // Selecting N items emits selectionChanged N times; updating the ribbon each
     // time scans the whole selection (O(N^2): minutes for a Find hit list of
@@ -403,9 +432,39 @@ void MainWindow::buildActions()
     QAction* findAct = makeAction(QStringLiteral("find"), tr("Find"), tr("Find shapes and connectors (Ctrl+F)"));
     findAct->setShortcut(QKeySequence::Find);
     connect(findAct, &QAction::triggered, this, &MainWindow::showFind);
+    // Clipboard: the keys act on the drawing while the canvas has the focus (the
+    // Shapes pane has its own Copy / Paste, and text fields keep theirs).
+    auto canvasKey = [this](QAction* a, const QKeySequence& key) {
+        removeAction(a);
+        a->setShortcut(key);
+        a->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+        m_view->addAction(a);
+    };
+    m_pasteAction = makeAction(QStringLiteral("paste"), tr("Paste"), tr("Paste shapes (Ctrl+V)"));
+    canvasKey(m_pasteAction, QKeySequence::Paste);
+    connect(m_pasteAction, &QAction::triggered, this, &MainWindow::pasteClipboard);
+    m_cutAction = makeAction(QStringLiteral("cut"), tr("Cut"), tr("Cut (Ctrl+X)"));
+    canvasKey(m_cutAction, QKeySequence::Cut);
+    connect(m_cutAction, &QAction::triggered, this, &MainWindow::cutSelection);
+    m_copyAction = makeAction(QStringLiteral("copy"), tr("Copy"), tr("Copy (Ctrl+C)"));
+    canvasKey(m_copyAction, QKeySequence::Copy);
+    connect(m_copyAction, &QAction::triggered, this, &MainWindow::copySelection);
+    m_duplicateAction = makeAction(QStringLiteral("duplicate"), tr("Duplicate"), tr("Duplicate (Ctrl+D)"));
+    canvasKey(m_duplicateAction, QKeySequence(Qt::CTRL | Qt::Key_D));
+    connect(m_duplicateAction, &QAction::triggered, this, &MainWindow::duplicateSelection);
+    m_selectAllAction = makeAction(QStringLiteral("select_all"), tr("Select All"), tr("Select All (Ctrl+A)"));
+    canvasKey(m_selectAllAction, QKeySequence::SelectAll);
+    connect(m_selectAllAction, &QAction::triggered, this, &MainWindow::selectAll);
+    m_needsSelection << m_cutAction << m_copyAction << m_duplicateAction;
+    RibbonGroup* clipboard = m_ribbon->addGroup(home, tr("Clipboard"));
+    clipboard->addLargeAction(m_pasteAction);
+    clipboard->addSmallActions({m_cutAction, m_copyAction, m_duplicateAction});
+    connect(QApplication::clipboard(), &QClipboard::dataChanged, this, &MainWindow::updateActions);
+
     RibbonGroup* editing = m_ribbon->addGroup(home, tr("Editing"));
     editing->addLargeAction(findAct);
     editing->addLargeAction(m_deleteAction);
+    editing->addSmallActions({m_selectAllAction});
 
     // Font: family + size on top, B I U / colour / dialog launcher underneath.
     auto toggleFont = [this](QAction* act, const char* key, const QString& on, const QString& off) {
@@ -611,18 +670,34 @@ void MainWindow::buildActions()
     QToolButton* positionBtn =
         arrange->addLargeMenu(visioIcon(QStringLiteral("distribute_h")), tr("Position"), positionMenu);
     arrange->addSmallActions({front, back});
+    m_groupAction = makeAction(QStringLiteral("group"), tr("Group"), tr("Group (Ctrl+G): move and select as one"));
+    m_groupAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_G));
+    connect(m_groupAction, &QAction::triggered, this, &MainWindow::groupSelection);
+    m_ungroupAction = makeAction(QStringLiteral("ungroup"), tr("Ungroup"), tr("Ungroup (Ctrl+Shift+U)"));
+    m_ungroupAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_U));
+    connect(m_ungroupAction, &QAction::triggered, this, &MainWindow::ungroupSelection);
+    arrange->addSmallActions({m_groupAction, m_ungroupAction});
     m_needsSelectionWidgets << alignBtn << positionBtn;
 
     // ================= View =================
     const int view = m_ribbon->addTab(tr("View"));
     QAction* zoomIn = makeAction(QStringLiteral("zoom_in"), tr("Zoom In"));
     zoomIn->setShortcut(QKeySequence::ZoomIn);
-    connect(zoomIn, &QAction::triggered, this, [this] { m_view->zoomBy(1.2); });
+    connect(zoomIn, &QAction::triggered, this, [this] {
+        m_view->zoomBy(1.2);
+        m_view->markView(tr("Zoom In"));
+    });
     QAction* zoomOut = makeAction(QStringLiteral("zoom_out"), tr("Zoom Out"));
     zoomOut->setShortcut(QKeySequence::ZoomOut);
-    connect(zoomOut, &QAction::triggered, this, [this] { m_view->zoomBy(1 / 1.2); });
+    connect(zoomOut, &QAction::triggered, this, [this] {
+        m_view->zoomBy(1 / 1.2);
+        m_view->markView(tr("Zoom Out"));
+    });
     QAction* zoom100 = makeAction(QStringLiteral("zoom_100"), tr("100%"));
-    connect(zoom100, &QAction::triggered, this, [this] { m_view->setZoom(1.0); });
+    connect(zoom100, &QAction::triggered, this, [this] {
+        m_view->setZoom(1.0);
+        m_view->markView(tr("100%"));
+    });
     QAction* fit = makeAction(QStringLiteral("zoom_fit"), tr("Fit to Window"), tr("Fit to Window (Ctrl+Shift+W)"));
     fit->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_W));
     connect(fit, &QAction::triggered, m_view, &CanvasView::zoomToFit);
@@ -640,14 +715,41 @@ void MainWindow::buildActions()
         for (QGraphicsItem* it : m_scene->selectedItems())
             bounds |= it->sceneBoundingRect();
         if (!bounds.isNull())
-            m_view->zoomToRect(bounds, 40.0);
+            m_view->zoomToRect(bounds, 40.0, tr("Zoom to Selection"));
     });
     m_needsSelection << zoomSel;
+    // Previous / Next View: the view history (not the drawing's Undo / Redo).
+    QAction* prevView = makeAction(QStringLiteral("view_back"), tr("Previous View"));
+    prevView->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Left));
+    connect(prevView, &QAction::triggered, m_view, &CanvasView::goBack);
+    QAction* nextView = makeAction(QStringLiteral("view_forward"), tr("Next View"));
+    nextView->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Right));
+    connect(nextView, &QAction::triggered, m_view, &CanvasView::goForward);
+    m_prevViewAction = prevView;
+    m_nextViewAction = nextView;
+    auto updateViewActions = [this] {
+        const bool back = m_view->canGoBack(), forward = m_view->canGoForward();
+        m_prevViewAction->setEnabled(back);
+        m_nextViewAction->setEnabled(forward);
+        m_prevViewAction->setToolTip(back ? tr("Previous View (Alt+Left): %1").arg(m_view->backText())
+                                          : tr("Previous View (Alt+Left)"));
+        m_nextViewAction->setToolTip(forward ? tr("Next View (Alt+Right): %1").arg(m_view->forwardText())
+                                             : tr("Next View (Alt+Right)"));
+    };
+    connect(m_view, &CanvasView::viewHistoryChanged, this, updateViewActions);
+    // A wheel zoom / pan in progress can already be stepped back from.
+    connect(m_view, &CanvasView::zoomChanged, this, updateViewActions);
+    connect(m_view->horizontalScrollBar(), &QScrollBar::valueChanged, this, updateViewActions);
+    connect(m_view->verticalScrollBar(), &QScrollBar::valueChanged, this, updateViewActions);
+    updateViewActions();
     RibbonGroup* zoomGroup = m_ribbon->addGroup(view, tr("Zoom"));
     zoomGroup->addLargeAction(fit);
     zoomGroup->addLargeAction(zoomArea);
     zoomGroup->addLargeAction(zoomSel);
     zoomGroup->addSmallActions({zoomIn, zoomOut, zoom100});
+    RibbonGroup* navGroup = m_ribbon->addGroup(view, tr("Navigate"));
+    navGroup->addLargeAction(prevView);
+    navGroup->addLargeAction(nextView);
 
     QAction* grid = makeAction(QStringLiteral("grid"), tr("Grid"));
     grid->setCheckable(true);
@@ -769,6 +871,7 @@ void MainWindow::clearSessionView()
     m_palette->history()->clear();
     m_rules->setFromJson({});
     m_ruleHistory->stack()->clear();
+    m_view->clearViewHistory(); // the next session starts with its own views
 }
 
 // ---------------------------------------------------------------------------
@@ -926,6 +1029,7 @@ bool MainWindow::importFile(const QString& path)
         if (t.width() > 0 && t.height() > 0)
             m_view->setZoom(std::min({1.0, port.width() / t.width(), port.height() / t.height()}));
         m_view->centerOn(placed.center());
+        m_view->markView(tr("Imported Shapes"));
     });
     m_coordinator->submit(std::make_unique<CreateObjectsCommand>(m_scene, imported.records,
                                                                  tr("Import %1").arg(info.fileName())));
@@ -1072,6 +1176,19 @@ void MainWindow::updateActions()
         a->setEnabled(targets >= 3);
     if (m_connectShapesAction)
         m_connectShapesAction->setEnabled(nodes.size() == 2 && m_sync->isConnected());
+    if (m_pasteAction) {
+        const QMimeData* mime = QApplication::clipboard()->mimeData();
+        m_pasteAction->setEnabled(mime && mime->hasFormat(kClipMime));
+        m_selectAllAction->setEnabled(!m_scene->allNodes().isEmpty());
+        m_groupAction->setEnabled(nodes.size() + m_scene->selectedEdges().size() >= 2);
+        bool grouped = false;
+        for (const VisioNodeItem* n : nodes)
+            if (!clip::outermostGroup(n->properties()).isEmpty()) {
+                grouped = true;
+                break;
+            }
+        m_ungroupAction->setEnabled(grouped);
+    }
     syncFontControls();
 }
 
@@ -1633,6 +1750,18 @@ void MainWindow::deleteSelection()
 
 void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
 {
+    m_pasteHint = m_view->mapToScene(m_view->viewport()->mapFromGlobal(globalPos));
+    const auto clearHint = qScopeGuard([this] { m_pasteHint.reset(); });
+    if (objectId.isEmpty()) { // empty canvas
+        QMenu menu(this);
+        menu.addAction(m_pasteAction);
+        menu.addAction(m_selectAllAction);
+        menu.addSeparator();
+        menu.addAction(m_prevViewAction);
+        menu.addAction(m_nextViewAction);
+        menu.exec(globalPos);
+        return;
+    }
     QMenu menu(this);
     QAction* renameAct = nullptr;
     QAction* connectToAct = nullptr;
@@ -1736,6 +1865,18 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
         return;
     }
     menu.addSeparator();
+    menu.addAction(m_cutAction);
+    menu.addAction(m_copyAction);
+    menu.addAction(m_pasteAction);
+    menu.addAction(m_duplicateAction);
+    if (m_groupAction->isEnabled() || m_ungroupAction->isEnabled()) {
+        menu.addSeparator();
+        if (m_groupAction->isEnabled())
+            menu.addAction(m_groupAction);
+        if (m_ungroupAction->isEnabled())
+            menu.addAction(m_ungroupAction);
+    }
+    menu.addSeparator();
     QAction* deleteAct = menu.addAction(tr("Delete"));
 
     QAction* chosen = menu.exec(globalPos); // nested loop: re-resolve ids afterwards
@@ -1771,6 +1912,157 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
         if (cmd->isValid())
             m_coordinator->submit(std::move(cmd));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard & groups
+// ---------------------------------------------------------------------------
+
+void MainWindow::copySelection()
+{
+    const QJsonObject clipData = clip::capture(m_scene, selectedIds(ApplyTo::Both));
+    if (!clip::isClip(clipData)) {
+        showStatus(tr("Select shapes to copy (connectors are copied with both of their shapes)"), 5000);
+        return;
+    }
+    auto* mime = new QMimeData; // the clipboard takes ownership
+    mime->setData(kClipMime, QJsonDocument(clipData).toJson(QJsonDocument::Compact));
+    QStringList labels;
+    for (const QJsonValue& v : clipData.value(QStringLiteral("objects")).toArray()) {
+        const QJsonObject o = v.toObject();
+        const QString label = o.value(QStringLiteral("properties")).toObject().value(QStringLiteral("label")).toString();
+        if (o.value(QStringLiteral("object_type")).toString() != kTypeEdge && !label.isEmpty())
+            labels.append(label);
+    }
+    mime->setText(labels.join(QLatin1Char('\n'))); // plain text for other applications
+    QApplication::clipboard()->setMimeData(mime);
+    showStatus(tr("Copied %n object(s)", nullptr, clip::objectCount(clipData)), 3000);
+}
+
+void MainWindow::cutSelection()
+{
+    const QStringList ids = selectedIds(ApplyTo::Both);
+    if (ids.isEmpty())
+        return;
+    copySelection();
+    if (QApplication::clipboard()->mimeData() && QApplication::clipboard()->mimeData()->hasFormat(kClipMime))
+        deleteSelection(); // one undo step; the clipboard keeps the copy
+}
+
+QPointF MainWindow::pasteTarget() const
+{
+    if (m_pasteHint)
+        return *m_pasteHint;
+    const QPoint cursor = m_view->viewport()->mapFromGlobal(QCursor::pos());
+    if (m_view->viewport()->rect().contains(cursor))
+        return m_view->mapToScene(cursor);
+    return m_view->mapToScene(m_view->viewport()->rect().center());
+}
+
+void MainWindow::createPasted(const QVector<ObjectRecord>& records, const QString& text)
+{
+    if (records.isEmpty())
+        return;
+    if (!m_sync->isConnected()) {
+        showStatus(tr("Connect to the server first"), 5000);
+        return;
+    }
+    QStringList ids;
+    for (const ObjectRecord& r : records)
+        ids.append(r.id);
+    m_selectWhenCreated = ids;
+    m_coordinator->submit(std::make_unique<CreateObjectsCommand>(m_scene, records, text));
+}
+
+void MainWindow::pasteClipboard()
+{
+    const QMimeData* mime = QApplication::clipboard()->mimeData();
+    const QJsonObject clipData =
+        mime ? QJsonDocument::fromJson(mime->data(kClipMime)).object() : QJsonObject();
+    if (!clip::isClip(clipData)) {
+        showStatus(tr("The clipboard has no shapes to paste"), 4000);
+        return;
+    }
+    // Centre the copy on the mouse (or the window), on the grid so it stays aligned.
+    const QPointF d = pasteTarget() - clip::bounds(clipData).center();
+    const qreal g = VisioScene::kGridSize;
+    const QPointF offset(std::round(d.x() / g) * g, std::round(d.y() / g) * g);
+    const QVector<ObjectRecord> records = clip::instantiate(clipData, offset);
+    createPasted(records, tr("Paste %n object(s)", nullptr, int(records.size())));
+}
+
+void MainWindow::duplicateSelection()
+{
+    const QJsonObject clipData = clip::capture(m_scene, selectedIds(ApplyTo::Both));
+    if (!clip::isClip(clipData)) {
+        showStatus(tr("Select shapes to duplicate"), 4000);
+        return;
+    }
+    const qreal g = VisioScene::kGridSize;
+    const QVector<ObjectRecord> records = clip::instantiate(clipData, QPointF(g, g));
+    createPasted(records, tr("Duplicate %n object(s)", nullptr, int(records.size())));
+}
+
+void MainWindow::selectAll()
+{
+    QStringList ids;
+    for (const VisioNodeItem* n : m_scene->allNodes())
+        if (n->isVisible())
+            ids.append(n->id());
+    for (const VisioEdgeItem* e : m_scene->allEdges())
+        if (e->isVisible())
+            ids.append(e->id());
+    selectObjects(ids, false);
+}
+
+void MainWindow::groupSelection()
+{
+    const QStringList ids = selectedIds(ApplyTo::Both);
+    if (ids.size() < 2) {
+        showStatus(tr("Select two or more objects to group"), 4000);
+        return;
+    }
+    auto lock = beginEdit(ids, tr("the selection"));
+    if (!lock)
+        return;
+    const QString group = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QVector<MultiPropertyCommand::Change> changes;
+    for (const QString& id : ids) {
+        if (!m_scene->containsObject(id))
+            continue;
+        const QJsonArray before = m_scene->currentProperties(id).value(kGroupsKey).toArray();
+        QJsonArray after = before;
+        after.prepend(group); // the new group is the outermost one
+        changes.append({id, QJsonObject{{kGroupsKey, before}}, QJsonObject{{kGroupsKey, after}}});
+    }
+    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes,
+                                                                 tr("Group %1 Objects").arg(changes.size())),
+                          lock->takeIds());
+}
+
+void MainWindow::ungroupSelection()
+{
+    QStringList ids;
+    for (const QString& id : selectedIds(ApplyTo::Both))
+        if (!clip::outermostGroup(m_scene->currentProperties(id)).isEmpty())
+            ids.append(id);
+    if (ids.isEmpty()) {
+        showStatus(tr("The selection is not grouped"), 4000);
+        return;
+    }
+    auto lock = beginEdit(ids, tr("the selection"));
+    if (!lock)
+        return;
+    QVector<MultiPropertyCommand::Change> changes;
+    for (const QString& id : std::as_const(ids)) {
+        if (!m_scene->containsObject(id))
+            continue;
+        const QJsonArray before = m_scene->currentProperties(id).value(kGroupsKey).toArray();
+        QJsonArray after = before;
+        after.removeFirst(); // inner groups stay
+        changes.append({id, QJsonObject{{kGroupsKey, before}}, QJsonObject{{kGroupsKey, after}}});
+    }
+    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, tr("Ungroup")), lock->takeIds());
 }
 
 void MainWindow::onObjectDoubleClicked(const QString& objectId)

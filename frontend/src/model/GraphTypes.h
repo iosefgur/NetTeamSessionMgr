@@ -5,6 +5,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
+#include <QPointF>
 #include <QString>
 
 namespace visio {
@@ -32,6 +33,14 @@ struct ObjectRecord {
 
     bool isEdge() const { return objectType == kTypeEdge; }
     bool isContainer() const { return objectType == kTypeContainer; }
+};
+
+// One shape moved by a (multi-shape) drag, confirmed by the server at `version`.
+struct NodeMove {
+    QString id;
+    QPointF from;
+    QPointF to;
+    int version = 0;
 };
 
 inline QString jsonString(const QJsonValue& v) { return v.isString() ? v.toString() : QString(); }

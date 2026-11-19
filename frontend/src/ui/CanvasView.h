@@ -6,8 +6,12 @@
 #include <QGraphicsView>
 #include <QJsonObject>
 #include <QPointer>
+#include <QVector>
+
+#include <optional>
 
 class QRubberBand;
+class QTimer;
 
 namespace visio {
 
@@ -24,19 +28,44 @@ public slots:
     void setZoom(qreal factor); // clamped to [kMinZoom, kMaxZoom]; emits zoomChanged
     void zoomBy(qreal factor) { setZoom(zoom() * factor); }
     void zoomToFit();           // all shapes, or 100% on an empty page
-    // Fits a scene rectangle into the window (clamped to the zoom limits).
-    void zoomToRect(const QRectF& sceneRect, qreal margin = 0.0);
+    // Fits a scene rectangle into the window (clamped to the zoom limits); recorded in
+    // the view history as `label` (default "Zoom to Area").
+    void zoomToRect(const QRectF& sceneRect, qreal margin = 0.0, const QString& label = QString());
     // Zoom to Area: the next left-drag draws a rectangle; releasing zooms to it.
     // Esc or a right click cancels. One-shot: the mode ends after one zoom.
     void setZoomAreaMode(bool on);
+    void goBack();    // Previous View (Alt+Left, mouse "back" button)
+    void goForward(); // Next View (Alt+Right, mouse "forward" button)
+public:
     bool zoomAreaMode() const { return m_zoomArea; }
+
+    // ---- view history: Previous / Next View (like a browser's Back / Forward) ----
+    // Zoom commands record their result at once (markView); wheel zoom, panning and
+    // scrolling are recorded when the view has been still for kSettleMs (one entry
+    // per gesture). Local to this window; not part of the drawing's Undo / Redo.
+    struct ViewState {
+        qreal zoom = 1.0;
+        QPointF center; // scene point in the middle of the window
+        QString label;  // what produced it ("Fit to Window", "Pan", ...)
+    };
+    static constexpr int kMaxViews = 50;
+    static constexpr int kSettleMs = 600;
+    void markView(const QString& label); // after a zoom command: record the current view
+    void clearViewHistory();             // new session
+    bool canGoBack() const;
+    bool canGoForward() const;
+    QString backText() const;    // "Fit to Window (12%)" - the view Previous View returns to
+    QString forwardText() const;
+    const QVector<ViewState>& viewHistory() const { return m_history; } // for tests
+    int viewHistoryIndex() const { return m_histIndex; }
 
 signals:
     void zoomChanged(qreal factor);
     void stencilDropped(const QJsonObject& item, const QPointF& scenePos); // StencilItem::toJson() form
-    void contextMenuRequestedFor(const QString& objectId, const QPoint& globalPos);
+    void contextMenuRequestedFor(const QString& objectId, const QPoint& globalPos); // "" = empty canvas
     void objectDoubleClicked(const QString& objectId);
     void zoomAreaModeChanged(bool on);
+    void viewHistoryChanged();
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -61,6 +90,12 @@ private:
     void updatePanRange();
     QString objectIdAt(const QPoint& viewPos) const;
     void endPan();
+    ViewState currentView(const QString& label = QString()) const;
+    static bool sameView(const ViewState& a, const ViewState& b);
+    void onViewChanged();  // scroll / zoom happened (maybe mid-gesture)
+    void settleGesture();  // the gesture ended: record it
+    void pushView(const ViewState& state);
+    void showView(int index);
 
     bool m_zoomArea = false;
     bool m_zoomDragging = false;
@@ -71,6 +106,11 @@ private:
     bool m_suppressMenu = false;   // swallow the context menu that follows a pan
     QPoint m_panStart;
     QPoint m_panLast;
+    QVector<ViewState> m_history;
+    int m_histIndex = -1;
+    std::optional<ViewState> m_settled; // the view as last recorded / shown
+    QTimer* m_settleTimer = nullptr;
+    bool m_navigating = false; // own view changes (Back / Forward, resize): not a gesture
 };
 
 } // namespace visio

@@ -70,6 +70,21 @@ private:
     int m_version; // version produced by this command's most recent application
 };
 
+// Several nodes moved together by one drag (selection / group). Do is already
+// committed by the drag protocol; undo / redo lock all of them (sorted) together.
+class MoveNodesCommand : public GraphCommand {
+public:
+    using Move = NodeMove; // version: produced by the most recent application
+    MoveNodesCommand(VisioScene* scene, QVector<Move> moves);
+    NetPlan plan(NetDirection direction) const override;
+    void recordVersions(NetDirection direction, const QHash<QString, int>& versions) override;
+    void undo() override;
+    void redo() override;
+
+private:
+    QVector<Move> m_moves;
+};
+
 // Generic property delta (rename, collapse, waypoints / reset routing).
 class PropertyCommand : public GraphCommand {
 public:

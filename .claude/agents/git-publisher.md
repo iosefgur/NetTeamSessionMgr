@@ -45,6 +45,7 @@ Keep it short and factual:
 - the branches pushed, with local → remote names, and whether each remote branch is new;
 - the files left uncommitted on purpose (e.g. `notes.txt`, `visio-templates/`), and any file you were unsure about;
 - any problem: a rejected push, possible secrets, or nothing to commit.
+- Present the github link to the latest branch
 
 Never claim a push succeeded unless `git push` output and `git ls-remote` confirm it.
 
@@ -52,3 +53,4 @@ Never claim a push succeeded unless `git push` output and `git ls-remote` confir
 - Commit only because the caller asked; this agent being invoked is that request.
 - Do not run builds or tests unless the caller asks. The caller is responsible for having verified the change.
 - Never modify source files. If something blocks the commit (e.g. merge conflict markers in a staged file), report it and stop.
+

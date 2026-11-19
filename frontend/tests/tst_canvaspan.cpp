@@ -5,6 +5,7 @@
 #include <QGraphicsRectItem>
 #include <QGraphicsScene>
 #include <QMouseEvent>
+#include <QWheelEvent>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QtTest>
@@ -63,7 +64,8 @@ private slots:
         // (empty canvas spot: base class handles it; verify no swallow flag is left over)
         const QPoint onShape = view.mapFromScene(shape->sceneBoundingRect().center());
         contextMenu(vp, onShape);
-        QCOMPARE(menus.count(), 0); // plain QGraphicsRectItem is not a Visio object: no id
+        QCOMPARE(menus.count(), 1); // plain QGraphicsRectItem is not a Visio object:
+        QCOMPARE(menus.first().first().toString(), QString()); // the empty-canvas menu (Paste, Select All)
     }
 
     void anyCornerReachesTheWindowCorner()
@@ -170,6 +172,96 @@ private slots:
         view.zoomToRect(QRectF(5000, 5000, 100, 100), 50);
         QVERIFY(std::abs(view.zoom() - std::min(vp->width(), vp->height()) / 200.0) < 0.01);
         QVERIFY(view.mapToScene(vp->rect()).boundingRect().contains(QRectF(5000, 5000, 100, 100)));
+    }
+    void previousAndNextView()
+    {
+        QGraphicsScene scene(0, 0, 11000, 7600);
+        scene.addRect(0, 0, 120, 60);
+        scene.addRect(10480, 7140, 120, 60);
+        CanvasView view(&scene);
+        view.resize(1000, 650);
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        QSignalSpy changed(&view, &CanvasView::viewHistoryChanged);
+        auto center = [&] { return view.mapToScene(view.viewport()->rect().center()); };
+        // within 3 screen pixels (one scroll step is 1/zoom scene units)
+        auto near = [&view](const QPointF& a, const QPointF& b) { return QLineF(a, b).length() * view.zoom() < 3; };
+
+        // Three zoom commands: three entries, the last one current.
+        view.zoomToFit();
+        const qreal fitZoom = view.zoom();
+        const QPointF fitCenter = center();
+        view.zoomToRect(QRectF(1000, 1000, 400, 300), 0, "Zoom to Selection");
+        const qreal selZoom = view.zoom();
+        view.zoomToRect(QRectF(5000, 5000, 100, 100));
+        QCOMPARE(view.viewHistory().size(), 3);
+        QCOMPARE(view.viewHistoryIndex(), 2);
+        QVERIFY(changed.count() >= 3);
+        QVERIFY(view.canGoBack());
+        QVERIFY(!view.canGoForward());
+        QVERIFY2(view.backText().startsWith("Zoom to Selection ("), qPrintable(view.backText()));
+
+        // Back twice -> the fitted view; forward once -> the selection.
+        view.goBack();
+        QCOMPARE(view.zoom(), selZoom);
+        view.goBack();
+        QCOMPARE(view.zoom(), fitZoom);
+        QVERIFY(near(center(), fitCenter));
+        QVERIFY(!view.canGoBack());
+        QVERIFY(view.forwardText().startsWith("Zoom to Selection"));
+        view.goForward();
+        QCOMPARE(view.zoom(), selZoom);
+        QCOMPARE(view.viewHistory().size(), 3); // navigating records nothing
+
+        // A new view after going back drops the "forward" entries (like a browser).
+        view.setZoom(1.0);
+        view.markView("100%");
+        QCOMPARE(view.viewHistory().size(), 3); // fit, selection, 100%
+        QVERIFY(!view.canGoForward());
+
+        // Gestures: several Ctrl+wheel steps become one entry once the view is still.
+        const int before = int(view.viewHistory().size());
+        for (int i = 0; i < 4; ++i) {
+            const QPoint at = view.viewport()->rect().center();
+            QWheelEvent wheel(QPointF(at), QPointF(view.viewport()->mapToGlobal(at)), QPoint(), QPoint(0, 120),
+                              Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+            QApplication::sendEvent(view.viewport(), &wheel);
+        }
+        const qreal wheelZoom = view.zoom();
+        QVERIFY(view.canGoBack());
+        QTRY_COMPARE_WITH_TIMEOUT(int(view.viewHistory().size()), before + 1, CanvasView::kSettleMs + 1000);
+        QVERIFY2(view.viewHistory().last().label.startsWith("Zoom "), qPrintable(view.viewHistory().last().label));
+
+        // Back in the middle of a pan: first the pan is recorded, so Next returns to it.
+        view.horizontalScrollBar()->setValue(view.horizontalScrollBar()->value() + 300);
+        const QPointF panned = center();
+        view.goBack(); // pan is recorded, then we step back to the wheel zoom
+        QCOMPARE(view.zoom(), wheelZoom);
+        QVERIFY(!near(center(), panned));
+        QCOMPARE(view.viewHistory().last().label, QString("Pan"));
+        view.goForward();
+        QVERIFY(near(center(), panned));
+
+        // Window resizes and the mouse side buttons.
+        const int size = int(view.viewHistory().size());
+        view.resize(900, 600);
+        QTest::qWait(CanvasView::kSettleMs + 200);
+        QCOMPARE(int(view.viewHistory().size()), size); // a resize is not a view of its own
+        QMouseEvent backBtn(QEvent::MouseButtonPress, QPointF(10, 10), QPointF(view.viewport()->mapToGlobal(QPoint(10, 10))),
+                            Qt::BackButton, Qt::BackButton, Qt::NoModifier);
+        QApplication::sendEvent(view.viewport(), &backBtn);
+        QCOMPARE(view.zoom(), wheelZoom);
+
+        // At most kMaxViews entries; a new session starts empty.
+        for (int i = 0; i < CanvasView::kMaxViews + 10; ++i)
+            view.zoomToRect(QRectF(100 * i, 0, 500, 300), 0, QString("view %1").arg(i));
+        QCOMPARE(int(view.viewHistory().size()), CanvasView::kMaxViews);
+        QCOMPARE(view.viewHistory().last().label, QString("view %1").arg(CanvasView::kMaxViews + 9));
+        view.clearViewHistory();
+        QVERIFY(!view.canGoBack() && !view.canGoForward());
+        view.zoomToFit(); // first view of the new session: nothing to go back to
+        QCOMPARE(view.viewHistory().size(), 1);
+        QVERIFY(!view.canGoBack());
     }
 };
 

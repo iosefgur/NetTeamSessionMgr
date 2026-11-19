@@ -14,6 +14,7 @@
 #include <QLineF>
 #include <QPointer>
 #include <QPolygonF>
+#include <QSet>
 #include <QStringList>
 #include <QVector>
 
@@ -89,12 +90,24 @@ public:
     void repaintViews(); // full repaint of every attached view
     const QStringList& searchHits() const { return m_searchHits; }
     QRectF visibleSceneRect() const;
-    std::vector<core::Rect> guideCandidates(const VisioNodeItem* moving) const;
+    std::vector<core::Rect> guideCandidates(const VisioNodeItem* moving, const QSet<QString>& exclude = {}) const;
 
     // ---- drag protocol (called by VisioNodeItem) ----
-    void requestDragLock(VisioNodeItem* node);
+    // Shapes that move along with `leader`: the other selected shapes and the members
+    // of their groups (not the ones inside a moving container: they move with it).
+    QStringList dragFollowers(const VisioNodeItem* leader) const;
+    void requestDragLock(VisioNodeItem* node, const QStringList& followers = {});
     void sendLiveGeometry(VisioNodeItem* node);
-    void commitNodeDrag(VisioNodeItem* node, const QPointF& fromPos, bool moved, const QStringList& lockIds);
+    void commitNodeDrag(VisioNodeItem* node, const QPointF& fromPos, bool moved, const QStringList& lockIds,
+                        const QVector<QPair<QString, QPointF>>& followers = {});
+
+    // ---- groups (property "groups", see model/Clipboard.h) ----
+    // Selecting a member selects its whole (outermost) group; deselecting the
+    // group's members deselects it. Runs once per event-loop pass after selection changes.
+    void applyGroupSelection();
+    // Selected group ids -> member ids (frames are drawn around them).
+    const QHash<QString, QStringList>& selectedGroups() const { return m_selectedGroups; }
+    QRectF groupFrame(const QString& groupId) const; // members' scene bounds
     bool hasActiveInteraction() const;
 
     // ---- connector creation (called by VisioNodeItem) ----
@@ -155,6 +168,8 @@ signals:
     void statusMessage(const QString& message, int timeoutMs);
     // A drag finished and the server confirmed the final UPDATE at `version`.
     void moveCommitted(const QString& id, const QPointF& from, const QPointF& to, int version);
+    // A multi-shape drag finished: the moves the server confirmed (one undo step).
+    void movesCommitted(const QVector<visio::NodeMove>& moves);
     void connectionRequested(const QString& sourceId, const QString& sourcePort, const QString& targetId,
                              const QString& targetPort);
     void graphReset();
@@ -214,6 +229,10 @@ private:
     QVector<QLineF> m_guides;
     QStringList m_searchHits;
     QHash<QString, QString> m_problems; // see setProblemMarkers()
+    QTimer* m_groupSelTimer = nullptr;
+    QSet<QString> m_prevSelection; // for applyGroupSelection()
+    bool m_applyingGroupSel = false;
+    QHash<QString, QStringList> m_selectedGroups;
     QHash<QString, QString> m_problemTips;
     bool problemBadgeCenter(const QString& id, QPointF* at) const;
     QHash<QString, int> m_foreignVersion; // see lastForeignVersion()

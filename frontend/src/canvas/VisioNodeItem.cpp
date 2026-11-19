@@ -1,5 +1,7 @@
 #include "canvas/VisioNodeItem.h"
 
+#include <QSet>
+
 #include "canvas/TextStyle.h"
 #include "canvas/CoreAdapters.h"
 #include "canvas/VisioScene.h"
@@ -630,18 +632,31 @@ void VisioNodeItem::mousePressEvent(QGraphicsSceneMouseEvent* event)
     m_awaitingLock = true;
     m_pressScenePos = event->scenePos();
     m_pressPos = pos();
-    vs->requestDragLock(this); // LOCK; movement starts only after LOCK_ACK success
+    // The other selected shapes and the members of their groups move along.
+    vs->requestDragLock(this, vs->dragFollowers(this)); // LOCK; movement starts only after LOCK_ACK
 }
 
-bool VisioNodeItem::acceptDragLock(const QStringList& ids)
+bool VisioNodeItem::acceptDragLock(const QStringList& ids, const QStringList& followers)
 {
     if (m_mode != Mode::Dragging || !m_awaitingLock)
         return false;
     m_awaitingLock = false;
     m_dragLockIds = ids;
     m_pressPos = pos(); // may have changed remotely between press and ACK
+    m_followers.clear();
+    if (VisioScene* vs = visioScene())
+        for (const QString& id : followers)
+            if (const VisioNodeItem* f = vs->node(id))
+                m_followers.append({id, f->pos()});
     m_throttle.start();
     return true;
+}
+
+void VisioNodeItem::setPosUnsnapped(const QPointF& p)
+{
+    m_applyingRemote = true; // no grid snap: the leader snapped, followers keep their offsets
+    setPos(p);
+    m_applyingRemote = false;
 }
 
 void VisioNodeItem::dragLockDenied()
@@ -669,7 +684,10 @@ void VisioNodeItem::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
     const QRectF body = bodyRect();
     const core::Rect rawRect = toCore(QRectF(parentOrigin + raw + body.topLeft(), body.size()));
 
-    const std::vector<core::Rect> others = vs->guideCandidates(this);
+    QSet<QString> movingAlong;
+    for (const auto& f : std::as_const(m_followers))
+        movingAlong.insert(f.first);
+    const std::vector<core::Rect> others = vs->guideCandidates(this, movingAlong);
     const core::GuideSnapResult snap = core::computeGuideSnap(rawRect, others, core::kGuideSnapThreshold);
 
     QPointF target = raw;
@@ -684,10 +702,20 @@ void VisioNodeItem::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
 
     vs->setGuideLines(toQtLines(core::alignmentGuides(toCore(bodySceneRect()), others)));
 
+    const QPointF delta = pos() - m_pressPos;
+    for (const auto& f : std::as_const(m_followers))
+        if (VisioNodeItem* n = vs->node(f.first))
+            n->setPosUnsnapped(f.second + delta);
     if (pos() != m_pressPos)
         m_moved = true;
     if (m_moved && m_throttle.elapsed() >= VisioScene::kUpdateThrottleMs) {
         vs->sendLiveGeometry(this);
+        // Live position of a few followers too; large selections are sent on release
+        // only (CLAUDE.md rule 4: don't flood PostgreSQL).
+        if (m_followers.size() <= kLiveFollowers)
+            for (const auto& f : std::as_const(m_followers))
+                if (VisioNodeItem* n = vs->node(f.first))
+                    vs->sendLiveGeometry(n);
         m_throttle.restart();
     }
 }
@@ -707,13 +735,15 @@ void VisioNodeItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
 
     const bool held = !m_awaitingLock && m_hasLocalLock && !m_dragLockIds.isEmpty();
     const QStringList lockIds = m_dragLockIds;
+    const QVector<QPair<QString, QPointF>> followers = m_followers;
     m_mode = Mode::None;
     m_awaitingLock = false; // a late LOCK_ACK will be released by the scene
     m_dragLockIds.clear();
+    m_followers.clear();
     if (vs) {
         vs->clearGuideLines();
         if (held)
-            vs->commitNodeDrag(this, m_pressPos, m_moved, lockIds); // final UPDATE + UNLOCK
+            vs->commitNodeDrag(this, m_pressPos, m_moved, lockIds, followers); // final UPDATEs + UNLOCK
     }
 }
 

@@ -67,6 +67,58 @@ void MoveNodeCommand::redo()
 }
 
 // ---------------------------------------------------------------------------
+// MoveNodesCommand
+// ---------------------------------------------------------------------------
+
+MoveNodesCommand::MoveNodesCommand(VisioScene* scene, QVector<Move> moves)
+    : GraphCommand(scene, QString())
+    , m_moves(std::move(moves))
+{
+    setText(QObject::tr("Move %1 Shapes").arg(m_moves.size()));
+}
+
+NetPlan MoveNodesCommand::plan(NetDirection direction) const
+{
+    NetPlan p;
+    if (direction == NetDirection::Do)
+        return p; // already locked/updated/unlocked by the drag protocol
+    if (!m_scene) {
+        p.blockedReason = QObject::tr("scene unavailable");
+        return p;
+    }
+    for (const Move& m : m_moves) {
+        if (!m_scene->containsObject(m.id)) {
+            p.blockedReason = QObject::tr("a shape no longer exists");
+            return p;
+        }
+        p.lockIds.append(m.id);
+        p.ownSince.append(qMakePair(m.id, m.version)); // CLAUDE.md rule 3
+        p.updates.append(NetPlan::Update{m.id, posProps(direction == NetDirection::Undo ? m.from : m.to)});
+    }
+    return p;
+}
+
+void MoveNodesCommand::recordVersions(NetDirection, const QHash<QString, int>& versions)
+{
+    for (Move& m : m_moves)
+        m.version = versions.value(m.id, m.version);
+}
+
+void MoveNodesCommand::undo()
+{
+    if (m_scene)
+        for (const Move& m : m_moves)
+            m_scene->applyPropertiesLocal(m.id, posProps(m.from), m.version);
+}
+
+void MoveNodesCommand::redo()
+{
+    if (m_scene)
+        for (const Move& m : m_moves)
+            m_scene->applyPropertiesLocal(m.id, posProps(m.to), m.version);
+}
+
+// ---------------------------------------------------------------------------
 // PropertyCommand
 // ---------------------------------------------------------------------------
 

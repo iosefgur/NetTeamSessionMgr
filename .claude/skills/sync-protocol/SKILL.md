@@ -163,3 +163,7 @@ Team-wide rules for the Problems pane. The server only stores/broadcasts them; e
 ### Connector Data
 - Connectors carry Shape-Data-like values in `properties.data`: defaults `source_interface`, `target_interface`, `speed`, `vlan` (new connectors are created with them; no message shape changed).
 
+## Groups & Clipboard (v1.7, client only; no message shape changed)
+- **Groups**: `properties.groups` = `["<outermost group uuid>", ..., "<innermost>"]` on shapes and connectors. Group = one `UPDATE` per member prepending a new uuid (one multi-object undo step, members locked together, sorted); Ungroup removes the first entry (`[]` when none left). Selecting a member selects its outermost group; dragging moves all members.
+- **Multi-shape drag**: one `LOCK` for the leader + every other selected shape / group member (sorted, CLAUDE.md rule 1); live `UPDATE`s every 50 ms for the leader and up to 20 followers (more: final positions only); final `UPDATE` per moved shape, then one `UNLOCK`. Undo/redo of the move: one command over all shapes (`expected_version` per shape).
+- **Clipboard** (`model/Clipboard`): copies are plain `CREATE`s with fresh uuids; parents, connector ends and group ids are remapped; connectors are copied only with both ends. System-clipboard MIME `application/x-netteam-diagram+json` (`{"format":"netteam-diagram-clip","version":1,"bounds":{..},"objects":[..]}`), so copies paste across windows / sessions / users.

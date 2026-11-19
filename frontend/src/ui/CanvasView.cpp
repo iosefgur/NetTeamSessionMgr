@@ -10,6 +10,7 @@
 #include <QKeyEvent>
 #include <QRubberBand>
 #include <QScrollBar>
+#include <QTimer>
 #include <QHelpEvent>
 #include <QToolTip>
 #include <QDragEnterEvent>
@@ -19,6 +20,9 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QWheelEvent>
+
+#include <algorithm>
+#include <cmath>
 
 namespace visio {
 
@@ -31,10 +35,133 @@ CanvasView::CanvasView(QGraphicsScene* scene, QWidget* parent)
     setViewportUpdateMode(QGraphicsView::SmartViewportUpdate);
     setTransformationAnchor(QGraphicsView::AnchorUnderMouse);
     if (scene)
-        connect(scene, &QGraphicsScene::sceneRectChanged, this, [this] { updatePanRange(); });
+        connect(scene, &QGraphicsScene::sceneRectChanged, this, [this] {
+            const bool was = m_navigating;
+            m_navigating = true; // keeps the centre: not a user gesture
+            updatePanRange();
+            m_navigating = was;
+        });
     updatePanRange();
     centerOn(400, 300);
+
+    m_settleTimer = new QTimer(this);
+    m_settleTimer->setSingleShot(true);
+    m_settleTimer->setInterval(kSettleMs);
+    connect(m_settleTimer, &QTimer::timeout, this, &CanvasView::settleGesture);
+    connect(horizontalScrollBar(), &QScrollBar::valueChanged, this, &CanvasView::onViewChanged);
+    connect(verticalScrollBar(), &QScrollBar::valueChanged, this, &CanvasView::onViewChanged);
+    connect(this, &CanvasView::zoomChanged, this, &CanvasView::onViewChanged);
 }
+
+// ---------------------------------------------------------------------------
+// View history
+// ---------------------------------------------------------------------------
+
+CanvasView::ViewState CanvasView::currentView(const QString& label) const
+{
+    return ViewState{zoom(), mapToScene(viewport()->rect().center()), label};
+}
+
+bool CanvasView::sameView(const ViewState& a, const ViewState& b)
+{
+    if (std::abs(a.zoom - b.zoom) > 1e-6 * std::max(a.zoom, b.zoom))
+        return false;
+    return QLineF(a.center, b.center).length() * a.zoom <= 2.0; // within 2 screen pixels
+}
+
+void CanvasView::pushView(const ViewState& state)
+{
+    if (m_histIndex + 1 < m_history.size())
+        m_history.resize(m_histIndex + 1); // a new view drops the "forward" ones
+    m_history.append(state);
+    while (m_history.size() > kMaxViews)
+        m_history.removeFirst();
+    m_histIndex = int(m_history.size()) - 1;
+}
+
+void CanvasView::markView(const QString& label)
+{
+    m_settleTimer->stop();
+    const ViewState now = currentView(label);
+    if (m_settled && sameView(*m_settled, now))
+        return; // nothing changed (e.g. Fit when already fitted)
+    // The view we are leaving was reached without a record (e.g. before any zoom):
+    // keep it so Previous View can return to it.
+    if (m_settled && (m_histIndex < 0 || !sameView(m_history[m_histIndex], *m_settled)))
+        pushView(*m_settled);
+    pushView(now);
+    m_settled = now;
+    emit viewHistoryChanged();
+}
+
+void CanvasView::clearViewHistory()
+{
+    m_settleTimer->stop();
+    m_history.clear();
+    m_histIndex = -1;
+    m_settled.reset();
+    emit viewHistoryChanged();
+}
+
+void CanvasView::onViewChanged()
+{
+    if (!m_navigating)
+        m_settleTimer->start(); // (re)start: recorded once the view is still
+}
+
+void CanvasView::settleGesture()
+{
+    const ViewState now = currentView();
+    const bool zoomed = !m_settled || std::abs(now.zoom - m_settled->zoom) > 1e-6 * now.zoom;
+    markView(zoomed ? tr("Zoom %1%").arg(qRound(now.zoom * 100)) : tr("Pan"));
+}
+
+bool CanvasView::canGoBack() const { return m_histIndex > 0 || m_settleTimer->isActive(); }
+
+bool CanvasView::canGoForward() const { return m_histIndex >= 0 && m_histIndex + 1 < m_history.size(); }
+
+QString CanvasView::backText() const
+{
+    int i = m_histIndex - 1;
+    if (m_settleTimer->isActive()) // the gesture in progress becomes an entry first
+        i = m_histIndex;
+    if (i < 0 || i >= m_history.size())
+        return {};
+    return tr("%1 (%2%)").arg(m_history[i].label).arg(qRound(m_history[i].zoom * 100));
+}
+
+QString CanvasView::forwardText() const
+{
+    if (!canGoForward())
+        return {};
+    const ViewState& s = m_history[m_histIndex + 1];
+    return tr("%1 (%2%)").arg(s.label).arg(qRound(s.zoom * 100));
+}
+
+void CanvasView::showView(int index)
+{
+    if (index < 0 || index >= m_history.size())
+        return;
+    const ViewState s = m_history[index];
+    m_navigating = true;
+    setZoom(s.zoom);
+    updatePanRange();
+    centerOn(s.center);
+    m_navigating = false;
+    m_settleTimer->stop();
+    m_histIndex = index;
+    m_settled = s;
+    emit viewHistoryChanged();
+}
+
+void CanvasView::goBack()
+{
+    if (m_settleTimer->isActive())
+        settleGesture(); // so Next View can return to where the gesture ended
+    showView(m_histIndex - 1);
+}
+
+void CanvasView::goForward() { showView(m_histIndex + 1); }
 
 void CanvasView::updatePanRange()
 {
@@ -54,8 +181,11 @@ void CanvasView::updatePanRange()
 
 void CanvasView::resizeEvent(QResizeEvent* event)
 {
+    const bool was = m_navigating;
+    m_navigating = true; // a window resize is not a view change of its own
     QGraphicsView::resizeEvent(event);
     updatePanRange();
+    m_navigating = was;
 }
 
 void CanvasView::dragEnterEvent(QDragEnterEvent* event)
@@ -108,15 +238,17 @@ void CanvasView::zoomToFit()
     const QRectF bounds = scene() ? scene()->itemsBoundingRect() : QRectF();
     if (bounds.isEmpty()) {
         setZoom(1.0);
+        markView(tr("Fit to Window"));
         return;
     }
     const QRectF target = bounds.adjusted(-40, -40, 40, 40);
     const QSizeF port = viewport()->size();
     setZoom(qMin(port.width() / target.width(), port.height() / target.height()));
     centerOn(target.center());
+    markView(tr("Fit to Window"));
 }
 
-void CanvasView::zoomToRect(const QRectF& sceneRect, qreal margin)
+void CanvasView::zoomToRect(const QRectF& sceneRect, qreal margin, const QString& label)
 {
     const QRectF target = sceneRect.normalized().adjusted(-margin, -margin, margin, margin);
     if (target.width() <= 0 || target.height() <= 0)
@@ -124,6 +256,7 @@ void CanvasView::zoomToRect(const QRectF& sceneRect, qreal margin)
     const QSizeF port = viewport()->size();
     setZoom(qMin(port.width() / target.width(), port.height() / target.height()));
     centerOn(target.center());
+    markView(label.isEmpty() ? tr("Zoom to Area") : label);
 }
 
 void CanvasView::setZoomAreaMode(bool on)
@@ -201,6 +334,11 @@ QString CanvasView::objectIdAt(const QPoint& viewPos) const
 
 void CanvasView::mousePressEvent(QMouseEvent* event)
 {
+    if (event->button() == Qt::BackButton || event->button() == Qt::ForwardButton) {
+        event->button() == Qt::BackButton ? goBack() : goForward(); // mouse side buttons
+        event->accept();
+        return;
+    }
     if (m_zoomArea) {
         if (event->button() == Qt::LeftButton) {
             m_zoomDragging = true;
@@ -262,6 +400,7 @@ void CanvasView::mouseReleaseEvent(QMouseEvent* event)
             else { // a click: zoom in around that point
                 zoomBy(2.0);
                 centerOn(scene.center());
+                markView(tr("Zoom to Area"));
             }
         }
         event->accept();
@@ -294,12 +433,8 @@ void CanvasView::contextMenuEvent(QContextMenuEvent* event)
         return;
     }
     const QString id = objectIdAt(event->pos());
-    if (id.isEmpty()) {
-        QGraphicsView::contextMenuEvent(event);
-        return;
-    }
     event->accept();
-    emit contextMenuRequestedFor(id, event->globalPos());
+    emit contextMenuRequestedFor(id, event->globalPos()); // "" = the empty canvas (Paste, Select All)
 }
 
 void CanvasView::mouseDoubleClickEvent(QMouseEvent* event)
