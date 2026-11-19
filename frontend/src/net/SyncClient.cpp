@@ -102,6 +102,16 @@ void SyncClient::requestRules()
     send(QJsonObject{{QStringLiteral("action"), QStringLiteral("RULES_GET")}, {QStringLiteral("req_id"), nextReqId()}});
 }
 
+void SyncClient::requestPages()
+{
+    send(QJsonObject{{QStringLiteral("action"), QStringLiteral("PAGES_GET")}, {QStringLiteral("req_id"), nextReqId()}});
+}
+
+int SyncClient::sendPageOp(QJsonObject msg, QObject* context, OpCallback cb)
+{
+    return sendLibraryOp(std::move(msg), context, std::move(cb)); // same request/reply handling
+}
+
 int SyncClient::sendRuleOp(QJsonObject msg, QObject* context, OpCallback cb)
 {
     return sendLibraryOp(std::move(msg), context, std::move(cb)); // same request/reply handling
@@ -426,6 +436,8 @@ void SyncClient::onTextMessage(const QString& text)
     const QString event = msg.value(QStringLiteral("event")).toString();
 
     if (event == QLatin1String("INIT_GRAPH")) {
+        if (msg.contains(QStringLiteral("pages"))) // v1.8: pages first, so objects land on their page
+            emit pagesReceived(msg.value(QStringLiteral("pages")).toArray());
         emit initGraph(msg.value(QStringLiteral("objects")).toArray(), msg.value(QStringLiteral("edges")).toArray());
     } else if (event == QLatin1String("LOCK_ACK")) {
         handleLockAck(msg);
@@ -447,6 +459,13 @@ void SyncClient::onTextMessage(const QString& text)
                              msg.value(QStringLiteral("scope")).toString(QStringLiteral("personal")));
         // Resolve after the model was updated. After a CONFLICT the ERROR (same
         // req_id) already resolved the op, so this reload finds nothing.
+        if (const auto reqId = reqIdOf(msg)) {
+            OpResult r;
+            r.success = true;
+            resolveOp(*reqId, r);
+        }
+    } else if (event == QLatin1String("PAGES")) {
+        emit pagesReceived(msg.value(QStringLiteral("pages")).toArray());
         if (const auto reqId = reqIdOf(msg)) {
             OpResult r;
             r.success = true;

@@ -7,6 +7,7 @@
 #include "canvas/VisioScene.h"
 #include "core/GuideSnap.h"
 #include "model/GraphTypes.h"
+#include "model/Pages.h"
 
 #include <QFontMetricsF>
 #include <QJsonArray>
@@ -275,6 +276,9 @@ void VisioNodeItem::applyProperties(const QJsonObject& props)
     setZValue(baseZ());
     if (wasCollapsed != isCollapsed())
         applyCollapsedVisibility();
+    if (props.contains(kPageKey) || props.contains(kLayersKey))
+        if (VisioScene* vs = visioScene())
+            vs->applyVisibility(this); // moved to another page / layer
     update();
     if (VisioScene* vs = visioScene())
         vs->nodeGeometryChanged(this);
@@ -285,8 +289,12 @@ void VisioNodeItem::applyCollapsedVisibility()
     const bool collapsed = isCollapsed();
     const QList<QGraphicsItem*> kids = childItems();
     for (QGraphicsItem* child : kids) {
-        if (child->type() == VisioNodeItem::Type)
-            child->setVisible(!collapsed);
+        if (child->type() == VisioNodeItem::Type) {
+            if (VisioScene* vs = visioScene())
+                child->setVisible(vs->nodeShown(static_cast<VisioNodeItem*>(child))); // + layers
+            else
+                child->setVisible(!collapsed);
+        }
     }
     if (VisioScene* vs = visioScene())
         vs->nodeGeometryChanged(this); // hidden/shown children: dirty areas + their edges
@@ -448,7 +456,11 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
     const QString shape = shapeName();
     const QColor accent = shapeColor(shape);
 
-    QPen border(colorProp(m_props, "line_color", accent.darker(120)),
+    QColor lineColor = colorProp(m_props, "line_color", accent.darker(120));
+    if (const VisioScene* layerScene = visioScene()) // a layer colour overrides the shape's outline
+        if (const QColor c = QColor::fromString(layerScene->layerColor(m_props)); c.isValid())
+            lineColor = c;
+    QPen border(lineColor,
                 m_props.value(QStringLiteral("line_width")).toDouble(1.2),
                 penStyleFor(m_props.value(QStringLiteral("line_pattern")).toString()));
     const VisioScene* exportScene = visioScene();
@@ -583,6 +595,11 @@ QVariant VisioNodeItem::itemChange(GraphicsItemChange change, const QVariant& va
 void VisioNodeItem::mousePressEvent(QGraphicsSceneMouseEvent* event)
 {
     VisioScene* vs = visioScene();
+    if (vs && vs->isLayerLocked(m_id)) {
+        vs->showStatus(QObject::tr("\"%1\" is on a locked layer").arg(label()));
+        event->ignore(); // the view rubber-bands instead
+        return;
+    }
     if (!vs || event->button() != Qt::LeftButton) {
         QGraphicsItem::mousePressEvent(event);
         return;

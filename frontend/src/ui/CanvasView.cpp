@@ -94,6 +94,16 @@ void CanvasView::markView(const QString& label)
     emit viewHistoryChanged();
 }
 
+QPointF CanvasView::viewCenter() const { return mapToScene(viewport()->rect().center()); }
+
+void CanvasView::restoreView(const ViewState& state, const QString& label)
+{
+    setZoom(state.zoom);
+    updatePanRange();
+    centerOn(state.center);
+    markView(label);
+}
+
 void CanvasView::clearViewHistory()
 {
     m_settleTimer->stop();
@@ -235,7 +245,8 @@ void CanvasView::setZoom(qreal factor)
 
 void CanvasView::zoomToFit()
 {
-    const QRectF bounds = scene() ? scene()->itemsBoundingRect() : QRectF();
+    const auto* vs = qobject_cast<const VisioScene*>(scene());
+    const QRectF bounds = vs ? vs->visibleItemsBoundingRect() : scene() ? scene()->itemsBoundingRect() : QRectF();
     if (bounds.isEmpty()) {
         setZoom(1.0);
         markView(tr("Fit to Window"));

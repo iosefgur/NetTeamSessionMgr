@@ -12,6 +12,7 @@
 #include "canvas/TextStyle.h"
 #include "model/Clipboard.h"
 #include "model/LibraryHistory.h"
+#include "model/Pages.h"
 #include "model/NodeDefaults.h"
 #include "model/ObjectSearch.h"
 #include "ui/BulkEditDialog.h"
@@ -23,6 +24,7 @@
 #include "ui/FindPane.h"
 #include "io/ImportCommon.h"
 #include "ui/FormatDialogs.h"
+#include "ui/LayersDialog.h"
 #include "ui/LoginDialog.h"
 #include "io/CsvFormat.h"
 #include "io/DxfFormat.h"
@@ -37,6 +39,7 @@
 #include "ui/StencilPalette.h"
 #include "undo/EditLock.h"
 #include "undo/GraphCommands.h"
+#include "undo/PageCommands.h"
 #include "undo/UndoCoordinator.h"
 
 #include <QAction>
@@ -126,12 +129,99 @@ MainWindow::MainWindow(QWidget* parent)
     centralLayout->setSpacing(0);
     m_view = new CanvasView(m_scene, central);
     centralLayout->addWidget(m_view, 1);
-    auto* pageTabs = new QTabBar(central);
-    pageTabs->setShape(QTabBar::RoundedSouth);
-    pageTabs->setDrawBase(false);
-    pageTabs->addTab(tr("Page-1"));
-    centralLayout->addWidget(pageTabs, 0, Qt::AlignLeft);
+    // Visio-style page tabs underneath: click to switch, double-click to rename,
+    // drag to reorder, right-click for Insert / Rename / Delete / Move; "+" adds a page.
+    auto* tabsRow = new QHBoxLayout;
+    tabsRow->setContentsMargins(0, 0, 0, 0);
+    tabsRow->setSpacing(2);
+    m_pageTabs = new QTabBar(central);
+    m_pageTabs->setObjectName(QStringLiteral("pageTabs"));
+    m_pageTabs->setShape(QTabBar::RoundedSouth);
+    m_pageTabs->setDrawBase(false);
+    m_pageTabs->setMovable(true);
+    m_pageTabs->setExpanding(false);
+    m_pageTabs->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_pageTabs->addTab(tr("Page-1"));
+    auto* addPage = new QToolButton(central);
+    addPage->setObjectName(QStringLiteral("addPageButton"));
+    addPage->setText(QStringLiteral("+"));
+    addPage->setAutoRaise(true);
+    addPage->setToolTip(tr("Insert a new page"));
+    tabsRow->addWidget(m_pageTabs);
+    tabsRow->addWidget(addPage);
+    tabsRow->addStretch(1);
+    centralLayout->addLayout(tabsRow);
     setCentralWidget(central);
+    m_pages = new PageSet(this);
+    m_scene->setPages(m_pages);
+    connect(m_sync, &SyncClient::pagesReceived, m_pages, &PageSet::setFromJson);
+    connect(m_pages, &PageSet::changed, this, [this] {
+        rebuildPageTabs();
+        if (!m_showPageWhenCreated.isEmpty() && m_pages->page(m_showPageWhenCreated))
+            m_scene->setCurrentPage(std::exchange(m_showPageWhenCreated, {}));
+    });
+    connect(m_scene, &VisioScene::currentPageChanged, this, [this](const QString& page) {
+        rebuildPageTabs();
+        // Each page keeps its own zoom and position (like Visio); a page seen for the
+        // first time is shown whole.
+        if (!m_shownPage.isEmpty() && m_view)
+            m_pageViews.insert(m_shownPage, {m_view->zoom(), m_view->viewCenter()});
+        m_shownPage = page;
+        if (m_fitOnLoad || !m_view)
+            return; // the first snapshot is fitted when it arrives
+        const QString name = m_pages->nameOf(page);
+        if (m_pageViews.contains(page))
+            m_view->restoreView({m_pageViews.value(page).first, m_pageViews.value(page).second, name}, name);
+        else {
+            m_view->zoomToFit();
+            m_view->markView(name);
+        }
+    });
+    connect(addPage, &QToolButton::clicked, this, &MainWindow::newPage);
+    connect(m_pageTabs, &QTabBar::currentChanged, this, [this](int index) {
+        if (m_rebuildingTabs || index < 0)
+            return;
+        m_scene->setCurrentPage(m_pageTabs->tabData(index).toString());
+    });
+    connect(m_pageTabs, &QTabBar::tabBarDoubleClicked, this, [this](int index) {
+        if (index >= 0)
+            renamePage(m_pageTabs->tabData(index).toString());
+    });
+    connect(m_pageTabs, &QTabBar::tabMoved, this, [this] {
+        if (m_rebuildingTabs)
+            return;
+        QStringList order;
+        for (int i = 0; i < m_pageTabs->count(); ++i)
+            order.append(m_pageTabs->tabData(i).toString());
+        // Applied when the mouse is released (the tab bar keeps moving tabs while dragging).
+        QTimer::singleShot(0, this, [this, order] { applyPageOrder(order, tr("Reorder Pages")); });
+    });
+    connect(m_pageTabs, &QTabBar::customContextMenuRequested, this, [this](const QPoint& pos) {
+        const int index = m_pageTabs->tabAt(pos);
+        const QString id = index >= 0 ? m_pageTabs->tabData(index).toString() : m_scene->currentPage();
+        QMenu menu(this);
+        QAction* insert = menu.addAction(tr("Insert Page"));
+        QAction* rename = menu.addAction(tr("Rename Page..."));
+        QAction* remove = menu.addAction(tr("Delete Page"));
+        menu.addSeparator();
+        QAction* left = menu.addAction(tr("Move Left"));
+        QAction* right = menu.addAction(tr("Move Right"));
+        const int at = m_pages->indexOf(id);
+        remove->setEnabled(m_pages->pages().size() > 1);
+        left->setEnabled(at > 0);
+        right->setEnabled(at >= 0 && at + 1 < m_pages->pages().size());
+        QAction* chosen = menu.exec(m_pageTabs->mapToGlobal(pos));
+        if (chosen == insert)
+            newPage();
+        else if (chosen == rename)
+            renamePage(id);
+        else if (chosen == remove)
+            deletePage(id);
+        else if (chosen == left)
+            movePage(id, -1);
+        else if (chosen == right)
+            movePage(id, +1);
+    });
 
     auto* dock = new QDockWidget(tr("Shapes"), this);
     dock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable);
@@ -751,6 +841,27 @@ void MainWindow::buildActions()
     navGroup->addLargeAction(prevView);
     navGroup->addLargeAction(nextView);
 
+    QAction* newPageAct = makeAction(QStringLiteral("page_add"), tr("New Page"), tr("Insert a new page after this one"));
+    connect(newPageAct, &QAction::triggered, this, &MainWindow::newPage);
+    QAction* renamePageAct = makeAction(QStringLiteral("edit"), tr("Rename Page"));
+    connect(renamePageAct, &QAction::triggered, this, [this] { renamePage(QString()); });
+    QAction* deletePageAct = makeAction(QStringLiteral("delete"), tr("Delete Page"),
+                                        tr("Delete this page and everything on it (can be undone)"));
+    connect(deletePageAct, &QAction::triggered, this, [this] { deletePage(m_scene->currentPage()); });
+    RibbonGroup* pagesGroup = m_ribbon->addGroup(view, tr("Pages"));
+    pagesGroup->addLargeAction(newPageAct);
+    pagesGroup->addSmallActions({renamePageAct, deletePageAct});
+    QAction* layersAct = makeAction(QStringLiteral("layers"), tr("Layers"),
+                                    tr("Layer Properties: show, hide, lock and colour the layers of this page"));
+    connect(layersAct, &QAction::triggered, this, &MainWindow::showLayersDialog);
+    QAction* assignAct = makeAction(QStringLiteral("layer_assign"), tr("Assign to Layer"),
+                                    tr("Put the selected shapes and connectors on layers"));
+    connect(assignAct, &QAction::triggered, this, &MainWindow::assignLayers);
+    m_needsSelection << assignAct;
+    RibbonGroup* layersGroup = m_ribbon->addGroup(view, tr("Layers"));
+    layersGroup->addLargeAction(layersAct);
+    layersGroup->addLargeAction(assignAct);
+
     QAction* grid = makeAction(QStringLiteral("grid"), tr("Grid"));
     grid->setCheckable(true);
     grid->setChecked(m_scene->showGrid());
@@ -872,6 +983,7 @@ void MainWindow::clearSessionView()
     m_rules->setFromJson({});
     m_ruleHistory->stack()->clear();
     m_view->clearViewHistory(); // the next session starts with its own views
+    m_pages->clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1083,10 +1195,10 @@ bool MainWindow::exportFile(const QString& path, const QStringList& ids)
     // Objects: the selection + container contents + connectors between them, or everything.
     QStringList all;
     if (ids.isEmpty()) {
-        for (VisioNodeItem* n : m_scene->allNodes())
-            all.append(n->id());
-        for (VisioEdgeItem* e : m_scene->allEdges())
-            all.append(e->id());
+        // The page being shown, without objects that are only on non-printing layers.
+        for (const QString& id : m_scene->objectsOnPage(m_scene->currentPage()))
+            if (m_pages->printable(m_scene->currentProperties(id)))
+                all.append(id);
     } else {
         QSet<QString> nodeIds;
         for (const QString& id : ids)
@@ -1316,6 +1428,9 @@ void MainWindow::selectObjects(const QStringList& ids, bool scrollTo)
     }
     if (items.isEmpty())
         return;
+    // Find / Problems / paste can point at another page: show it first.
+    if (const QString page = m_scene->pageOfObject(ids.first()); !page.isEmpty() && page != m_scene->currentPage())
+        m_scene->setCurrentPage(page);
     if (m_moveAction->isChecked())
         setTool(Tool::Pointer); // selected objects are meant to be edited
     m_scene->clearSelection();
@@ -1752,6 +1867,10 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
 {
     m_pasteHint = m_view->mapToScene(m_view->viewport()->mapFromGlobal(globalPos));
     const auto clearHint = qScopeGuard([this] { m_pasteHint.reset(); });
+    if (!objectId.isEmpty() && m_scene->isLayerLocked(objectId)) {
+        showStatus(tr("That object is on a locked layer (View > Layers)"), 4000);
+        return;
+    }
     if (objectId.isEmpty()) { // empty canvas
         QMenu menu(this);
         menu.addAction(m_pasteAction);
@@ -2063,6 +2182,188 @@ void MainWindow::ungroupSelection()
         changes.append({id, QJsonObject{{kGroupsKey, before}}, QJsonObject{{kGroupsKey, after}}});
     }
     m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, tr("Ungroup")), lock->takeIds());
+}
+
+// ---------------------------------------------------------------------------
+// Pages & layers
+// ---------------------------------------------------------------------------
+
+void MainWindow::rebuildPageTabs()
+{
+    m_rebuildingTabs = true;
+    while (m_pageTabs->count() > 0)
+        m_pageTabs->removeTab(0);
+    const QString current = m_scene->currentPage();
+    for (const Page& p : m_pages->pages()) {
+        const int i = m_pageTabs->addTab(p.name);
+        m_pageTabs->setTabData(i, p.id);
+        m_pageTabs->setTabToolTip(i, tr("%1 - double-click to rename, right-click for more").arg(p.name));
+        if (p.id == current)
+            m_pageTabs->setCurrentIndex(i);
+    }
+    if (m_pageTabs->count() == 0)
+        m_pageTabs->addTab(tr("Page-1")); // not connected yet
+    m_rebuildingTabs = false;
+}
+
+void MainWindow::newPage()
+{
+    if (!m_pages->loaded() || !m_sync->isConnected()) {
+        showStatus(tr("Connect to the server first: pages are shared by the team"), 5000);
+        return;
+    }
+    // After the current page: later pages move one place right (one undo step).
+    QStringList order;
+    for (const Page& p : m_pages->pages())
+        order.append(p.id);
+    Page page;
+    page.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    page.name = m_pages->uniqueName();
+    const int at = std::max(0, m_pages->indexOf(m_scene->currentPage())) + 1;
+    order.insert(std::min(at, int(order.size())), page.id);
+    QVector<PageCommand::Change> changes;
+    for (int i = 0; i < order.size(); ++i) {
+        if (order[i] == page.id) {
+            page.sortOrder = i;
+            changes.append({page.id, {}, page.toJson()});
+        } else if (const Page* p = m_pages->page(order[i]); p && p->sortOrder != i) {
+            Page moved = *p;
+            moved.sortOrder = i;
+            changes.append({p->id, p->toJson(), moved.toJson()});
+        }
+    }
+    m_showPageWhenCreated = page.id;
+    m_coordinator->submit(std::make_unique<PageCommand>(m_scene, m_pages, changes, tr("New Page %1").arg(page.name)));
+}
+
+void MainWindow::renamePage(const QString& pageId)
+{
+    const Page* p = m_pages->page(pageId.isEmpty() ? m_scene->currentPage() : pageId);
+    if (!p)
+        return;
+    bool ok = false;
+    const QString name =
+        QInputDialog::getText(this, tr("Rename Page"), tr("Page name:"), QLineEdit::Normal, p->name, &ok).trimmed();
+    p = m_pages->page(pageId.isEmpty() ? m_scene->currentPage() : pageId); // re-resolve after the dialog
+    if (!ok || !p || name.isEmpty() || name == p->name)
+        return;
+    Page renamed = *p;
+    renamed.name = name.left(128);
+    m_coordinator->submit(std::make_unique<PageCommand>(
+        m_scene, m_pages, QVector<PageCommand::Change>{{p->id, p->toJson(), renamed.toJson()}},
+        tr("Rename Page to %1").arg(renamed.name)));
+}
+
+void MainWindow::deletePage(const QString& pageId)
+{
+    const Page* p = m_pages->page(pageId);
+    if (!p)
+        return;
+    if (m_pages->pages().size() <= 1) {
+        showStatus(tr("A drawing needs at least one page"), 4000);
+        return;
+    }
+    auto cmd = std::make_unique<DeletePageCommand>(m_scene, m_pages, p->id, tr("Delete Page %1").arg(p->name));
+    if (!cmd->isValid())
+        return;
+    if (cmd->objectCount() > 0 &&
+        QMessageBox::question(this, tr("Delete Page"),
+                              tr("Delete page \"%1\" and the %n object(s) on it?\nYou can undo this.", nullptr,
+                                 cmd->objectCount())
+                                  .arg(p->name)) != QMessageBox::Yes)
+        return;
+    m_coordinator->submit(std::move(cmd));
+}
+
+void MainWindow::applyPageOrder(const QStringList& orderedIds, const QString& text)
+{
+    QVector<PageCommand::Change> changes;
+    for (int i = 0; i < orderedIds.size(); ++i)
+        if (const Page* p = m_pages->page(orderedIds[i]); p && p->sortOrder != i) {
+            Page moved = *p;
+            moved.sortOrder = i;
+            changes.append({p->id, p->toJson(), moved.toJson()});
+        }
+    if (changes.isEmpty())
+        return;
+    m_coordinator->submit(std::make_unique<PageCommand>(m_scene, m_pages, changes, text));
+}
+
+void MainWindow::movePage(const QString& pageId, int delta)
+{
+    QStringList order;
+    for (const Page& p : m_pages->pages())
+        order.append(p.id);
+    const int from = order.indexOf(pageId);
+    const int to = from + delta;
+    if (from < 0 || to < 0 || to >= order.size())
+        return;
+    order.move(from, to);
+    applyPageOrder(order, delta < 0 ? tr("Move Page Left") : tr("Move Page Right"));
+}
+
+void MainWindow::showLayersDialog()
+{
+    const Page* p = m_pages->page(m_scene->currentPage());
+    if (!p) {
+        showStatus(tr("Connect to the server first: pages and layers are shared by the team"), 5000);
+        return;
+    }
+    QHash<QString, int> counts;
+    for (const QString& id : m_scene->objectsOnPage(p->id))
+        for (const QJsonValue& v : m_scene->currentProperties(id).value(kLayersKey).toArray())
+            ++counts[v.toString()];
+    LayersDialog dlg(*p, m_scene->activeLayer(), counts, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    m_scene->setActiveLayer(dlg.activeLayer()); // local, per user
+    p = m_pages->page(m_scene->currentPage());   // re-resolve after the dialog
+    if (!p)
+        return;
+    Page changed = *p;
+    changed.layers = dlg.layers();
+    if (changed.layers == p->layers)
+        return;
+    m_coordinator->submit(std::make_unique<PageCommand>(
+        m_scene, m_pages, QVector<PageCommand::Change>{{p->id, p->toJson(), changed.toJson()}}, tr("Layers")));
+}
+
+void MainWindow::assignLayers()
+{
+    const Page* p = m_pages->page(m_scene->currentPage());
+    const QStringList ids = selectedIds(ApplyTo::Both);
+    if (!p || ids.isEmpty())
+        return;
+    QHash<QString, Qt::CheckState> state;
+    for (const Layer& l : p->layers) {
+        int on = 0;
+        for (const QString& id : ids)
+            on += m_scene->currentProperties(id).value(kLayersKey).toArray().contains(QJsonValue(l.id));
+        state.insert(l.id, on == 0 ? Qt::Unchecked : on == ids.size() ? Qt::Checked : Qt::PartiallyChecked);
+    }
+    AssignLayerDialog dlg(*p, state, this);
+    if (dlg.exec() != QDialog::Accepted || p->layers.isEmpty())
+        return;
+    auto lock = beginEdit(ids, tr("the selection"));
+    if (!lock)
+        return;
+    QVector<MultiPropertyCommand::Change> changes;
+    for (const QString& id : ids) {
+        if (!m_scene->containsObject(id))
+            continue;
+        const QJsonArray before = m_scene->currentProperties(id).value(kLayersKey).toArray();
+        QStringList current;
+        for (const QJsonValue& v : before)
+            current.append(v.toString());
+        const QStringList next = AssignLayerDialog::apply(current, dlg.state());
+        if (next == current)
+            continue;
+        changes.append({id, QJsonObject{{kLayersKey, before}}, QJsonObject{{kLayersKey, QJsonArray::fromStringList(next)}}});
+    }
+    if (changes.isEmpty())
+        return;
+    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, tr("Assign to Layer")),
+                          lock->takeIds());
 }
 
 void MainWindow::onObjectDoubleClicked(const QString& objectId)

@@ -207,6 +207,11 @@ void UndoCoordinator::runNext()
     Active& a = *m_active;
     const quint64 gen = m_generation;
 
+    if (a.pageBeforeIdx < a.plan.pageOpsBefore.size()) {
+        sendPageOp(a.plan.pageOpsBefore.at(a.pageBeforeIdx), true);
+        return;
+    }
+
     if (a.createsDone < a.plan.creates.size()) {
         // Pipelined: the server handles a socket's messages in order, so parents
         // (sent first) still exist before their children; a window keeps large
@@ -261,7 +266,29 @@ void UndoCoordinator::runNext()
         sendDelete();
         return;
     }
+    if (a.pageAfterIdx < a.plan.pageOpsAfter.size()) {
+        sendPageOp(a.plan.pageOpsAfter.at(a.pageAfterIdx), false);
+        return;
+    }
     succeed();
+}
+
+void UndoCoordinator::sendPageOp(const QJsonObject& op, bool before)
+{
+    const quint64 gen = m_generation;
+    m_sync->sendPageOp(op, this, [this, gen, before](const SyncClient::OpResult& r) {
+        if (gen != m_generation || !m_active)
+            return;
+        if (!r.success) {
+            if (r.errorCode == QLatin1String("CONFLICT"))
+                fail(tr("the page was changed by another user"));
+            else
+                fail(tr("page change rejected (%1) %2").arg(r.errorCode, r.message));
+            return;
+        }
+        ++(before ? m_active->pageBeforeIdx : m_active->pageAfterIdx);
+        runNext();
+    });
 }
 
 void UndoCoordinator::sendDelete()

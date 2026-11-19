@@ -39,8 +39,17 @@ struct NetPlan {
     QVector<ObjectRecord> creates;          // sent in order, each awaited
     QVector<Update> updates;                // sent in order, each awaited
     QStringList deletes;                    // one DELETE message
+    // Page messages (PAGE_UPSERT / PAGE_DELETE with req_id added by the coordinator):
+    // "before" ones run first (re-create a page before its objects), "after" ones
+    // last (delete a page once its objects are gone). Each is awaited.
+    QVector<QJsonObject> pageOpsBefore;
+    QVector<QJsonObject> pageOpsAfter;
 
-    bool isEmpty() const { return lockIds.isEmpty() && creates.isEmpty() && updates.isEmpty() && deletes.isEmpty(); }
+    bool isEmpty() const
+    {
+        return lockIds.isEmpty() && creates.isEmpty() && updates.isEmpty() && deletes.isEmpty() &&
+               pageOpsBefore.isEmpty() && pageOpsAfter.isEmpty();
+    }
 };
 
 class GraphCommand : public QUndoCommand {

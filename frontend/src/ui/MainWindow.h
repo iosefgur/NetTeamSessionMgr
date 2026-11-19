@@ -11,7 +11,10 @@
 #include <optional>
 #include <vector>
 
+#include <QHash>
 #include <QMap>
+#include <QPair>
+#include <QPointF>
 
 class QAction;
 class QLabel;
@@ -71,6 +74,16 @@ public slots:
     void duplicateSelection(); // Ctrl+D: copy next to the original, no clipboard
     void selectAll();          // Ctrl+A
     void groupSelection();     // Ctrl+G
+    // Selects objects (on another page: shows that page first); scrollTo brings them into view.
+    void selectObjects(const QStringList& ids, bool scrollTo);
+
+    // ---- pages & layers (shared; one undo step each) ----
+    void newPage();                         // after the current page, then show it
+    void renamePage(const QString& pageId); // "" = current page
+    void deletePage(const QString& pageId); // with everything on it (undoable)
+    void movePage(const QString& pageId, int delta);
+    void showLayersDialog();                // Layer Properties of the current page
+    void assignLayers();                    // put the selection on layers
     void ungroupSelection();   // Ctrl+Shift+U: removes the outermost group
 
     // File > Import / Export (Visio drawings & templates, CSV, SVG, EMF, DXF).
@@ -121,7 +134,6 @@ private:
 
     // Find pane
     void showFind();
-    void selectObjects(const QStringList& ids, bool scrollTo);
     void editFoundObject(const QString& id, const QString& field);
     void pickSelectionColor(const char* key, const QString& title);
     void moveByDeltas(const QList<VisioNodeItem*>& nodes, const std::vector<core::Point>& deltas,
@@ -184,6 +196,14 @@ private:
     QAction* m_connectorAction = nullptr;
     QAction* m_connectShapesAction = nullptr; // enabled with exactly two shapes selected
     class RuleSet* m_rules = nullptr;          // child
+    class PageSet* m_pages = nullptr;          // child
+    class QTabBar* m_pageTabs = nullptr;
+    bool m_rebuildingTabs = false;
+    QString m_shownPage;                       // page whose view is on screen
+    QHash<QString, QPair<qreal, QPointF>> m_pageViews; // page -> zoom, centre
+    QString m_showPageWhenCreated;             // a new page: switch to it once it exists
+    void rebuildPageTabs();
+    void applyPageOrder(const QStringList& orderedIds, const QString& text);
     class RuleHistory* m_ruleHistory = nullptr; // child
     class ProblemsPane* m_problems = nullptr;
     class QDockWidget* m_problemsDock = nullptr;

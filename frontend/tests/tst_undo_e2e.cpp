@@ -17,6 +17,8 @@
 #include "net/SyncClient.h"
 #include "undo/EditLock.h"
 #include "undo/GraphCommands.h"
+#include "undo/PageCommands.h"
+#include "model/Pages.h"
 #include "undo/UndoCoordinator.h"
 #include "ui/MainWindow.h"
 #include "ui/CanvasView.h"
@@ -792,6 +794,85 @@ private slots:
         undo(); // paste
         undo(); // cut
         QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n3) != nullptr, 5000);
+    }
+    // Pages: add / rename / reorder / delete with objects, undone and redone; B sees
+    // every step; B's rename blocks A's undo of the page (rule 3).
+    void pagesUndoAcrossUsers()
+    {
+        Client a(QStringLiteral("E2E_PA_") + uid().left(6));
+        Client b(QStringLiteral("E2E_PB_") + uid().left(6));
+        PageSet pa, pb;
+        a.scene.setPages(&pa);
+        b.scene.setPages(&pb);
+        QObject::connect(&a.sync, &SyncClient::pagesReceived, &pa, &PageSet::setFromJson);
+        QObject::connect(&b.sync, &SyncClient::pagesReceived, &pb, &PageSet::setFromJson);
+        a.sync.requestPages();
+        b.sync.requestPages();
+        QTRY_VERIFY_WITH_TIMEOUT(pa.loaded() && pb.loaded(), 5000);
+
+        // 1. a new page
+        Page page;
+        page.id = uid();
+        page.name = QStringLiteral("E2E ") + page.id.left(4);
+        page.sortOrder = pa.nextSortOrder();
+        QCOMPARE(a.submit(new PageCommand(&a.scene, &pa, {{page.id, {}, page.toJson()}}, "New Page")), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(pb.page(page.id) != nullptr, 5000);
+        // 2. objects on it (created while it is the current page) + a link
+        a.scene.setCurrentPage(page.id);
+        const QString n1 = uid(), n2 = uid(), e1 = uid();
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {nodeRec(n1, 0, 0), nodeRec(n2, 300, 0), edgeRec(e1, n1, n2)},
+                                                   "Add")),
+                 QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(e1) != nullptr, 5000);
+        QCOMPARE(b.props(n1).value("page").toString(), page.id); // stamped with A's current page
+        QCOMPARE(b.scene.pageOfObject(e1), page.id);
+        // 3. rename it
+        Page renamed = *pa.page(page.id);
+        renamed.name += QStringLiteral(" (core)");
+        QCOMPARE(a.submit(new PageCommand(&a.scene, &pa, {{page.id, pa.page(page.id)->toJson(), renamed.toJson()}},
+                                          "Rename")),
+                 QString());
+        QTRY_COMPARE_WITH_TIMEOUT(pb.nameOf(page.id), renamed.name, 5000);
+        // 4. delete the page with its 3 objects
+        auto* del = new DeletePageCommand(&a.scene, &pa, page.id, "Delete Page");
+        QCOMPARE(del->objectCount(), 3);
+        QCOMPARE(a.submit(del), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(pb.page(page.id) == nullptr, 5000);
+        QVERIFY(b.scene.node(n1) == nullptr && b.scene.edge(e1) == nullptr);
+        QVERIFY(a.scene.currentPage() != page.id); // A fell back to the first page
+
+        // Undo the delete: page and objects come back (same ids); redo; undo again.
+        QVERIFY2(a.undo().isEmpty(), qPrintable(a.lastAbort));
+        QTRY_VERIFY_WITH_TIMEOUT(pb.page(page.id) != nullptr && b.scene.edge(e1) != nullptr, 5000);
+        QCOMPARE(pb.nameOf(page.id), renamed.name);
+        QCOMPARE(b.props(n2).value("page").toString(), page.id);
+        QVERIFY2(a.redo().isEmpty(), qPrintable(a.lastAbort));
+        QTRY_VERIFY_WITH_TIMEOUT(pb.page(page.id) == nullptr && b.scene.node(n2) == nullptr, 5000);
+        QVERIFY2(a.undo().isEmpty(), qPrintable(a.lastAbort));
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n2) != nullptr, 5000);
+
+        // Undo the rename, then B renames the page: A's next undo (the objects) still
+        // works, but undoing the page's creation is refused (B's newer edit).
+        QVERIFY2(a.undo().isEmpty(), qPrintable(a.lastAbort)); // rename
+        QTRY_COMPARE_WITH_TIMEOUT(pb.nameOf(page.id), page.name, 5000);
+        Page byB = *pb.page(page.id);
+        byB.name = QStringLiteral("Renamed by B");
+        bool done = false;
+        b.sync.sendPageOp(QJsonObject{{"action", "PAGE_UPSERT"}, {"page", byB.toJson()},
+                                      {"expected_version", byB.version}},
+                          &b.coord, [&done](const SyncClient::OpResult& r) { done = r.success; });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(pa.nameOf(page.id), QString("Renamed by B"), 5000);
+        QVERIFY2(a.undo().isEmpty(), qPrintable(a.lastAbort)); // the objects
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n1) == nullptr, 5000);
+        QVERIFY(!a.undo().isEmpty()); // the page: refused
+        QVERIFY2(a.lastAbort.contains("another user"), qPrintable(a.lastAbort));
+        QVERIFY(pb.page(page.id) != nullptr);
+
+        // Clean up the shared database: delete the (now empty) page as B.
+        auto* cleanup = new DeletePageCommand(&b.scene, &pb, page.id, "Delete Page");
+        QCOMPARE(b.submit(cleanup), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(pa.page(page.id) == nullptr, 5000);
     }
 };
 

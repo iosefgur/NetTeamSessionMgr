@@ -34,6 +34,9 @@ ObjectRecord recordFromJson(const QJsonObject& o)
     ObjectRecord r = objectRecordFromJson(o);
     r.version = 1;
     r.lockedBy.clear();
+    // Pasted on the page being shown (and its active layer): drop the source's.
+    r.properties.remove(QStringLiteral("page"));
+    r.properties.remove(QStringLiteral("layers"));
     if (r.isEdge())
         r.endpoints = edgeEndpointsFromJson(o);
     return r;

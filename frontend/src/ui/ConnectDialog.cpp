@@ -74,7 +74,7 @@ void ConnectDialog::refill()
     SearchOptions opt;
     QVector<const VisioNodeItem*> matches;
     for (const VisioNodeItem* n : m_scene->allNodes()) {
-        if (n->id() == m_source)
+        if (n->id() == m_source || !n->isVisible()) // the page being shown (no cross-page links)
             continue;
         if (q.isEmpty() || !searchObject(n->label(), n->properties(), q, opt).isEmpty())
             matches.append(n);

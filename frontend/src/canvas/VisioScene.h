@@ -8,6 +8,7 @@
 
 #include "core/Geometry.h"
 #include "model/GraphTypes.h"
+#include "model/Pages.h"
 
 #include <QGraphicsScene>
 #include <QHash>
@@ -147,6 +148,25 @@ public:
     bool smartGuides() const { return m_smartGuides; }
     bool connectorTool() const { return m_connectorTool; }
     void setShowGrid(bool on);
+
+    // ---- pages & layers (model/Pages.h) ----
+    // Only the current page's objects are shown; layers hide / lock objects on it.
+    // Without a page model every object is shown (tests, older servers).
+    void setPages(PageSet* pages); // not owned
+    PageSet* pages() const { return m_pages; }
+    QString currentPage() const { return m_currentPage; }
+    void setCurrentPage(const QString& pageId); // clears the selection; re-shows / re-routes
+    QString pageOfObject(const QString& id) const;
+    bool nodeShown(const VisioNodeItem* n) const;   // page (top level), layers, collapsed parent
+    void applyVisibility(VisioNodeItem* n);         // after page / layers / collapse changes
+    void refreshVisibility();                       // every object (page switch, layer change)
+    bool isLayerLocked(const QString& id) const;    // on a locked layer: not selectable / editable
+    QString layerColor(const QJsonObject& properties) const;
+    // Layer that new objects on the current page go to ("" = none). Per user, local.
+    QString activeLayer() const { return m_activeLayer.value(m_currentPage); }
+    void setActiveLayer(const QString& layerId) { m_activeLayer.insert(m_currentPage, layerId); }
+    QRectF visibleItemsBoundingRect() const; // the current page's visible objects
+    QStringList objectsOnPage(const QString& pageId) const; // every node / edge id
     void setSnapToGrid(bool on) { m_snapToGrid = on; }
     void setSmartGuides(bool on) { m_smartGuides = on; }
     void setConnectorTool(bool on) { m_connectorTool = on; }
@@ -173,6 +193,7 @@ signals:
     void connectionRequested(const QString& sourceId, const QString& sourcePort, const QString& targetId,
                              const QString& targetPort);
     void graphReset();
+    void currentPageChanged(const QString& pageId);
     // Properties of `id` changed (local apply or remote update) -> refresh panels.
     void objectChanged(const QString& id);
     // Objects were created or removed -> refresh panels that list objects.
@@ -229,6 +250,11 @@ private:
     QVector<QLineF> m_guides;
     QStringList m_searchHits;
     QHash<QString, QString> m_problems; // see setProblemMarkers()
+    QPointer<PageSet> m_pages;
+    QString m_currentPage;
+    QVector<Layer> m_shownLayers; // layers of the current page as last applied
+    QHash<QString, QString> m_activeLayer; // page id -> layer id
+    void rebuildIndexAndRoutes();
     QTimer* m_groupSelTimer = nullptr;
     QSet<QString> m_prevSelection; // for applyGroupSelection()
     bool m_applyingGroupSel = false;

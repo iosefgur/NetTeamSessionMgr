@@ -167,3 +167,25 @@ Team-wide rules for the Problems pane. The server only stores/broadcasts them; e
 - **Groups**: `properties.groups` = `["<outermost group uuid>", ..., "<innermost>"]` on shapes and connectors. Group = one `UPDATE` per member prepending a new uuid (one multi-object undo step, members locked together, sorted); Ungroup removes the first entry (`[]` when none left). Selecting a member selects its outermost group; dragging moves all members.
 - **Multi-shape drag**: one `LOCK` for the leader + every other selected shape / group member (sorted, CLAUDE.md rule 1); live `UPDATE`s every 50 ms for the leader and up to 20 followers (more: final positions only); final `UPDATE` per moved shape, then one `UNLOCK`. Undo/redo of the move: one command over all shapes (`expected_version` per shape).
 - **Clipboard** (`model/Clipboard`): copies are plain `CREATE`s with fresh uuids; parents, connector ends and group ids are remapped; connectors are copied only with both ends. System-clipboard MIME `application/x-netteam-diagram+json` (`{"format":"netteam-diagram-clip","version":1,"bounds":{..},"objects":[..]}`), so copies paste across windows / sessions / users.
+
+## Pages & Layers (v1.8; `backend/pages.py`, `migrations/005_pages.sql`, client `model/Pages`, `undo/PageCommands`)
+
+### Storage
+- `pages(id UUID PK, name VARCHAR(128), sort_order INT, layers JSONB, version INT, updated_by, updated_at)`; the migration creates the default page `00000000-0000-0000-0000-000000000001` ("Page-1") when the table is empty.
+- `layers`: `[{"id","name","visible","locked","print","color"}]` (max 64; `color` `#RRGGBB` or null).
+- Objects: `properties.page` = page id (missing -> the default page; unknown -> the client shows it on the first page); `properties.layers` = layer ids of that page. A connector is shown on its shapes' page; container contents on their container's page.
+
+### Client -> Server
+- `{"action":"PAGES_GET","req_id"}`
+- `{"action":"PAGE_UPSERT","req_id","page":{id,name,sort_order,layers},"expected_version":0|n|null}` (0 = must not exist).
+- `{"action":"PAGE_DELETE","req_id","id","expected_version"}`: refused with `NOT_EMPTY` while objects remain (`COALESCE(properties->>'page', default)`), `LAST_PAGE` for the last page; locks every page row in id order.
+
+### Server -> Client
+- `{"event":"PAGES","req_id","pages":[{id,name,sort_order,layers,version,updated_by,updated_at}]}` to everyone after a change (the requester's copy carries its `req_id`); `ERROR` (`CONFLICT` + resync, `NOT_FOUND`, `NOT_EMPTY`, `LAST_PAGE`, `LIMIT`).
+- `INIT_GRAPH` also carries `"pages"` (applied before the objects, so a client never shows every page at once).
+
+### Client conventions (Qt)
+- Page operations are `GraphCommand`s on the drawing's undo stack: `NetPlan.pageOpsBefore/After` run before creates / after deletes. Deleting a page = locked `DELETE` of its objects, then `PAGE_DELETE`; undo = `PAGE_UPSERT(expected 0)`, then `CREATE` of the snapshot.
+- Rule 3 for pages: `PageSet` counts page lists in which another user changed a page; undo / redo is refused when that happened after the command last applied (versions alone are not enough: a re-created page restarts at version 1).
+- New objects get the current page and the user's active layer (local setting); pasted copies drop the source's `page` / `layers`.
+- Layers: hidden when ALL of an object's layers are hidden; locked (not selectable / draggable / editable) when ANY is locked; exports skip objects only on non-printing layers; `color` overrides the shape outline.

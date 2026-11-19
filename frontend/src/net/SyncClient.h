@@ -79,6 +79,10 @@ public:
     // Team-wide validation rules (v1.6): RULES_GET; RULE_UPSERT / RULE_DELETE
     // resolve `cb` on the RULES (or ERROR) reply carrying their req_id.
     void requestRules();
+    // Pages & layers (v1.8): PAGES_GET; PAGE_UPSERT / PAGE_DELETE resolve `cb` on
+    // the PAGES (or ERROR) reply carrying their req_id (the page list is updated first).
+    void requestPages();
+    int sendPageOp(QJsonObject msg, QObject* context, OpCallback cb);
     int sendRuleOp(QJsonObject msg, QObject* context, OpCallback cb);
     // msg must contain "action" (CATEGORY_UPSERT/DELETE, ITEM_UPSERT/DELETE).
     // Without cb: fire-and-forget, returns req_id or 0 if offline.
@@ -110,6 +114,8 @@ signals:
     void conflictReceived(const QString& id, int currentVersion, const QJsonObject& currentProperties);
     void libraryReceived(const QJsonArray& categories, const QString& scope); // "personal" | "shared"
     void rulesReceived(const QJsonArray& rules);
+    // The page list (PAGES event, or the "pages" of INIT_GRAPH - emitted before initGraph).
+    void pagesReceived(const QJsonArray& pages);
     // ERRORs that no pending callback consumed (or fire-and-forget requests).
     void serverError(const QString& code, const QString& message, const QStringList& ids);
 

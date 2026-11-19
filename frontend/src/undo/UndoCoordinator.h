@@ -75,6 +75,8 @@ private:
         int createsInFlight = 0;
         int updateIdx = 0;
         bool deletesDone = false;
+        int pageBeforeIdx = 0;
+        int pageAfterIdx = 0;
     };
 
     void enqueue(Job job);
@@ -84,6 +86,7 @@ private:
     void afterLock();
     void runNext();
     void sendDelete();
+    void sendPageOp(const QJsonObject& op, bool before);
     void succeed();
     void fail(const QString& reason);
     void finish();

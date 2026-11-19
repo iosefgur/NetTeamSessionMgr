@@ -232,6 +232,28 @@ void paintIcon(QPainter& p, const QString& n)
         const qreal y = 17.5;
         p.drawLine(QPointF(back ? 18 : 6, y), QPointF(back ? 5 : 19, y));
         arrowHead(p, QPointF(back ? 3 : 21, y), QPointF(back ? -1 : 1, 0), 4.5);
+    } else if (n == QLatin1String("page_add")) {
+        p.setPen(QPen(kInk, 1.2));
+        p.setBrush(Qt::white);
+        p.drawRect(QRectF(4.5, 3.5, 12, 16));
+        p.setPen(QPen(QColor(0x16, 0xA3, 0x4A), 2.4, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(17, 14), QPointF(17, 22));
+        p.drawLine(QPointF(13, 18), QPointF(21, 18));
+    } else if (n == QLatin1String("layers") || n == QLatin1String("layer_assign")) {
+        // stacked sheets
+        p.setPen(QPen(kBlue, 1.2));
+        for (int i = 2; i >= 0; --i) {
+            QPolygonF sheet;
+            const qreal y = 6 + i * 5;
+            sheet << QPointF(12, y - 4) << QPointF(21, y) << QPointF(12, y + 4) << QPointF(3, y);
+            p.setBrush(i == 0 ? QColor(0xBF, 0xDB, 0xFE) : QColor(Qt::white));
+            p.drawPolygon(sheet);
+        }
+        if (n == QLatin1String("layer_assign")) {
+            p.setPen(QPen(QColor(0x16, 0xA3, 0x4A), 2.2, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(14, 19), QPointF(17, 22));
+            p.drawLine(QPointF(17, 22), QPointF(22, 15));
+        }
     } else if (n == QLatin1String("select_all")) {
         p.setPen(QPen(kBlue, 1.0, Qt::DashLine));
         p.drawRect(QRectF(2.5, 2.5, 19, 19));

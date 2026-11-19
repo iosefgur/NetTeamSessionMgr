@@ -67,6 +67,8 @@ add_library(visio_app STATIC
   src/model/ValidationRules.cpp
   src/model/Clipboard.h
   src/model/Clipboard.cpp
+  src/model/Pages.h
+  src/model/Pages.cpp
   src/model/Validator.h
   src/model/Validator.cpp
   src/model/ObjectSearch.cpp
@@ -86,6 +88,8 @@ add_library(visio_app STATIC
   src/canvas/VisioEdgeItem.cpp
   src/undo/GraphCommands.h
   src/undo/GraphCommands.cpp
+  src/undo/PageCommands.h
+  src/undo/PageCommands.cpp
   src/undo/EditLock.h
   src/undo/EditLock.cpp
   src/undo/UndoCoordinator.h
@@ -110,6 +114,8 @@ add_library(visio_app STATIC
   src/ui/PropertyTable.cpp
   src/ui/ShapeDataDialog.h
   src/ui/ShapeDataDialog.cpp
+  src/ui/LayersDialog.h
+  src/ui/LayersDialog.cpp
   src/ui/StencilItemDialog.h
   src/ui/StencilItemDialog.cpp
   src/ui/Ribbon.h
@@ -172,7 +178,8 @@ if(VISIO_BUILD_TESTS)
   set(tst_connect_LIBS visio_app)
   set(tst_validation_LIBS visio_app)
   set(tst_clipboard_LIBS visio_app)
-  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats tst_findperf tst_connect tst_validation tst_clipboard)
+  set(tst_pages_LIBS visio_app)
+  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats tst_findperf tst_connect tst_validation tst_clipboard tst_pages)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE ${${test_name}_LIBS} Qt6::Test)
     visio_set_warnings(${test_name})

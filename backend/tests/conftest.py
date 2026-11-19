@@ -36,6 +36,8 @@ USERS_MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "migrations" / "
 USER_TABLES = "user_sessions, users"
 RULES_MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "migrations" / "004_validation_rules.sql"
 RULE_TABLES = "validation_rules, validation_rules_seeded"
+PAGES_MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "migrations" / "005_pages.sql"
+PAGE_TABLES = "pages"
 TEST_PASSWORD = "test-password-123"
 SEED_NODE_1 = "11111111-1111-1111-1111-111111111111"
 SEED_NODE_2 = "22222222-2222-2222-2222-222222222222"
@@ -62,11 +64,12 @@ async def _provision(base_url: str, explicit: bool) -> str:
             await admin.close()
     conn = await asyncpg.connect(test_url, timeout=5)
     try:
-        await conn.execute(f"DROP TABLE IF EXISTS graph_edges, graph_objects, {LIBRARY_TABLES}, {USER_TABLES}, {RULE_TABLES} CASCADE")
+        await conn.execute(f"DROP TABLE IF EXISTS graph_edges, graph_objects, {LIBRARY_TABLES}, {USER_TABLES}, {RULE_TABLES}, {PAGE_TABLES} CASCADE")
         await conn.execute(MIGRATION.read_text(encoding="utf-8"))
         await conn.execute(LIBRARY_MIGRATION.read_text(encoding="utf-8"))
         await conn.execute(USERS_MIGRATION.read_text(encoding="utf-8"))
         await conn.execute(RULES_MIGRATION.read_text(encoding="utf-8"))
+        await conn.execute(PAGES_MIGRATION.read_text(encoding="utf-8"))
     finally:
         await conn.close()
     return test_url
@@ -92,10 +95,11 @@ async def db(database_url: str) -> AsyncIterator[asyncpg.Connection]:
     """Direct DB connection with the seed data restored before each test."""
     conn = await asyncpg.connect(database_url)
     await server._init_connection(conn)
-    await conn.execute(f"TRUNCATE graph_edges, graph_objects, {LIBRARY_TABLES}, {USER_TABLES}, {RULE_TABLES} CASCADE")
+    await conn.execute(f"TRUNCATE graph_edges, graph_objects, {LIBRARY_TABLES}, {USER_TABLES}, {RULE_TABLES}, {PAGE_TABLES} CASCADE")
     server.login_throttle.reset()
     seed = MIGRATION.read_text(encoding="utf-8").split("-- Seed", 1)[1].split("\n", 1)[1]
     await conn.execute(seed)
+    await conn.execute(PAGES_MIGRATION.read_text(encoding="utf-8"))  # the default page
     try:
         yield conn
     finally:

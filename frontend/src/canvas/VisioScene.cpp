@@ -5,6 +5,7 @@
 #include "canvas/VisioNodeItem.h"
 #include "core/OrthoRouter.h"
 #include "model/Clipboard.h"
+#include "model/Pages.h"
 #include "net/SyncClient.h"
 
 #include <QDebug>
@@ -231,8 +232,7 @@ void VisioScene::attachToParent(VisioNodeItem* n, const QString& parentId)
     const QJsonObject props = n->properties();
     n->applyProperties(QJsonObject{{QStringLiteral("x"), props.value(QStringLiteral("x"))},
                                    {QStringLiteral("y"), props.value(QStringLiteral("y"))}});
-    if (parentNode->isCollapsed() || !parentNode->isVisible())
-        n->setVisible(false);
+    n->setVisible(nodeShown(n)); // collapsed container / hidden layer
 }
 
 void VisioScene::reparentPending()
@@ -292,6 +292,8 @@ void VisioScene::ensureObject(const ObjectRecord& rec)
     n->setConfirmedProperties(n->properties());
     if (fresh && !rec.parentId.isEmpty())
         attachToParent(n, rec.parentId);
+    if (fresh || rec.properties.contains(kPageKey) || rec.properties.contains(kLayersKey))
+        applyVisibility(n); // page / layers
     if (fresh)
         reparentPending(); // children that arrived before this container
     nodeGeometryChanged(n);
@@ -434,6 +436,16 @@ void VisioScene::loadSnapshot(const QJsonArray& objects, const QJsonArray& edges
     for (const ObjectRecord& r : edgeRecords)
         ensureObject(r);
     m_bulkLoading = false;
+    for (VisioNodeItem* n : std::as_const(m_nodes)) // only the current page (and visible layers)
+        n->setVisible(nodeShown(n));
+    rebuildIndexAndRoutes();
+    growSceneRect(itemsBoundingRect());
+    emit graphReset();
+    showStatus(tr("Loaded %1 objects").arg(m_nodes.size() + m_edges.size()), 3000);
+}
+
+void VisioScene::rebuildIndexAndRoutes()
+{
     m_knownArea.clear();
     m_nodeGrid.clear();
     for (VisioNodeItem* n : std::as_const(m_nodes)) { // positions final after reparenting
@@ -445,9 +457,169 @@ void VisioScene::loadSnapshot(const QJsonArray& objects, const QJsonArray& edges
     m_fullRerouteDue = false;
     m_rerouteTimer->stop();
     rerouteAll(); // each connector exactly once
-    growSceneRect(itemsBoundingRect());
-    emit graphReset();
-    showStatus(tr("Loaded %1 objects").arg(m_nodes.size() + m_edges.size()), 3000);
+}
+
+// ---------------------------------------------------------------------------
+// Pages & layers
+// ---------------------------------------------------------------------------
+
+void VisioScene::setPages(PageSet* pages)
+{
+    m_pages = pages;
+    if (pages && m_sync) {
+        pages->setLocalUser(m_sync->userId());
+        connect(m_sync, &SyncClient::connected, pages, [pages, sync = m_sync] { pages->setLocalUser(sync->userId()); });
+    }
+    if (pages)
+        connect(pages, &PageSet::changed, this, [this] {
+            if (!m_pages)
+                return;
+            // The current page may have been deleted (by anyone): fall back to the first.
+            if (m_pages->loaded() && !m_pages->page(m_currentPage)) {
+                m_shownLayers.clear();
+                setCurrentPage(m_pages->firstPageId());
+                return;
+            }
+            // Only a change of the shown page's layers changes what is visible
+            // (renaming / reordering pages must not re-route thousands of connectors).
+            QVector<Layer> layers;
+            if (const Page* p = m_pages->page(m_currentPage))
+                layers = p->layers;
+            if (layers != m_shownLayers) {
+                m_shownLayers = layers;
+                refreshVisibility();
+            }
+        });
+}
+
+void VisioScene::setCurrentPage(const QString& pageId)
+{
+    if (pageId == m_currentPage) {
+        refreshVisibility();
+        return;
+    }
+    clearSelection();
+    m_currentPage = pageId;
+    m_shownLayers.clear();
+    if (m_pages)
+        if (const Page* p = m_pages->page(pageId))
+            m_shownLayers = p->layers;
+    refreshVisibility();
+    emit currentPageChanged(pageId);
+}
+
+QString VisioScene::pageOfObject(const QString& id) const
+{
+    if (const VisioEdgeItem* e = edge(id)) // a connector is on the page of its shapes
+        return pageOfObject(e->endpoints().sourceNodeId);
+    const VisioNodeItem* n = node(id);
+    while (n && !n->parentObjectId().isEmpty() && node(n->parentObjectId()))
+        n = node(n->parentObjectId()); // contents are on their container's page
+    if (!n)
+        return {};
+    return m_pages ? m_pages->pageOf(n->properties()) : kDefaultPageId;
+}
+
+bool VisioScene::nodeShown(const VisioNodeItem* n) const
+{
+    if (!n)
+        return false;
+    const QGraphicsItem* parent = n->parentItem();
+    if (parent && parent->type() == VisioNodeItem::Type && static_cast<const VisioNodeItem*>(parent)->isCollapsed())
+        return false;
+    if (!m_pages || !m_pages->loaded())
+        return true;
+    // Top level decides the page (children follow their container through Qt).
+    if (!parent && m_pages->pageOf(n->properties()) != (m_currentPage.isEmpty() ? m_pages->firstPageId() : m_currentPage))
+        return false;
+    return !m_pages->hiddenByLayers(n->properties());
+}
+
+void VisioScene::applyVisibility(VisioNodeItem* n)
+{
+    if (!n)
+        return;
+    const bool locked = isLayerLocked(n->id());
+    if (n->flags().testFlag(QGraphicsItem::ItemIsSelectable) == locked) {
+        n->setFlag(QGraphicsItem::ItemIsSelectable, !locked);
+        if (locked)
+            n->setSelected(false);
+    }
+    const bool shown = nodeShown(n);
+    if (n->isVisible() == shown && n->isVisibleTo(n->parentItem()) == shown)
+        return;
+    n->setVisible(shown);
+    if (!m_bulkLoading)
+        nodeGeometryChanged(n); // index + connectors
+}
+
+void VisioScene::refreshVisibility()
+{
+    if (m_destroying)
+        return;
+    bool changed = false;
+    for (VisioNodeItem* n : std::as_const(m_nodes)) {
+        const bool locked = isLayerLocked(n->id());
+        if (n->flags().testFlag(QGraphicsItem::ItemIsSelectable) == locked) {
+            n->setFlag(QGraphicsItem::ItemIsSelectable, !locked);
+            if (locked)
+                n->setSelected(false);
+        }
+        const bool shown = nodeShown(n);
+        if (n->isVisibleTo(n->parentItem()) != shown) {
+            n->setVisible(shown);
+            changed = true;
+        }
+    }
+    for (VisioEdgeItem* e : std::as_const(m_edges)) {
+        const bool locked = isLayerLocked(e->id());
+        if (e->flags().testFlag(QGraphicsItem::ItemIsSelectable) == locked) {
+            e->setFlag(QGraphicsItem::ItemIsSelectable, !locked);
+            if (locked)
+                e->setSelected(false);
+        }
+        if (e->properties().contains(kLayersKey))
+            changed = true; // connector layers are decided in rerouteEdge
+    }
+    if (changed)
+        rebuildIndexAndRoutes(); // one pass (a page switch can show / hide thousands)
+    repaintViews();
+}
+
+bool VisioScene::isLayerLocked(const QString& id) const
+{
+    if (!m_pages)
+        return false;
+    return m_pages->lockedByLayers(currentProperties(id));
+}
+
+QString VisioScene::layerColor(const QJsonObject& properties) const
+{
+    return m_pages ? m_pages->layerColor(properties) : QString();
+}
+
+QRectF VisioScene::visibleItemsBoundingRect() const
+{
+    QRectF r;
+    for (const VisioNodeItem* n : m_nodes)
+        if (n->isVisible())
+            r = r.isNull() ? n->sceneBoundingRect() : r.united(n->sceneBoundingRect());
+    for (const VisioEdgeItem* e : m_edges)
+        if (e->isVisible())
+            r = r.isNull() ? e->sceneBoundingRect() : r.united(e->sceneBoundingRect());
+    return r;
+}
+
+QStringList VisioScene::objectsOnPage(const QString& pageId) const
+{
+    QStringList out;
+    for (const VisioNodeItem* n : m_nodes)
+        if (pageOfObject(n->id()) == pageId)
+            out.append(n->id());
+    for (const VisioEdgeItem* e : m_edges)
+        if (pageOfObject(e->id()) == pageId)
+            out.append(e->id());
+    return out;
 }
 
 void VisioScene::onObjectCreated(const QJsonObject& object, const QJsonObject& edgeJson, const QString& createdBy)
@@ -886,7 +1058,10 @@ void VisioScene::rerouteEdge(VisioEdgeItem* e)
         return;
     VisioNodeItem* s = effectiveEndpoint(e->endpoints().sourceNodeId);
     VisioNodeItem* t = effectiveEndpoint(e->endpoints().targetNodeId);
-    if (!s || !t || s == t) {
+    const bool layerLocked = m_pages && m_pages->lockedByLayers(e->properties());
+    if (e->flags().testFlag(QGraphicsItem::ItemIsSelectable) == layerLocked)
+        e->setFlag(QGraphicsItem::ItemIsSelectable, !layerLocked);
+    if (!s || !t || s == t || (m_pages && m_pages->hiddenByLayers(e->properties()))) {
         e->setVisible(false);
         return;
     }

@@ -30,6 +30,7 @@ from starlette.websockets import WebSocketState
 
 import auth
 import library
+import pages
 import rules
 from library import CategoryIn, ItemIn, LibraryError
 
@@ -167,10 +168,27 @@ class RuleDeleteMsg(_Msg):
     expected_version: int | None = None
 
 
+# ---- pages & layers of the shared drawing (protocol v1.8, see SKILL.md) ----
+class PagesGetMsg(_Msg):
+    action: Literal["PAGES_GET"]
+
+
+class PageUpsertMsg(_Msg):
+    action: Literal["PAGE_UPSERT"]
+    page: pages.PageIn
+    expected_version: int | None = None  # 0: must not exist yet
+
+
+class PageDeleteMsg(_Msg):
+    action: Literal["PAGE_DELETE"]
+    id: uuid.UUID
+    expected_version: int | None = None
+
+
 ClientMessage = Annotated[
     Union[LockMsg, CreateMsg, UpdateMsg, DeleteMsg, UnlockMsg,
           LibraryGetMsg, CategoryUpsertMsg, CategoryDeleteMsg, ItemUpsertMsg, ItemDeleteMsg,
-          RulesGetMsg, RuleUpsertMsg, RuleDeleteMsg],
+          RulesGetMsg, RuleUpsertMsg, RuleDeleteMsg, PagesGetMsg, PageUpsertMsg, PageDeleteMsg],
     Field(discriminator="action"),
 ]
 client_message_adapter: TypeAdapter[ClientMessage] = TypeAdapter(ClientMessage)
@@ -375,6 +393,9 @@ async def load_snapshot(pool: asyncpg.Pool) -> dict[str, Any]:
         "event": "INIT_GRAPH",
         "objects": [object_row_to_dict(r) for r in objects],
         "edges": [edge_row_to_dict(r) for r in edges],
+        # v1.8: the page list comes with the graph, so a client never shows the
+        # objects of every page at once before it knows the pages.
+        "pages": await pages.load_pages(pool),
     }
 
 
@@ -793,7 +814,43 @@ async def handle_rule_delete(pool: asyncpg.Pool, mgr: ConnectionManager, client:
     await _rules_op(pool, mgr, client, msg, lambda: rules.delete_rule(pool, msg.id, msg.expected_version))
 
 
+async def pages_event(pool: asyncpg.Pool, req_id: ReqId = None) -> dict[str, Any]:
+    return {"event": "PAGES", "req_id": req_id, "pages": await pages.load_pages(pool)}
+
+
+async def _pages_op(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: _Msg, op: Any) -> None:
+    """One page mutation, then the full page list to everyone (the requester's
+    copy carries its req_id). On a version conflict the requester is resynced."""
+    action = getattr(msg, "action", None)
+    try:
+        await op()
+    except pages.PageError as exc:
+        mgr.unicast(client, error_event(exc.code, exc.message, action=action, req_id=msg.req_id, ids=exc.ids))
+        if exc.code in ("CONFLICT", "NOT_FOUND"):
+            mgr.unicast(client, await pages_event(pool))
+        return
+    event = await pages_event(pool)
+    mgr.broadcast(event, exclude=client)
+    mgr.unicast(client, {**event, "req_id": msg.req_id})
+
+
+async def handle_pages_get(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: PagesGetMsg) -> None:
+    mgr.unicast(client, await pages_event(pool, msg.req_id))
+
+
+async def handle_page_upsert(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: PageUpsertMsg) -> None:
+    await _pages_op(pool, mgr, client, msg,
+                    lambda: pages.upsert_page(pool, client.user_id, msg.page, msg.expected_version))
+
+
+async def handle_page_delete(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: PageDeleteMsg) -> None:
+    await _pages_op(pool, mgr, client, msg, lambda: pages.delete_page(pool, msg.id, msg.expected_version))
+
+
 HANDLERS = {
+    "PAGES_GET": handle_pages_get,
+    "PAGE_UPSERT": handle_page_upsert,
+    "PAGE_DELETE": handle_page_delete,
     "RULES_GET": handle_rules_get,
     "RULE_UPSERT": handle_rule_upsert,
     "RULE_DELETE": handle_rule_delete,
@@ -851,6 +908,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await library.ensure_schema(pool)  # idempotent; upgrades databases created before 002
     await auth.ensure_schema(pool)  # idempotent; upgrades databases created before 003
     await rules.ensure_schema(pool)  # idempotent; upgrades databases created before 004
+    await pages.ensure_schema(pool)  # idempotent; adds the default page (005)
     manager = ConnectionManager()
     app.state.pool = pool
     app.state.manager = manager

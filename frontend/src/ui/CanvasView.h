@@ -51,6 +51,8 @@ public:
     static constexpr int kMaxViews = 50;
     static constexpr int kSettleMs = 600;
     void markView(const QString& label); // after a zoom command: record the current view
+    void restoreView(const ViewState& state, const QString& label); // e.g. a page's last view
+    QPointF viewCenter() const; // scene point in the middle of the window
     void clearViewHistory();             // new session
     bool canGoBack() const;
     bool canGoForward() const;

@@ -1,8 +1,10 @@
 #include "undo/GraphCommands.h"
 
 #include "canvas/VisioScene.h"
+#include "model/Pages.h"
 #include "net/SyncClient.h"
 
+#include <QJsonArray>
 #include <QSet>
 
 namespace visio {
@@ -232,8 +234,17 @@ CreateObjectsCommand::CreateObjectsCommand(VisioScene* scene, const QVector<Obje
     : GraphCommand(scene, text)
     , m_records(records)
 {
-    for (ObjectRecord& r : m_records)
+    // New objects go to the page being shown (and its active layer), unless the
+    // caller placed them already (undo snapshots, imports of other pages).
+    const QString page = scene ? scene->currentPage() : QString();
+    const QString layer = scene ? scene->activeLayer() : QString();
+    for (ObjectRecord& r : m_records) {
         r.lockedBy.clear();
+        if (!page.isEmpty() && r.parentId.isEmpty() && !r.properties.contains(kPageKey))
+            r.properties.insert(kPageKey, page);
+        if (!layer.isEmpty() && !r.properties.contains(kLayersKey))
+            r.properties.insert(kLayersKey, QJsonArray{layer});
+    }
 }
 
 QStringList CreateObjectsCommand::ids() const
