@@ -138,3 +138,28 @@ description: Canonical JSON WebSocket message contract, PostgreSQL schema, and l
 ## Limits (v1.5)
 - `ids` lists (LOCK, UNLOCK, DELETE) accept up to **20000** UUIDs per message (`MAX_IDS_PER_MESSAGE`), so undoing a File > Import (one `CreateObjectsCommand`, up to 20000 objects) can lock and delete everything in one step. Raised from 1000; no message shape changed.
 - Clients may pipeline CREATE messages (the UndoCoordinator keeps up to 200 in flight): the server handles one socket's messages in order, so a parent CREATE sent first exists before its children's.
+
+## Validation Rules (v1.6; `backend/rules.py`, `migrations/004_validation_rules.sql`, client `model/ValidationRules`, `model/Validator`)
+Team-wide rules for the Problems pane. The server only stores/broadcasts them; every client evaluates them locally.
+
+### Storage
+- `validation_rules(id UUID PK, name VARCHAR(128), kind VARCHAR(32), severity 'error'|'warning'|'info', enabled BOOL, params JSONB, sort_order INT, version INT, updated_by, updated_at)`.
+- Default rules (`rules.DEFAULT_RULES`) are inserted once (`validation_rules_seeded`); deleting them all does not re-seed.
+
+### Client -> Server
+- `{"action":"RULES_GET","req_id":1}`
+- `{"action":"RULE_UPSERT","req_id":2,"rule":{"id","name","kind","severity","enabled","params","sort_order"},"expected_version":3}` - `expected_version` null: no check; `0`: the rule must not exist yet (create / undo of a delete); `n`: must be at version n.
+- `{"action":"RULE_DELETE","req_id":3,"id":"uuid","expected_version":3}`
+- `kind` is one of: `unconnected`, `required`, `pattern`, `port_capacity`, `unique`, `ends_equal`, `same_subnet`, `link_matches_ends`, `interface_unique`, `link_required` (anything else -> `INVALID_MESSAGE`). `params`: at most 32 entries of text / number / bool / null or lists of those.
+
+### Server -> Client
+- `{"event":"RULES","req_id":...,"rules":[{..., "version", "updated_by", "updated_at"}]}` - the requester's reply carries its `req_id`; after every change the full list is broadcast to all other connections with `req_id: null`.
+- Errors: `CONFLICT` (stale `expected_version`; the requester is resynced with a `RULES` event), `NOT_FOUND`, `LIMIT` (500 rules).
+
+### Rule params (kind -> keys)
+- shape rules: `applies_to` (list of shape kinds; empty = every non-container shape) plus `unconnected`: -, `required`: `property`, `pattern`: `property`, `preset` (`ipv4` | `ipv4_cidr` | `hostname` | `mac` | `interface` | `custom`), `pattern`, `allow_empty`, `port_capacity`: `property` (default `port_count`), `unique`: `property`, `ignore_case`.
+- connector rules: `ends_equal`: `property`, `ignore_empty`; `same_subnet`: `property`, `prefix`; `link_matches_ends`: `link_property`, `device_property`; `interface_unique`: -; `link_required`: `property`.
+
+### Connector Data
+- Connectors carry Shape-Data-like values in `properties.data`: defaults `source_interface`, `target_interface`, `speed`, `vlan` (new connectors are created with them; no message shape changed).
+

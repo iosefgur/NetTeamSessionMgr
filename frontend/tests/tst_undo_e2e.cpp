@@ -11,6 +11,7 @@
 #include "canvas/VisioScene.h"
 #include "model/LibraryHistory.h"
 #include "model/StencilLibrary.h"
+#include "model/ValidationRules.h"
 #include "io/CsvFormat.h"
 #include "net/AuthClient.h"
 #include "net/SyncClient.h"
@@ -576,6 +577,56 @@ private slots:
         const VisioEdgeItem* e = a.scene.edge(edgeId);
         QCOMPARE(e->endpoints().sourcePort, QString("EAST")); // right shape is mostly to the right
         QCOMPARE(e->endpoints().targetPort, QString("WEST"));
+    }
+
+    // Team-wide validation rules: shared live, and undo never overwrites a newer edit.
+    void sharedRulesUndoAcrossUsers()
+    {
+        Client a(QStringLiteral("E2E_RA_") + uid().left(6));
+        Client b(QStringLiteral("E2E_RB_") + uid().left(6));
+        RuleSet ra, rb;
+        QObject::connect(&a.sync, &SyncClient::rulesReceived, &ra, &RuleSet::setFromJson);
+        QObject::connect(&b.sync, &SyncClient::rulesReceived, &rb, &RuleSet::setFromJson);
+        a.sync.requestRules();
+        b.sync.requestRules();
+        QTRY_VERIFY_WITH_TIMEOUT(ra.loaded() && rb.loaded(), 5000);
+        RuleHistory ha(&ra, &a.sync), hb(&rb, &b.sync);
+        QString lastA, lastB;
+        QObject::connect(&ha, &RuleHistory::statusMessage, &ha, [&lastA](const QString& m, int) { lastA = m; });
+        QObject::connect(&hb, &RuleHistory::statusMessage, &hb, [&lastB](const QString& m, int) { lastB = m; });
+
+        ValidationRule r;
+        r.id = uid();
+        r.name = QStringLiteral("VLAN required ") + r.id.left(4);
+        r.kind = QStringLiteral("link_required");
+        r.severity = QStringLiteral("error");
+        r.params = QJsonObject{{"property", "vlan"}};
+        ha.submit(new RuleCommand(r.id, {}, r.toJson(), "Add rule"));
+        QTRY_VERIFY_WITH_TIMEOUT(rb.rule(r.id) != nullptr, 5000); // B sees A's rule
+        QTRY_VERIFY(ha.canUndo());
+
+        // B disables it; A's undo (delete) must now be refused.
+        ValidationRule off = *rb.rule(r.id);
+        off.enabled = false;
+        hb.submit(new RuleCommand(r.id, rb.rule(r.id)->toJson(), off.toJson(), "Disable"));
+        QTRY_VERIFY_WITH_TIMEOUT(ra.rule(r.id) && !ra.rule(r.id)->enabled, 5000);
+        QTRY_VERIFY(!hb.busy());
+        ha.undo();
+        QVERIFY2(lastA.contains("Not saved"), qPrintable(lastA));
+        QVERIFY(ra.rule(r.id) != nullptr);
+
+        // B undoes the disable; now A's undo works and removes the rule for everyone.
+        hb.undo();
+        QTRY_VERIFY_WITH_TIMEOUT(ra.rule(r.id) && ra.rule(r.id)->enabled, 5000);
+        QTRY_VERIFY(!hb.busy());
+        ha.undo();
+        QTRY_VERIFY_WITH_TIMEOUT(rb.rule(r.id) == nullptr, 5000);
+        QTRY_VERIFY(ha.canRedo());
+        ha.redo(); // and back (re-created with the same id)
+        QTRY_VERIFY_WITH_TIMEOUT(rb.rule(r.id) != nullptr, 5000);
+        QTRY_VERIFY(!ha.busy());
+        ha.undo(); // leave the shared database clean
+        QTRY_VERIFY_WITH_TIMEOUT(rb.rule(r.id) == nullptr, 5000);
     }
 };
 

@@ -97,6 +97,16 @@ void SyncClient::requestLibrary(const QString& scope)
                      {QStringLiteral("scope"), scope}});
 }
 
+void SyncClient::requestRules()
+{
+    send(QJsonObject{{QStringLiteral("action"), QStringLiteral("RULES_GET")}, {QStringLiteral("req_id"), nextReqId()}});
+}
+
+int SyncClient::sendRuleOp(QJsonObject msg, QObject* context, OpCallback cb)
+{
+    return sendLibraryOp(std::move(msg), context, std::move(cb)); // same request/reply handling
+}
+
 int SyncClient::sendLibraryOp(QJsonObject msg, QObject* context, OpCallback cb)
 {
     const int reqId = nextReqId();
@@ -105,13 +115,13 @@ int SyncClient::sendLibraryOp(QJsonObject msg, QObject* context, OpCallback cb)
         m_ops.insert(reqId, PendingOp{OpKind::Library, context, context != nullptr, std::move(cb), QString()});
     if (!send(msg)) {
         if (!m_ops.contains(reqId)) {
-            emit serverError(QStringLiteral("DISCONNECTED"), tr("not connected; library change not saved"), {});
+            emit serverError(QStringLiteral("DISCONNECTED"), tr("not connected; change not saved"), {});
             return 0;
         }
         QTimer::singleShot(0, this, [this, reqId] {
             OpResult r;
             r.errorCode = QStringLiteral("DISCONNECTED");
-            r.message = tr("not connected; library change not saved");
+            r.message = tr("not connected; change not saved");
             resolveOp(reqId, r);
         });
         return reqId;
@@ -437,6 +447,13 @@ void SyncClient::onTextMessage(const QString& text)
                              msg.value(QStringLiteral("scope")).toString(QStringLiteral("personal")));
         // Resolve after the model was updated. After a CONFLICT the ERROR (same
         // req_id) already resolved the op, so this reload finds nothing.
+        if (const auto reqId = reqIdOf(msg)) {
+            OpResult r;
+            r.success = true;
+            resolveOp(*reqId, r);
+        }
+    } else if (event == QLatin1String("RULES")) {
+        emit rulesReceived(msg.value(QStringLiteral("rules")).toArray());
         if (const auto reqId = reqIdOf(msg)) {
             OpResult r;
             r.success = true;

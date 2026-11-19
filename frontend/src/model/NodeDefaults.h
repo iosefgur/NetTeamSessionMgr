@@ -48,6 +48,31 @@ inline QJsonObject withDefaultNodeData(const QJsonObject& data)
     return out;
 }
 
+// ---- Connector Data (per link): interface at each end, link speed, VLAN ----
+inline const QString kLinkSourceInterface = QStringLiteral("source_interface");
+inline const QString kLinkTargetInterface = QStringLiteral("target_interface");
+inline const QString kLinkSpeed = QStringLiteral("speed");
+inline const QString kLinkVlan = QStringLiteral("vlan");
+
+inline QStringList defaultConnectorDataKeys()
+{
+    return {kLinkSourceInterface, kLinkTargetInterface, kLinkSpeed, kLinkVlan};
+}
+
+inline QJsonObject defaultConnectorData()
+{
+    return QJsonObject{{kLinkSourceInterface, QString()}, {kLinkTargetInterface, QString()},
+                       {kLinkSpeed, QString()},           {kLinkVlan, QString()}};
+}
+
+inline QJsonObject withDefaultConnectorData(const QJsonObject& data)
+{
+    QJsonObject out = defaultConnectorData();
+    for (auto it = data.constBegin(); it != data.constEnd(); ++it)
+        out.insert(it.key(), it.value());
+    return out;
+}
+
 // Keys of `data` for display: default properties first (in their order), then the rest A-Z.
 inline QStringList orderedDataKeys(const QJsonObject& data)
 {

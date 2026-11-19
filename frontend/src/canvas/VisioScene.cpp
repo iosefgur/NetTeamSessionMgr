@@ -1112,6 +1112,14 @@ void VisioScene::drawBackground(QPainter* painter, const QRectF& rect)
     painter->drawLines(major);
 }
 
+void VisioScene::setProblemMarkers(const QHash<QString, QString>& markers)
+{
+    if (markers == m_problems)
+        return;
+    m_problems = markers;
+    repaintViews();
+}
+
 void VisioScene::setSearchHits(const QStringList& ids)
 {
     if (ids == m_searchHits)
@@ -1154,6 +1162,46 @@ void VisioScene::drawForeground(QPainter* painter, const QRectF& rect)
                 painter->setPen(halo);
                 painter->drawPath(e->mapToScene(e->path()));
             }
+        }
+        painter->restore();
+    }
+
+    if (!m_problems.isEmpty()) {
+        // A small "!" badge at the top-right corner of shapes / the middle of connectors.
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        const qreal zoom = viewScale();
+        const qreal r = 9.0 / zoom; // constant size on screen
+        QFont f = painter->font();
+        f.setBold(true);
+        f.setPointSizeF(std::max(1.0, 9.0 / zoom));
+        painter->setFont(f);
+        for (auto it = m_problems.constBegin(); it != m_problems.constEnd(); ++it) {
+            QPointF at;
+            if (const VisioNodeItem* n = node(it.key())) {
+                if (!n->isVisible())
+                    continue;
+                at = n->bodySceneRect().topRight();
+            } else if (const VisioEdgeItem* e = edge(it.key())) {
+                if (!e->isVisible() || e->route().size() < 2)
+                    continue;
+                const QPolygonF route = e->route();
+                at = (route.at(route.size() / 2 - (route.size() % 2 ? 0 : 1)) + route.at(route.size() / 2)) / 2;
+            } else {
+                continue;
+            }
+            const QRectF badge(at.x() - r, at.y() - r, 2 * r, 2 * r);
+            if (!badge.intersects(rect))
+                continue;
+            const QColor c = it.value() == QLatin1String("error")     ? QColor(0xDC, 0x26, 0x26)
+                             : it.value() == QLatin1String("warning") ? QColor(0xF5, 0x9E, 0x0B)
+                                                                      : QColor(0x25, 0x63, 0xEB);
+            painter->setPen(QPen(Qt::white, 1.5 / zoom));
+            painter->setBrush(c);
+            painter->drawEllipse(badge);
+            painter->setPen(Qt::white);
+            painter->drawText(badge, Qt::AlignCenter, it.value() == QLatin1String("info") ? QStringLiteral("i")
+                                                                                          : QStringLiteral("!"));
         }
         painter->restore();
     }

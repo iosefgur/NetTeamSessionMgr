@@ -76,6 +76,10 @@ public:
     // ---- per-user stencil library (fire-and-forget; reply is a LIBRARY event) ----
     // scope: "personal" (this user's library) or "shared" (team-wide catalog).
     void requestLibrary(const QString& scope = QStringLiteral("personal"));
+    // Team-wide validation rules (v1.6): RULES_GET; RULE_UPSERT / RULE_DELETE
+    // resolve `cb` on the RULES (or ERROR) reply carrying their req_id.
+    void requestRules();
+    int sendRuleOp(QJsonObject msg, QObject* context, OpCallback cb);
     // msg must contain "action" (CATEGORY_UPSERT/DELETE, ITEM_UPSERT/DELETE).
     // Without cb: fire-and-forget, returns req_id or 0 if offline.
     // With cb: always returns a req_id; cb gets success when the LIBRARY reply
@@ -105,6 +109,7 @@ signals:
     void objectsDeleted(const QStringList& ids, const QString& deletedBy);
     void conflictReceived(const QString& id, int currentVersion, const QJsonObject& currentProperties);
     void libraryReceived(const QJsonArray& categories, const QString& scope); // "personal" | "shared"
+    void rulesReceived(const QJsonArray& rules);
     // ERRORs that no pending callback consumed (or fire-and-forget requests).
     void serverError(const QString& code, const QString& message, const QStringList& ids);
 

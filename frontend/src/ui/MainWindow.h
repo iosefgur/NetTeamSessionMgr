@@ -54,6 +54,11 @@ public slots:
     void connectSelectedShapes();                  // exactly two shapes selected
     void connectShapes(const QString& sourceId, const QString& targetId);
 
+    // Network validation (Problems pane, team-wide rules).
+    void runValidation();
+    void showRulesDialog();
+    void bulkEdit(const QStringList& ids); // set/remove one data value on many objects (one undo step)
+
     // File > Import / Export (Visio drawings & templates, CSV, SVG, EMF, DXF).
     // An import is added to the shared diagram as ONE undoable step.
     void importDiagram();
@@ -147,6 +152,11 @@ private:
     QAction* m_pointerAction = nullptr;
     QAction* m_connectorAction = nullptr;
     QAction* m_connectShapesAction = nullptr; // enabled with exactly two shapes selected
+    class RuleSet* m_rules = nullptr;          // child
+    class RuleHistory* m_ruleHistory = nullptr; // child
+    class ProblemsPane* m_problems = nullptr;
+    class QDockWidget* m_problemsDock = nullptr;
+    class QTimer* m_validateTimer = nullptr;   // child: debounced re-check
     QAction* m_moveAction = nullptr;
     FindPane* m_findPane = nullptr;       // inside a dock
     class QDockWidget* m_findDock = nullptr;

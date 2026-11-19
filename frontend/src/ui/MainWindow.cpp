@@ -13,7 +13,12 @@
 #include "model/LibraryHistory.h"
 #include "model/NodeDefaults.h"
 #include "model/ObjectSearch.h"
+#include "ui/BulkEditDialog.h"
 #include "ui/ConnectDialog.h"
+#include "ui/ProblemsPane.h"
+#include "ui/RulesDialog.h"
+#include "model/ValidationRules.h"
+#include "model/Validator.h"
 #include "ui/FindPane.h"
 #include "io/ImportCommon.h"
 #include "ui/FormatDialogs.h"
@@ -80,6 +85,16 @@ QJsonObject shapeDataOf(const VisioNodeItem* n)
     return n->isContainer() ? data : withDefaultNodeData(data);
 }
 
+// Shape Data of a shape / Connector Data of a connector, with the default keys.
+QJsonObject objectDataOf(const VisioScene* scene, const QString& id)
+{
+    if (const VisioNodeItem* n = scene->node(id))
+        return shapeDataOf(n);
+    if (const VisioEdgeItem* e = scene->edge(id))
+        return withDefaultConnectorData(e->properties().value(QStringLiteral("data")).toObject());
+    return {};
+}
+
 QString displayName(const QString& shape)
 {
     if (shape.isEmpty())
@@ -123,6 +138,57 @@ MainWindow::MainWindow(QWidget* parent)
     m_findDock->setWidget(m_findPane);
     addDockWidget(Qt::RightDockWidgetArea, m_findDock);
     m_findDock->hide();
+
+    // Problems pane: network validation against the team's rules.
+    m_rules = new RuleSet(this);
+    m_ruleHistory = new RuleHistory(m_rules, m_sync, this);
+    m_problemsDock = new QDockWidget(tr("Problems"), this);
+    m_problemsDock->setObjectName(QStringLiteral("problemsDock"));
+    m_problemsDock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable |
+                                QDockWidget::DockWidgetFloatable);
+    m_problems = new ProblemsPane(m_problemsDock);
+    m_problemsDock->setWidget(m_problems);
+    addDockWidget(Qt::BottomDockWidgetArea, m_problemsDock);
+    m_problemsDock->hide();
+    m_validateTimer = new QTimer(this);
+    m_validateTimer->setSingleShot(true);
+    m_validateTimer->setInterval(400);
+    connect(m_validateTimer, &QTimer::timeout, this, &MainWindow::runValidation);
+    auto scheduleValidation = [this] {
+        if (m_problemsDock->isVisible())
+            m_validateTimer->start();
+    };
+    connect(m_scene, &VisioScene::objectChanged, m_validateTimer, scheduleValidation);
+    connect(m_scene, &VisioScene::objectsChanged, m_validateTimer, scheduleValidation);
+    connect(m_scene, &VisioScene::graphReset, m_validateTimer, scheduleValidation);
+    connect(m_rules, &RuleSet::changed, m_validateTimer, scheduleValidation);
+    connect(m_sync, &SyncClient::rulesReceived, m_rules, &RuleSet::setFromJson);
+    connect(m_ruleHistory, &RuleHistory::statusMessage, this, &MainWindow::showStatus);
+    connect(m_problemsDock, &QDockWidget::visibilityChanged, this, [this](bool visible) {
+        if (visible)
+            runValidation();
+        else
+            m_scene->setProblemMarkers({});
+    });
+    connect(m_problems, &ProblemsPane::selectRequested, this, &MainWindow::selectObjects);
+    connect(m_problems, &ProblemsPane::zoomRequested, this, [this](const QString& id) {
+        selectObjects({id}, false);
+        QRectF r;
+        if (const VisioNodeItem* n = m_scene->node(id))
+            r = n->bodySceneRect();
+        else if (const VisioEdgeItem* e = m_scene->edge(id))
+            r = e->sceneBoundingRect();
+        if (!r.isNull())
+            m_view->zoomToRect(r, std::max(r.width(), r.height()) * 1.5 + 120);
+    });
+    connect(m_problems, &ProblemsPane::bulkEditRequested, this, [this] {
+        QStringList ids = m_problems->selectedObjectIds();
+        if (ids.isEmpty())
+            ids = selectedIds(ApplyTo::Both);
+        bulkEdit(ids);
+    });
+    connect(m_problems, &ProblemsPane::rulesRequested, this, &MainWindow::showRulesDialog);
+    connect(m_problems, &ProblemsPane::recheckRequested, this, &MainWindow::runValidation);
     connect(m_findPane, &FindPane::hitsChanged, m_scene, &VisioScene::setSearchHits);
     connect(m_findPane, &FindPane::selectRequested, this, &MainWindow::selectObjects);
     connect(m_findPane, &FindPane::editRequested, this, &MainWindow::editFoundObject);
@@ -186,6 +252,7 @@ MainWindow::MainWindow(QWidget* parent)
         m_ribbon->setUserText(m_userId);
         m_sync->requestLibrary(QStringLiteral("personal"));
         m_sync->requestLibrary(QStringLiteral("shared"));
+        m_sync->requestRules();
         m_palette->history()->clear(); // the library may have changed while we were away
         m_palette->updateActions();
     });
@@ -224,9 +291,17 @@ MainWindow::~MainWindow()
     for (QObject* src : {static_cast<QObject*>(m_sync), static_cast<QObject*>(m_scene),
                          static_cast<QObject*>(m_coordinator), static_cast<QObject*>(m_undoStack),
                          static_cast<QObject*>(m_view), static_cast<QObject*>(m_library), static_cast<QObject*>(m_sharedLibrary),
-                         static_cast<QObject*>(m_findPane), static_cast<QObject*>(m_findDock)})
+                         static_cast<QObject*>(m_findPane), static_cast<QObject*>(m_findDock),
+                         static_cast<QObject*>(m_problems), static_cast<QObject*>(m_problemsDock),
+                         static_cast<QObject*>(m_rules), static_cast<QObject*>(m_ruleHistory),
+                         static_cast<QObject*>(m_validateTimer)})
         if (src)
             src->disconnect(this);
+    if (m_validateTimer)
+        m_validateTimer->stop();
+    delete m_problemsDock; // its visibility handler touches the scene
+    m_problemsDock = nullptr;
+    m_problems = nullptr;
 
     delete m_palette; // references library and sync
     m_palette = nullptr;
@@ -448,6 +523,23 @@ void MainWindow::buildActions()
     toolsGroup->addLargeAction(m_moveAction);
     toolsGroup->addLargeAction(m_connectorAction);
     toolsGroup->addLargeAction(m_connectShapesAction);
+
+    QAction* problemsAct = makeAction(QStringLiteral("problems"), tr("Problems"),
+                                      tr("Problems (F8): check the network against the team's rules"));
+    problemsAct->setCheckable(true);
+    problemsAct->setShortcut(QKeySequence(Qt::Key_F8));
+    connect(problemsAct, &QAction::toggled, this, [this](bool on) { m_problemsDock->setVisible(on); });
+    connect(m_problemsDock, &QDockWidget::visibilityChanged, problemsAct, &QAction::setChecked);
+    QAction* rulesAct = makeAction(QStringLiteral("rules"), tr("Rules"), tr("Edit the team's validation rules"));
+    connect(rulesAct, &QAction::triggered, this, &MainWindow::showRulesDialog);
+    QAction* bulkAct = makeAction(QStringLiteral("bulk_edit"), tr("Bulk Edit"),
+                                  tr("Bulk Edit: set or remove a Shape/Connector Data value on all selected objects"));
+    connect(bulkAct, &QAction::triggered, this, [this] { bulkEdit(selectedIds(ApplyTo::Both)); });
+    m_needsSelection << bulkAct;
+    RibbonGroup* validateGroup = m_ribbon->addGroup(home, tr("Validate"));
+    validateGroup->addLargeAction(problemsAct);
+    validateGroup->addLargeAction(rulesAct);
+    validateGroup->addLargeAction(bulkAct);
     setTool(m_scene->connectorTool() ? Tool::Connector : Tool::Pointer);
 
     // Connector: routing style, arrows, full properties dialog (connectors only).
@@ -674,6 +766,8 @@ void MainWindow::clearSessionView()
     m_library->setFromJson({});
     m_sharedLibrary->setFromJson({});
     m_palette->history()->clear();
+    m_rules->setFromJson({});
+    m_ruleHistory->stack()->clear();
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,6 +1451,96 @@ void MainWindow::onStencilDropped(const QJsonObject& item, const QPointF& sceneP
                                                                  tr("Add %1").arg(label)));
 }
 
+void MainWindow::runValidation()
+{
+    const GraphView graph = graphViewOf(m_scene);
+    const QVector<ValidationIssue> issues = validate(graph, m_rules->rules());
+    QHash<QString, QString> names;
+    QHash<QString, QString> nodeName;
+    for (const GraphView::Node& n : graph.nodes)
+        nodeName.insert(n.id, n.label.isEmpty() ? n.shape : n.label);
+    QHash<QString, QString> markers;
+    auto rank = [](const QString& s) { return s == QLatin1String("error") ? 0 : s == QLatin1String("warning") ? 1 : 2; };
+    QHash<QString, const GraphView::Edge*> edgeById;
+    for (const GraphView::Edge& e : graph.edges)
+        edgeById.insert(e.id, &e);
+    for (const ValidationIssue& i : issues) {
+        if (i.objectId.isEmpty())
+            continue;
+        if (!names.contains(i.objectId)) {
+            if (const GraphView::Edge* e = edgeById.value(i.objectId))
+                names.insert(i.objectId, e->label.isEmpty() ? QStringLiteral("%1 → %2").arg(
+                                                                  nodeName.value(e->source), nodeName.value(e->target))
+                                                            : e->label);
+            else
+                names.insert(i.objectId, nodeName.value(i.objectId));
+        }
+        const QString worst = markers.value(i.objectId);
+        if (worst.isEmpty() || rank(i.severity) < rank(worst))
+            markers.insert(i.objectId, i.severity);
+    }
+    m_problems->setIssues(issues, names);
+    m_scene->setProblemMarkers(m_problemsDock->isVisible() ? markers : QHash<QString, QString>());
+}
+
+void MainWindow::showRulesDialog()
+{
+    if (!m_rules->loaded()) {
+        if (!m_sync->isConnected()) {
+            showStatus(tr("Connect to the server first: the rules are shared by the team"), 5000);
+            return;
+        }
+        m_sync->requestRules();
+    }
+    // Keys offered in the property pickers: defaults + everything used in the diagram.
+    QStringList shapeKeys = defaultNodeDataKeys(), linkKeys = defaultConnectorDataKeys();
+    for (const VisioNodeItem* n : m_scene->allNodes())
+        for (const QString& k : n->properties().value(QStringLiteral("data")).toObject().keys())
+            if (!shapeKeys.contains(k))
+                shapeKeys.append(k);
+    for (const VisioEdgeItem* e : m_scene->allEdges())
+        for (const QString& k : e->properties().value(QStringLiteral("data")).toObject().keys())
+            if (!linkKeys.contains(k))
+                linkKeys.append(k);
+    RulesDialog dlg(m_rules, m_ruleHistory, shapeKeys, linkKeys, this);
+    dlg.exec();
+}
+
+void MainWindow::bulkEdit(const QStringList& requested)
+{
+    QStringList ids;
+    for (const QString& id : requested)
+        if (m_scene->containsObject(id))
+            ids.append(id);
+    if (ids.isEmpty()) {
+        showStatus(tr("Select the shapes / connectors to edit first (e.g. a rule in the Problems pane)"), 5000);
+        return;
+    }
+    BulkEditDialog dlg(m_scene, ids, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    auto lock = beginEdit(ids, tr("the selected objects"));
+    if (!lock)
+        return;
+    QVector<MultiPropertyCommand::Change> changes;
+    for (const QString& id : std::as_const(ids)) {
+        if (!m_scene->containsObject(id)) // deleted while the dialog was open
+            continue;
+        const QJsonObject before = m_scene->currentProperties(id).value(QStringLiteral("data")).toObject();
+        const QJsonObject after = BulkEditDialog::applyTo(before, dlg.action(), dlg.key(), dlg.value());
+        if (after != before)
+            changes.append({id, QJsonObject{{QStringLiteral("data"), before}}, QJsonObject{{QStringLiteral("data"), after}}});
+    }
+    if (changes.isEmpty()) {
+        showStatus(tr("Nothing to change"), 4000);
+        return;
+    }
+    const QString text = dlg.action() == BulkEditDialog::Action::Remove
+                             ? tr("Remove %1 from %2 objects").arg(dlg.key()).arg(changes.size())
+                             : tr("Set %1 on %2 objects").arg(dlg.key()).arg(changes.size());
+    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, text), lock->takeIds());
+}
+
 void MainWindow::connectToDialog(const QString& sourceId)
 {
     if (!m_scene->node(sourceId))
@@ -1405,7 +1589,8 @@ void MainWindow::onConnectionRequested(const QString& sourceId, const QString& s
     rec.id = newUuid();
     rec.objectType = kTypeEdge;
     rec.properties = QJsonObject{{QStringLiteral("waypoints"), QJsonArray()},
-                                 {QStringLiteral("style"), QStringLiteral("orthogonal")}};
+                                 {QStringLiteral("style"), QStringLiteral("orthogonal")},
+                                 {QStringLiteral("data"), defaultConnectorData()}};
     rec.endpoints.sourceNodeId = sourceId;
     rec.endpoints.targetNodeId = targetId;
     rec.endpoints.sourcePort = sourcePort;
@@ -1452,6 +1637,7 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
     QAction* editDataAct = nullptr;
     QAction* fontAct = nullptr;
     QAction* connPropsAct = nullptr;
+    QAction* connDataAct = nullptr;
     QAction* connTextAct = nullptr;
     QHash<QAction*, QString> dataValueActs; // action -> property key
 
@@ -1499,6 +1685,7 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
         connTextAct = menu.addAction(tr("Edit Text..."));
         fontAct = menu.addAction(visioIcon(QStringLiteral("text")), tr("Font..."));
         connPropsAct = menu.addAction(visioIcon(QStringLiteral("connect")), tr("Connector Properties..."));
+        connDataAct = menu.addAction(tr("Connector Data..."));
         menu.addSeparator();
         resetAct = menu.addAction(tr("Reset Routing"));
         resetAct->setEnabled(e->hasManualWaypoints());
@@ -1528,6 +1715,8 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
         showFontDialog();
     } else if (chosen == connPropsAct) {
         showConnectorDialog();
+    } else if (chosen && chosen == connDataAct) {
+        editShapeDataTable(objectId);
     } else if (chosen == connTextAct) {
         editConnectorLabel(objectId);
     } else if (chosen == collapseAct) {
@@ -1579,12 +1768,11 @@ void MainWindow::renameObject(const QString& id)
 
 void MainWindow::submitShapeData(const QString& id, const QJsonObject& newData, const QString& text, EditLock* lock)
 {
-    VisioNodeItem* n = m_scene->node(id); // may have been deleted while a dialog was open
-    if (!n)
+    if (!m_scene->containsObject(id)) // may have been deleted while a dialog was open
         return;
-    const QJsonObject before = n->properties().value(QStringLiteral("data")).toObject();
+    const QJsonObject before = m_scene->currentProperties(id).value(QStringLiteral("data")).toObject();
     // Unchanged, or only the not-yet-stored default properties were filled in.
-    if (before == newData || newData == shapeDataOf(n))
+    if (before == newData || newData == objectDataOf(m_scene, id))
         return;
     // Properties merge shallowly (client applyProperties and server `properties || delta`),
     // so the whole "data" object is the delta. Always send an object, never null: the
@@ -1642,19 +1830,20 @@ void MainWindow::editShapeDataValue(const QString& id, const QString& key)
 
 void MainWindow::editShapeDataTable(const QString& id)
 {
-    if (!m_scene->node(id))
+    const bool connector = m_scene->edge(id) != nullptr;
+    if (!m_scene->containsObject(id))
         return;
-    auto lock = beginEdit({id}, tr("the Shape Data"));
+    auto lock = beginEdit({id}, connector ? tr("the Connector Data") : tr("the Shape Data"));
     if (!lock)
         return;
-    VisioNodeItem* n = m_scene->node(id);
-    if (!n)
+    if (!m_scene->containsObject(id))
         return;
     QDialog dlg(this);
-    dlg.setWindowTitle(tr("Shape Data - %1").arg(n->properties().value(QStringLiteral("label")).toString()));
+    const QString label = m_scene->currentProperties(id).value(QStringLiteral("label")).toString();
+    dlg.setWindowTitle(connector ? tr("Connector Data - %1").arg(label) : tr("Shape Data - %1").arg(label));
     auto* layout = new QVBoxLayout(&dlg);
     auto* table = new PropertyTable(&dlg);
-    table->setProperties(shapeDataOf(n), defaultNodeDataKeys());
+    table->setProperties(objectDataOf(m_scene, id), connector ? defaultConnectorDataKeys() : defaultNodeDataKeys());
     layout->addWidget(table);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
     connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
@@ -1663,7 +1852,8 @@ void MainWindow::editShapeDataTable(const QString& id)
     dlg.resize(460, 320);
     if (dlg.exec() != QDialog::Accepted)
         return;
-    submitShapeData(id, table->properties(), tr("Edit Shape Data"), lock.get());
+    submitShapeData(id, table->properties(), connector ? tr("Edit Connector Data") : tr("Edit Shape Data"),
+                    lock.get());
 }
 
 void MainWindow::toggleCollapse(const QString& id)

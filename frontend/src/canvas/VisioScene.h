@@ -80,6 +80,8 @@ public:
 
     // ---- Find pane: hits are outlined in drawForeground (ids that vanish are skipped) ----
     void setSearchHits(const QStringList& ids);
+    // Validation results drawn on the canvas: id -> "error" | "warning" | "info".
+    void setProblemMarkers(const QHash<QString, QString>& markers);
     void repaintViews(); // full repaint of every attached view
     const QStringList& searchHits() const { return m_searchHits; }
     QRectF visibleSceneRect() const;
@@ -207,6 +209,7 @@ private:
     QHash<QString, QString> m_pendingParent; // child id -> parent id not yet known
     QVector<QLineF> m_guides;
     QStringList m_searchHits;
+    QHash<QString, QString> m_problems; // see setProblemMarkers()
     QHash<QString, int> m_foreignVersion; // see lastForeignVersion()
 
     // Drag bookkeeping for lock heartbeats.

@@ -191,6 +191,34 @@ void paintIcon(QPainter& p, const QString& n)
         const bool end = n == QLatin1String("arrow_end");
         p.drawLine(QPointF(3, 12), QPointF(21, 12));
         arrowHead(p, QPointF(end ? 21 : 3, 12), QPointF(end ? 1 : -1, 0), 6);
+    } else if (n == QLatin1String("problems")) {
+        QPolygonF tri;
+        tri << QPointF(12, 3) << QPointF(21.5, 20) << QPointF(2.5, 20);
+        p.setPen(QPen(QColor(0xB4, 0x53, 0x09), 1.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.setBrush(QColor(0xFD, 0xE6, 0x8A));
+        p.drawPolygon(tri);
+        p.setPen(QPen(QColor(0x78, 0x35, 0x0F), 2.2, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(12, 9), QPointF(12, 14));
+        p.drawPoint(QPointF(12, 17.3));
+    } else if (n == QLatin1String("rules")) {
+        p.setPen(QPen(kInk, 1.4));
+        p.setBrush(Qt::white);
+        p.drawRoundedRect(QRectF(4, 2.5, 16, 19), 2, 2);
+        for (int i = 0; i < 3; ++i) {
+            p.setPen(QPen(QColor(0x16, 0xA3, 0x4A), 1.8, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(6.5, 7.5 + i * 5), QPointF(8, 9 + i * 5));
+            p.drawLine(QPointF(8, 9 + i * 5), QPointF(10.5, 6 + i * 5));
+            p.setPen(QPen(kInk, 1.2));
+            p.drawLine(QPointF(12, 7.5 + i * 5), QPointF(18, 7.5 + i * 5));
+        }
+    } else if (n == QLatin1String("bulk_edit")) {
+        p.setPen(QPen(kInk, 1.2));
+        for (int i = 2; i >= 0; --i) {
+            p.setBrush(i == 0 ? QColor(0xBF, 0xDB, 0xFE) : QColor(Qt::white));
+            p.drawRect(QRectF(3 + i * 3, 3 + i * 3, 12, 9));
+        }
+        p.setPen(QPen(kBlue, 2.2, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(QPointF(14, 21), QPointF(21, 14));
     } else if (n == QLatin1String("zoom_area") || n == QLatin1String("zoom_selection")) {
         // dashed area / selected shape under a magnifier
         p.setPen(QPen(kBlue, 1.2, n == QLatin1String("zoom_area") ? Qt::DashLine : Qt::SolidLine));
