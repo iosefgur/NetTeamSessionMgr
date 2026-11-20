@@ -8,6 +8,7 @@
 
 #include "core/Geometry.h"
 #include "model/GraphTypes.h"
+#include "model/DataGraphics.h"
 #include "model/Pages.h"
 
 #include <QGraphicsScene>
@@ -157,6 +158,17 @@ public:
     void flushPendingRoutes() { flushReroutes(); } // tests: deferred re-routes now
     void updateLineJumps();     // now (visible connectors of the current page)
 
+    // ---- data graphics of the current page (model/DataGraphics.h) ----
+    const DataGraphics& dataGraphics() const { return m_graphics; }
+    bool dataGraphicsActive() const { return !m_graphics.isEmpty(); }
+    Decoration decorationFor(const QJsonObject& nodeProperties) const;
+    struct LegendSection {
+        QString title;
+        QVector<QPair<QString, QString>> entries; // value -> "#RRGGBB" or "icon:<name>"
+    };
+    QVector<LegendSection> legend() const; // empty when the page shows no legend
+    void updateDataGraphics();               // re-read the page's graphics + automatic colours
+
     // ---- pages & layers (model/Pages.h) ----
     // Only the current page's objects are shown; layers hide / lock objects on it.
     // Without a page model every object is shown (tests, older servers).
@@ -202,6 +214,7 @@ signals:
                              const QString& targetPort);
     void graphReset();
     void currentPageChanged(const QString& pageId);
+    void dataGraphicsChanged(); // the shown graphics / legend changed
     // Properties of `id` changed (local apply or remote update) -> refresh panels.
     void objectChanged(const QString& id);
     // Objects were created or removed -> refresh panels that list objects.
@@ -259,6 +272,10 @@ private:
     QStringList m_searchHits;
     QHash<QString, QString> m_problems; // see setProblemMarkers()
     QPointer<PageSet> m_pages;
+    DataGraphics m_graphics;
+    QJsonObject m_graphicsJson;
+    AutoColors m_autoColors;
+    QTimer* m_graphicsTimer = nullptr; // data edits change automatic colours (debounced)
     // Bursts (a 3000-shape Re-Layout echo, an undo step): connectors are re-routed
     // once, on the next event-loop pass, instead of once per moved end.
     int m_deferReroutes = 0;

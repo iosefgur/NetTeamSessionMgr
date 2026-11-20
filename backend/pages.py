@@ -14,6 +14,7 @@ Locking (CLAUDE.md rule 1): a mutation touches exactly one page row
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from pathlib import Path
@@ -23,9 +24,12 @@ import asyncpg
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MIGRATION_FILE = Path(__file__).resolve().parent / "migrations" / "005_pages.sql"
+GRAPHICS_MIGRATION = Path(__file__).resolve().parent / "migrations" / "006_page_graphics.sql"
 DEFAULT_PAGE_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 MAX_PAGES = 200
 MAX_LAYERS = 64
+MAX_GRAPHIC_ITEMS = 16
+MAX_GRAPHICS_BYTES = 32 * 1024
 _COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
@@ -62,6 +66,18 @@ class PageIn(BaseModel):
     name: Annotated[str, Field(min_length=1, max_length=128)]
     sort_order: int = 0
     layers: Annotated[list[LayerIn], Field(max_length=MAX_LAYERS)] = Field(default_factory=list)
+    # Data Graphics (v1.10): {"items": [...], "legend": bool}; interpreted by the clients.
+    graphics: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("graphics")
+    @classmethod
+    def _graphics(cls, value: dict[str, Any]) -> dict[str, Any]:
+        items = value.get("items", [])
+        if not isinstance(items, list) or len(items) > MAX_GRAPHIC_ITEMS:
+            raise ValueError(f"graphics.items must be a list of at most {MAX_GRAPHIC_ITEMS}")
+        if len(json.dumps(value)) > MAX_GRAPHICS_BYTES:
+            raise ValueError("graphics too large")
+        return value
 
     @field_validator("layers")
     @classmethod
@@ -74,11 +90,13 @@ class PageIn(BaseModel):
 
 async def ensure_schema(pool: asyncpg.Pool) -> None:
     await pool.execute(MIGRATION_FILE.read_text(encoding="utf-8"))
+    await pool.execute(GRAPHICS_MIGRATION.read_text(encoding="utf-8"))
 
 
 def _row(r: asyncpg.Record) -> dict[str, Any]:
     return {
         "id": str(r["id"]), "name": r["name"], "sort_order": r["sort_order"], "layers": r["layers"] or [],
+        "graphics": r["graphics"] or {},
         "version": r["version"], "updated_by": r["updated_by"],
         "updated_at": r["updated_at"].isoformat() if r["updated_at"] else None,
     }
@@ -86,7 +104,7 @@ def _row(r: asyncpg.Record) -> dict[str, Any]:
 
 async def load_pages(pool: asyncpg.Pool) -> list[dict[str, Any]]:
     rows = await pool.fetch(
-        "SELECT id, name, sort_order, layers, version, updated_by, updated_at FROM pages "
+        "SELECT id, name, sort_order, layers, graphics, version, updated_by, updated_at FROM pages "
         "ORDER BY sort_order, name, id")
     return [_row(r) for r in rows]
 
@@ -108,16 +126,16 @@ async def upsert_page(pool: asyncpg.Pool, user_id: str, page: PageIn, expected_v
             if await conn.fetchval("SELECT COUNT(*) FROM pages") >= MAX_PAGES:
                 raise PageError("LIMIT", f"at most {MAX_PAGES} pages", [pid])
             await conn.execute(
-                "INSERT INTO pages (id, name, sort_order, layers, updated_by) VALUES ($1, $2, $3, $4, $5)",
-                page.id, page.name, page.sort_order, layers, user_id)
+                "INSERT INTO pages (id, name, sort_order, layers, graphics, updated_by) VALUES ($1, $2, $3, $4, $5, $6)",
+                page.id, page.name, page.sort_order, layers, page.graphics, user_id)
             return
         if expected_version == 0:
             raise PageError("CONFLICT", "page already exists", [pid])
         _check_version(row["version"], expected_version, pid)
         await conn.execute(
-            "UPDATE pages SET name = $2, sort_order = $3, layers = $4, version = version + 1, "
-            "updated_by = $5, updated_at = NOW() WHERE id = $1",
-            page.id, page.name, page.sort_order, layers, user_id)
+            "UPDATE pages SET name = $2, sort_order = $3, layers = $4, graphics = $5, version = version + 1, "
+            "updated_by = $6, updated_at = NOW() WHERE id = $1",
+            page.id, page.name, page.sort_order, layers, page.graphics, user_id)
 
 
 async def delete_page(pool: asyncpg.Pool, page_id: uuid.UUID, expected_version: int | None) -> None:

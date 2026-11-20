@@ -199,3 +199,8 @@ Team-wide rules for the Problems pane. The server only stores/broadcasts them; e
 ## Re-Layout & Line Jumps (client only; no message changes)
 - Re-Layout (`core/Layout`, Design tab): hierarchy (top-down / left-right), radial, circular, compact grid, for the selection (2+ shapes) or the whole current page; container contents move with their container. One `MultiPropertyCommand` (x / y, plus `waypoints: []` for manually routed connectors among the moved shapes) under an `EditLock` -> `UPDATE_BATCH`.
 - Line jumps (`core/LineJumps`): computed locally for visible connectors 80 ms after routing settles; the more horizontal segment hops. Not stored in the database; a per-user view option (Design > Line Jumps).
+
+## Data Graphics & Reports (v1.10; `migrations/006_page_graphics.sql`, client `model/DataGraphics`, `model/Report`)
+- `pages.graphics JSONB` (default `{}`), sent / stored with the page (`PAGE_UPSERT.page.graphics`, `PAGES`, `INIT_GRAPH.pages`): `{"items":[{"type":"text|color|icon|bar","key","position"?,"label"?,"map"?,"min"?,"max"?}],"legend":bool}`; at most 16 items, 32 KB. Interpreted by the clients only (`DataGraphics::fromJson`); unknown fields are kept.
+- Changing a page's data graphics is a `PageCommand` (one undo step, rule 3 as for other page changes).
+- Reports (`model/Report`) are client-side only: no messages.

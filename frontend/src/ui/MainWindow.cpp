@@ -18,7 +18,9 @@
 #include "model/ObjectSearch.h"
 #include "ui/BulkEditDialog.h"
 #include "ui/ConnectDialog.h"
+#include "ui/DataGraphicsDialog.h"
 #include "ui/ProblemsPane.h"
+#include "ui/ReportDialog.h"
 #include "ui/RulesDialog.h"
 #include "model/ValidationRules.h"
 #include "model/Validator.h"
@@ -155,6 +157,16 @@ MainWindow::MainWindow(QWidget* parent)
     setCentralWidget(central);
     m_pages = new PageSet(this);
     m_scene->setPages(m_pages);
+    m_legend = new LegendWidget(m_view);
+    m_legend->setObjectName(QStringLiteral("legend"));
+    m_view->setOverlay(m_legend);
+    connect(m_scene, &VisioScene::dataGraphicsChanged, this, [this] {
+        QVector<LegendWidget::Section> sections;
+        for (const VisioScene::LegendSection& s : m_scene->legend())
+            sections.append({s.title, s.entries});
+        m_legend->setSections(sections);
+        m_view->placeOverlay();
+    });
     connect(m_sync, &SyncClient::pagesReceived, m_pages, &PageSet::setFromJson);
     connect(m_pages, &PageSet::changed, this, [this] {
         rebuildPageTabs();
@@ -803,6 +815,15 @@ void MainWindow::buildActions()
     layoutGroup->addLargeMenu(visioIcon(QStringLiteral("layout_hierarchy")), tr("Re-Layout"), layoutMenu)
         ->setToolTip(tr("Re-Layout the page (or the selected shapes): hierarchy, radial, circular or grid"));
     layoutGroup->addLargeAction(m_lineJumpsAction);
+    QAction* graphicsAct = makeAction(QStringLiteral("data_graphics"), tr("Data Graphics"),
+                                      tr("Show Shape Data on the shapes of this page: text, colour by value, icons, bars"));
+    connect(graphicsAct, &QAction::triggered, this, &MainWindow::showDataGraphicsDialog);
+    QAction* reportsAct = makeAction(QStringLiteral("report"), tr("Reports"),
+                                     tr("Shape Reports: inventory, connections, counts - export CSV / HTML"));
+    connect(reportsAct, &QAction::triggered, this, &MainWindow::showReports);
+    RibbonGroup* dataGroup = m_ribbon->addGroup(design, tr("Data"));
+    dataGroup->addLargeAction(graphicsAct);
+    dataGroup->addLargeAction(reportsAct);
 
     // ================= View =================
     const int view = m_ribbon->addTab(tr("View"));
@@ -2509,6 +2530,54 @@ void MainWindow::reLayout(int styleValue)
     });
     m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, tr("Re-Layout: %1").arg(name)),
                           lock->takeIds());
+}
+
+// ---------------------------------------------------------------------------
+// Data Graphics & Reports
+// ---------------------------------------------------------------------------
+
+void MainWindow::showDataGraphicsDialog()
+{
+    const Page* p = m_pages->page(m_scene->currentPage());
+    if (!p) {
+        showStatus(tr("Connect to the server first: data graphics are shared by the team"), 5000);
+        return;
+    }
+    // Keys used in the diagram, and each key's values on this page ("Fill from diagram").
+    QSet<QString> keySet;
+    QHash<QString, QStringList> values;
+    for (const VisioNodeItem* n : m_scene->allNodes()) {
+        const QJsonObject shapeData = n->properties().value(QStringLiteral("data")).toObject();
+        const bool here = m_scene->pageOfObject(n->id()) == p->id;
+        for (auto it = shapeData.constBegin(); it != shapeData.constEnd(); ++it) {
+            keySet.insert(it.key());
+            const QString v = dataText(shapeData, it.key());
+            if (here && !v.isEmpty() && !values[it.key()].contains(v))
+                values[it.key()].append(v);
+        }
+    }
+    QStringList keys(keySet.cbegin(), keySet.cend());
+    std::sort(keys.begin(), keys.end());
+    for (QStringList& list : values)
+        std::sort(list.begin(), list.end());
+    DataGraphicsDialog dlg(DataGraphics::fromJson(p->graphics), keys, values, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    p = m_pages->page(m_scene->currentPage()); // re-resolve after the dialog
+    if (!p)
+        return;
+    Page changed = *p;
+    changed.graphics = dlg.graphics().toJson();
+    if (changed.graphics == p->graphics)
+        return;
+    m_coordinator->submit(std::make_unique<PageCommand>(
+        m_scene, m_pages, QVector<PageCommand::Change>{{p->id, p->toJson(), changed.toJson()}}, tr("Data Graphics")));
+}
+
+void MainWindow::showReports()
+{
+    ReportDialog dlg(m_scene, m_pages, selectedIds(ApplyTo::Both), this);
+    dlg.exec();
 }
 
 void MainWindow::onObjectDoubleClicked(const QString& objectId)

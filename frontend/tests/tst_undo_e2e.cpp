@@ -19,6 +19,7 @@
 #include "undo/EditLock.h"
 #include "undo/GraphCommands.h"
 #include "undo/PageCommands.h"
+#include "model/DataGraphics.h"
 #include "model/Pages.h"
 #include "undo/UndoCoordinator.h"
 #include "ui/MainWindow.h"
@@ -877,6 +878,53 @@ private slots:
         QCOMPARE(b.submit(cleanup), QString());
         QTRY_VERIFY_WITH_TIMEOUT(pa.page(page.id) == nullptr, 5000);
     }
+    // Data Graphics are part of the page: shared with B, undone as one step.
+    void dataGraphicsAcrossUsers()
+    {
+        Client a(QStringLiteral("E2E_GA_") + uid().left(6));
+        Client b(QStringLiteral("E2E_GB_") + uid().left(6));
+        PageSet pa, pb;
+        a.scene.setPages(&pa);
+        b.scene.setPages(&pb);
+        QObject::connect(&a.sync, &SyncClient::pagesReceived, &pa, &PageSet::setFromJson);
+        QObject::connect(&b.sync, &SyncClient::pagesReceived, &pb, &PageSet::setFromJson);
+        a.sync.requestPages();
+        b.sync.requestPages();
+        QTRY_VERIFY_WITH_TIMEOUT(pa.loaded() && pb.loaded(), 5000);
+        Page page;
+        page.id = uid();
+        page.name = QStringLiteral("Graphics ") + page.id.left(4);
+        page.sortOrder = pa.nextSortOrder();
+        QCOMPARE(a.submit(new PageCommand(&a.scene, &pa, {{page.id, {}, page.toJson()}}, "New Page")), QString());
+        a.scene.setCurrentPage(page.id);
+        b.scene.setCurrentPage(page.id);
+        const QString n1 = uid();
+        ObjectRecord rec = nodeRec(n1, 0, 0);
+        rec.properties.insert("data", QJsonObject{{"vendor", "Cisco"}, {"ip_address", "10.1.1.1"}});
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {rec}, "Add")), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n1) != nullptr, 5000);
+
+        DataGraphics g;
+        g.items.append(GraphicItem{GraphicItem::Type::Text, "ip_address", "below", false, {}, 0, 100});
+        g.items.append(GraphicItem{GraphicItem::Type::Color, "vendor", "below", false, {{"Cisco", "#2563EB"}}, 0, 100});
+        Page withGraphics = *pa.page(page.id);
+        withGraphics.graphics = g.toJson();
+        QCOMPARE(a.submit(new PageCommand(&a.scene, &pa, {{page.id, pa.page(page.id)->toJson(), withGraphics.toJson()}},
+                                          "Data Graphics")),
+                 QString());
+        // B shows them: the IP under the shape, the vendor's colour.
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.dataGraphicsActive(), 5000);
+        const Decoration d = b.scene.decorationFor(b.scene.node(n1)->properties());
+        QCOMPARE(d.texts.value(0).text, QString("10.1.1.1"));
+        QCOMPARE(d.fill, QColor("#2563EB"));
+        QVERIFY2(a.undo().isEmpty(), qPrintable(a.lastAbort));
+        QTRY_VERIFY_WITH_TIMEOUT(!b.scene.dataGraphicsActive(), 5000);
+        QVERIFY2(a.redo().isEmpty(), qPrintable(a.lastAbort));
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.dataGraphicsActive(), 5000);
+
+        QCOMPARE(a.submit(new DeletePageCommand(&a.scene, &pa, page.id, "Delete Page")), QString()); // clean up
+    }
+
     // Re-Layout of a 300-shape network in the real window: one undo step, B sees
     // every shape moved without overlaps, and undo puts them all back.
     void reLayoutLargeNetwork()

@@ -7,6 +7,7 @@
 #include "canvas/VisioScene.h"
 #include "core/GuideSnap.h"
 #include "model/GraphTypes.h"
+#include "model/DataGraphics.h"
 #include "model/Pages.h"
 
 #include <QFontMetricsF>
@@ -247,7 +248,17 @@ QRectF VisioNodeItem::bodyRect() const
 QRectF VisioNodeItem::boundingRect() const
 {
     const qreal m = kPortRadius + 2.0;
-    return bodyRect().adjusted(-m, -m, m, m);
+    const QRectF r = bodyRect().adjusted(-m, -m, m, m);
+    // Data graphics draw callouts around the shape (above / below / right).
+    if (const VisioScene* vs = visioScene(); vs && vs->dataGraphicsActive() && !isContainer())
+        return r.adjusted(-12.0, -24.0, 110.0, 56.0);
+    return r;
+}
+
+void VisioNodeItem::dataGraphicsChanged()
+{
+    prepareGeometryChange();
+    update();
 }
 
 QJsonObject VisioNodeItem::geometryProperties() const
@@ -449,6 +460,79 @@ void VisioNodeItem::paintGlyph(QPainter* painter, const QString& shape, const QR
     painter->restore();
 }
 
+void VisioNodeItem::paintDecoration(QPainter* painter, const QRectF& body, const Decoration& deco) const
+{
+    painter->save();
+    QFont f = painter->font();
+    f.setPointSizeF(std::max(6.0, f.pointSizeF() * 0.85));
+    painter->setFont(f);
+    const QFontMetricsF fm(f);
+    const qreal lh = fm.height();
+    // Text callouts: stacked per position.
+    qreal below = body.bottom() + 2.0, above = body.top() - 2.0, right = body.top() + 2.0;
+    qreal inside = body.bottom() - 2.0;
+    painter->setPen(QColor(0x33, 0x41, 0x55));
+    for (const Decoration::Text& t : deco.texts) {
+        const QString text = fm.elidedText(t.text, Qt::ElideRight, 200.0);
+        if (t.position == QLatin1String("above")) {
+            painter->drawText(QRectF(body.center().x() - 100, above - lh, 200, lh), Qt::AlignHCenter | Qt::AlignBottom, text);
+            above -= lh;
+        } else if (t.position == QLatin1String("right")) {
+            painter->drawText(QRectF(body.right() + 6, right, 100, lh), Qt::AlignLeft | Qt::AlignTop,
+                              fm.elidedText(t.text, Qt::ElideRight, 100.0));
+            right += lh;
+        } else if (t.position == QLatin1String("inside")) {
+            painter->drawText(QRectF(body.left() + 4, inside - lh, body.width() - 8, lh), Qt::AlignRight | Qt::AlignBottom,
+                              fm.elidedText(t.text, Qt::ElideRight, body.width() - 8));
+            inside -= lh;
+        } else { // below
+            painter->drawText(QRectF(body.center().x() - 100, below, 200, lh), Qt::AlignHCenter | Qt::AlignTop, text);
+            below += lh;
+        }
+    }
+    // Data bar.
+    if (deco.bar >= 0.0) {
+        const QRectF bar = deco.barPosition == QLatin1String("below")
+                               ? QRectF(body.center().x() - 30, below + 2, 60, 7)
+                               : QRectF(body.right() + 6, right + 3, 60, 7);
+        painter->setPen(QPen(QColor(0x94, 0xA3, 0xB8), 0.8));
+        painter->setBrush(QColor(0xF1, 0xF5, 0xF9));
+        painter->drawRect(bar);
+        const QColor c = deco.bar < 0.6 ? QColor(0x16, 0xA3, 0x4A) : deco.bar < 0.85 ? QColor(0xF5, 0x9E, 0x0B)
+                                                                                    : QColor(0xDC, 0x26, 0x26);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(c);
+        painter->drawRect(QRectF(bar.left(), bar.top(), bar.width() * deco.bar, bar.height()));
+        painter->setPen(QColor(0x33, 0x41, 0x55));
+        painter->drawText(QRectF(bar.right() + 3, bar.center().y() - lh / 2, 40, lh), Qt::AlignLeft | Qt::AlignVCenter,
+                          deco.barText);
+    }
+    // Status icon at the top-left corner.
+    if (!deco.icon.isEmpty()) {
+        const QPointF c = body.topLeft() + QPointF(2.0, 2.0);
+        const qreal r = 7.0;
+        painter->setPen(QPen(Qt::white, 1.4));
+        painter->setBrush(iconColor(deco.icon));
+        painter->drawEllipse(c, r, r);
+        painter->setPen(QPen(Qt::white, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        if (deco.icon == QLatin1String("ok")) {
+            painter->drawPolyline(QPolygonF{c + QPointF(-3.2, 0.2), c + QPointF(-0.8, 2.6), c + QPointF(3.4, -2.4)});
+        } else if (deco.icon == QLatin1String("error")) {
+            painter->drawLine(c + QPointF(-2.6, -2.6), c + QPointF(2.6, 2.6));
+            painter->drawLine(c + QPointF(2.6, -2.6), c + QPointF(-2.6, 2.6));
+        } else if (deco.icon == QLatin1String("warning")) {
+            painter->drawLine(c + QPointF(0, -3.4), c + QPointF(0, 0.8));
+            painter->drawPoint(c + QPointF(0, 3.2));
+        } else if (deco.icon == QLatin1String("info")) {
+            painter->drawLine(c + QPointF(0, -0.6), c + QPointF(0, 3.4));
+            painter->drawPoint(c + QPointF(0, -3.0));
+        } else { // off
+            painter->drawLine(c + QPointF(-3.0, 0), c + QPointF(3.0, 0));
+        }
+    }
+    painter->restore();
+}
+
 void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QWidget*)
 {
     painter->setRenderHint(QPainter::Antialiasing);
@@ -465,6 +549,7 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
                 penStyleFor(m_props.value(QStringLiteral("line_pattern")).toString()));
     const VisioScene* exportScene = visioScene();
     const bool exporting = exportScene && exportScene->isExporting();
+    const Decoration deco = exportScene && !isContainer() ? exportScene->decorationFor(m_props) : Decoration();
     if (exporting) {
         // file export: the shape's own look only
     } else if (isLockedByOther()) {
@@ -524,8 +609,10 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
     } else {
         const bool basic = isBasicShape(shape);
         const bool textOnly = shape == QLatin1String("text");
-        const QColor fill =
+        QColor fill =
             colorProp(m_props, "fill", basic && !textOnly ? accent.lighter(175) : QColor(0xFF, 0xFF, 0xFF));
+        if (deco.fill.isValid()) // data graphics: colour by value
+            fill = deco.fill;
         const QColor textColor = textColorFromProperties(m_props, QColor(0x1E, 0x29, 0x3B));
         painter->setFont(fontFromProperties(m_props, painter->font()));
 
@@ -550,6 +637,9 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
             painter->drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft | Qt::TextWordWrap, label());
         }
     }
+
+    if (!deco.isEmpty())
+        paintDecoration(painter, body, deco);
 
     // Magnetic ports: visible on hover, while a connector is being drawn, or when selected.
     const VisioScene* vs = visioScene();

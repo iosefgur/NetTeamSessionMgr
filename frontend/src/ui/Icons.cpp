@@ -286,6 +286,24 @@ void paintIcon(QPainter& p, const QString& n)
         hop.lineTo(22, 14);
         p.setPen(QPen(kBlue, 2.0, Qt::SolidLine, Qt::RoundCap));
         p.drawPath(hop);
+    } else if (n == QLatin1String("data_graphics")) {
+        box(p, QRectF(3, 4, 12, 9), QColor(0xBB, 0xF7, 0xD0));
+        p.setPen(QPen(kInk, 1.2));
+        p.drawLine(QPointF(4, 17), QPointF(14, 17));
+        p.drawLine(QPointF(4, 20.5), QPointF(11, 20.5));
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0x16, 0xA3, 0x4A));
+        p.drawEllipse(QPointF(19, 6), 3.2, 3.2);
+        p.setBrush(QColor(0xF5, 0x9E, 0x0B));
+        p.drawRect(QRectF(17, 12, 5, 9));
+    } else if (n == QLatin1String("report")) {
+        p.setPen(QPen(kInk, 1.2));
+        p.setBrush(Qt::white);
+        p.drawRect(QRectF(4.5, 2.5, 15, 19));
+        p.setBrush(QColor(0xE2, 0xE8, 0xF0));
+        p.drawRect(QRectF(4.5, 2.5, 15, 4));
+        for (int i = 0; i < 4; ++i)
+            p.drawLine(QPointF(7, 10 + i * 3), QPointF(17, 10 + i * 3));
     } else if (n == QLatin1String("select_all")) {
         p.setPen(QPen(kBlue, 1.0, Qt::DashLine));
         p.drawRect(QRectF(2.5, 2.5, 19, 19));

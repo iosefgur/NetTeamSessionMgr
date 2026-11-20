@@ -45,6 +45,7 @@ struct Page {
     QString name;
     int sortOrder = 0;
     QVector<Layer> layers;
+    QJsonObject graphics; // Data Graphics (model/DataGraphics.h), v1.10
     int version = 0;
     QString updatedBy; // last writer (server)
     QString updatedAt;

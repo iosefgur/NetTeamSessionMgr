@@ -45,6 +45,7 @@ Page Page::fromJson(const QJsonObject& o)
     p.updatedAt = o.value(QStringLiteral("updated_at")).toString();
     for (const QJsonValue& v : o.value(QStringLiteral("layers")).toArray())
         p.layers.append(Layer::fromJson(v.toObject()));
+    p.graphics = o.value(QStringLiteral("graphics")).toObject();
     return p;
 }
 
@@ -56,7 +57,8 @@ QJsonObject Page::toJson() const
     return QJsonObject{{QStringLiteral("id"), id},
                        {QStringLiteral("name"), name},
                        {QStringLiteral("sort_order"), sortOrder},
-                       {QStringLiteral("layers"), arr}};
+                       {QStringLiteral("layers"), arr},
+                       {QStringLiteral("graphics"), graphics}};
 }
 
 const Layer* Page::layer(const QString& layerId) const

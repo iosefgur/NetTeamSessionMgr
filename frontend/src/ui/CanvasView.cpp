@@ -96,6 +96,23 @@ void CanvasView::markView(const QString& label)
 
 QPointF CanvasView::viewCenter() const { return mapToScene(viewport()->rect().center()); }
 
+void CanvasView::setOverlay(QWidget* overlay)
+{
+    m_overlay = overlay;
+    placeOverlay();
+}
+
+void CanvasView::placeOverlay()
+{
+    // A child of the view, not of the viewport: scrolling moves the viewport's
+    // children along (QWidget::scroll), which would carry the legend away.
+    if (!m_overlay)
+        return;
+    const QRect vp = viewport()->geometry();
+    m_overlay->move(vp.left() + 10, std::max(vp.top(), vp.bottom() - m_overlay->height() - 10));
+    m_overlay->raise();
+}
+
 void CanvasView::restoreView(const ViewState& state, const QString& label)
 {
     setZoom(state.zoom);
@@ -196,6 +213,7 @@ void CanvasView::resizeEvent(QResizeEvent* event)
     QGraphicsView::resizeEvent(event);
     updatePanRange();
     m_navigating = was;
+    placeOverlay();
 }
 
 void CanvasView::dragEnterEvent(QDragEnterEvent* event)

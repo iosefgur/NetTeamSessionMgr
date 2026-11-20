@@ -37,6 +37,7 @@ USER_TABLES = "user_sessions, users"
 RULES_MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "migrations" / "004_validation_rules.sql"
 RULE_TABLES = "validation_rules, validation_rules_seeded"
 PAGES_MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "migrations" / "005_pages.sql"
+GRAPHICS_MIGRATION = pathlib.Path(__file__).resolve().parents[1] / "migrations" / "006_page_graphics.sql"
 PAGE_TABLES = "pages"
 TEST_PASSWORD = "test-password-123"
 SEED_NODE_1 = "11111111-1111-1111-1111-111111111111"
@@ -70,6 +71,7 @@ async def _provision(base_url: str, explicit: bool) -> str:
         await conn.execute(USERS_MIGRATION.read_text(encoding="utf-8"))
         await conn.execute(RULES_MIGRATION.read_text(encoding="utf-8"))
         await conn.execute(PAGES_MIGRATION.read_text(encoding="utf-8"))
+        await conn.execute(GRAPHICS_MIGRATION.read_text(encoding="utf-8"))
     finally:
         await conn.close()
     return test_url

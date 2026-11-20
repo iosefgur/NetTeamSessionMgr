@@ -52,6 +52,9 @@ public:
     static constexpr int kSettleMs = 600;
     void markView(const QString& label); // after a zoom command: record the current view
     void restoreView(const ViewState& state, const QString& label); // e.g. a page's last view
+    // A widget (child of this view) kept over the drawing's bottom-left corner (legend).
+    void setOverlay(QWidget* overlay);
+    void placeOverlay();
     QPointF viewCenter() const; // scene point in the middle of the window
     void clearViewHistory();             // new session
     bool canGoBack() const;
@@ -112,6 +115,7 @@ private:
     int m_histIndex = -1;
     std::optional<ViewState> m_settled; // the view as last recorded / shown
     QTimer* m_settleTimer = nullptr;
+    QPointer<QWidget> m_overlay;
     bool m_navigating = false; // own view changes (Back / Forward, resize): not a gesture
 };
 

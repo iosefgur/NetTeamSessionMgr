@@ -45,6 +45,14 @@ async def test_default_page_and_changes_reach_everyone(live_server: LiveServer):
     assert err["code"] == "CONFLICT" and err["ids"] == [pid]
     await a.wait_for("PAGES", lambda m: any(p["id"] == pid and p["version"] == 2 for p in m["pages"]))
 
+    # Data Graphics are stored with the page (v1.10).
+    page["graphics"] = {"items": [{"type": "text", "key": "ip_address", "position": "below"}], "legend": True}
+    g = await reply(b, {"action": "PAGE_UPSERT", "req_id": 31, "page": page, "expected_version": 2})
+    assert next(p for p in g["pages"] if p["id"] == pid)["graphics"] == page["graphics"]
+    too_many = {**page, "graphics": {"items": [{"type": "text", "key": "k"}] * 17}}
+    err = await reply(a, {"action": "PAGE_UPSERT", "req_id": 32, "page": too_many}, "ERROR")
+    assert err["code"] == "INVALID_MESSAGE"
+
     # Invalid layers are rejected by validation.
     bad = {**page, "layers": [{"id": "x", "name": "a", "color": "red"}]}
     err = await reply(a, {"action": "PAGE_UPSERT", "req_id": 5, "page": bad}, "ERROR")

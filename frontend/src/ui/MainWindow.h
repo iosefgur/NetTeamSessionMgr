@@ -86,6 +86,8 @@ public slots:
     // Re-Layout (Design tab): the selected shapes (2+) or the whole current page,
     // in one undoable step; style is a core::LayoutStyle value.
     void reLayout(int style);
+    void showDataGraphicsDialog(); // the current page's (shared, one undo step)
+    void showReports();
     void assignLayers();                    // put the selection on layers
     void ungroupSelection();   // Ctrl+Shift+U: removes the outermost group
 
@@ -206,7 +208,8 @@ private:
     QString m_shownPage;                       // page whose view is on screen
     QHash<QString, QPair<qreal, QPointF>> m_pageViews; // page -> zoom, centre
     QString m_showPageWhenCreated;             // a new page: switch to it once it exists
-    double m_layoutSpacing = 1.0;              // Re-Layout gaps: 0.6 compact, 1 normal, 1.6 wide
+    double m_layoutSpacing = 1.0;
+    class LegendWidget* m_legend = nullptr;   // Data Graphics legend (child of the view)              // Re-Layout gaps: 0.6 compact, 1 normal, 1.6 wide
     void rebuildPageTabs();
     void applyPageOrder(const QStringList& orderedIds, const QString& text);
     class RuleHistory* m_ruleHistory = nullptr; // child

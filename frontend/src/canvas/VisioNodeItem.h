@@ -30,6 +30,8 @@ private:
     QRectF m_rect;
 };
 
+struct Decoration;
+
 class VisioNodeItem : public QGraphicsItem {
 public:
     enum { Type = UserType + 1 };
@@ -79,6 +81,7 @@ public:
     // followers: other shapes moved along (selection / group members), already locked.
     bool acceptDragLock(const QStringList& ids, const QStringList& followers = {}); // false => caller unlocks
     void setPosUnsnapped(const QPointF& pos); // follower move: keeps relative positions
+    void dataGraphicsChanged();               // callouts appear / disappear: geometry changes
     void dragLockDenied();
 
     QRectF boundingRect() const override;
@@ -105,6 +108,7 @@ private:
     enum class Mode { None, Dragging, Connecting };
 
     VisioScene* visioScene() const;
+    void paintDecoration(QPainter* painter, const QRectF& body, const Decoration& deco) const;
     void applyCollapsedVisibility();
 
     QString m_id;

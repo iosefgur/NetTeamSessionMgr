@@ -7,6 +7,7 @@
 #include "core/OrthoRouter.h"
 #include "model/Clipboard.h"
 #include "model/Pages.h"
+#include "model/Validator.h"
 #include "net/SyncClient.h"
 
 #include <QDebug>
@@ -37,6 +38,16 @@ VisioScene::VisioScene(SyncClient* sync, QObject* parent)
     m_rerouteTimer->setSingleShot(true);
     m_rerouteTimer->setInterval(60);
     connect(m_rerouteTimer, &QTimer::timeout, this, &VisioScene::rerouteDirty);
+    m_graphicsTimer = new QTimer(this);
+    m_graphicsTimer->setSingleShot(true);
+    m_graphicsTimer->setInterval(150);
+    connect(m_graphicsTimer, &QTimer::timeout, this, &VisioScene::updateDataGraphics);
+    auto dataEdited = [this] {
+        if (dataGraphicsActive())
+            m_graphicsTimer->start();
+    };
+    connect(this, &VisioScene::objectChanged, this, dataEdited);
+    connect(this, &VisioScene::objectsChanged, this, dataEdited);
     m_rerouteSoonTimer = new QTimer(this);
     m_rerouteSoonTimer->setSingleShot(true);
     m_rerouteSoonTimer->setInterval(0);
@@ -453,8 +464,74 @@ void VisioScene::loadSnapshot(const QJsonArray& objects, const QJsonArray& edges
         n->setVisible(nodeShown(n));
     rebuildIndexAndRoutes();
     growSceneRect(itemsBoundingRect());
+    updateDataGraphics();
     emit graphReset();
     showStatus(tr("Loaded %1 objects").arg(m_nodes.size() + m_edges.size()), 3000);
+}
+
+void VisioScene::updateDataGraphics()
+{
+    m_graphicsTimer->stop();
+    QJsonObject json;
+    if (m_pages)
+        if (const Page* p = m_pages->page(m_currentPage))
+            json = p->graphics;
+    const DataGraphics next = DataGraphics::fromJson(json);
+    // Automatic colours: the distinct values on this page, per colour item without a map.
+    AutoColors colors;
+    for (const GraphicItem& g : next.items) {
+        if (g.type != GraphicItem::Type::Color || !g.map.isEmpty())
+            continue;
+        QStringList values;
+        for (const VisioNodeItem* n : std::as_const(m_nodes))
+            if (!n->isContainer() && (!m_pages || pageOfObject(n->id()) == m_currentPage))
+                values.append(dataText(n->properties().value(QStringLiteral("data")).toObject(), g.key));
+        colors.insert(g.key, autoPalette(values));
+    }
+    const bool geometry = next.isEmpty() != m_graphics.isEmpty(); // margins for callouts
+    if (json == m_graphicsJson && colors == m_autoColors)
+        return;
+    m_graphicsJson = json;
+    m_graphics = next;
+    m_autoColors = colors;
+    for (VisioNodeItem* n : std::as_const(m_nodes)) {
+        if (geometry)
+            n->dataGraphicsChanged(); // bounding rect grows / shrinks
+        else
+            n->update();
+    }
+    emit dataGraphicsChanged();
+}
+
+Decoration VisioScene::decorationFor(const QJsonObject& nodeProperties) const
+{
+    if (m_graphics.isEmpty())
+        return {};
+    return decorate(m_graphics, nodeProperties.value(QStringLiteral("data")).toObject(), m_autoColors);
+}
+
+QVector<VisioScene::LegendSection> VisioScene::legend() const
+{
+    QVector<LegendSection> out;
+    if (m_graphics.isEmpty() || !m_graphics.legend)
+        return out;
+    for (const GraphicItem& g : m_graphics.items) {
+        LegendSection s;
+        s.title = g.key;
+        if (g.type == GraphicItem::Type::Color) {
+            const QMap<QString, QString> map = g.map.isEmpty() ? m_autoColors.value(g.key) : g.map;
+            for (auto it = map.constBegin(); it != map.constEnd(); ++it)
+                s.entries.append({it.key(), it.value()});
+        } else if (g.type == GraphicItem::Type::Icon) {
+            for (auto it = g.map.constBegin(); it != g.map.constEnd(); ++it)
+                s.entries.append({it.key(), QStringLiteral("icon:") + it.value()});
+        } else {
+            continue;
+        }
+        if (!s.entries.isEmpty())
+            out.append(s);
+    }
+    return out;
 }
 
 void VisioScene::rerouteSoon(VisioEdgeItem* e)
@@ -563,6 +640,7 @@ void VisioScene::setPages(PageSet* pages)
                 m_shownLayers = layers;
                 refreshVisibility();
             }
+            updateDataGraphics(); // no-op unless this page's graphics changed
         });
 }
 
@@ -579,6 +657,7 @@ void VisioScene::setCurrentPage(const QString& pageId)
         if (const Page* p = m_pages->page(pageId))
             m_shownLayers = p->layers;
     refreshVisibility();
+    updateDataGraphics();
     emit currentPageChanged(pageId);
 }
 
