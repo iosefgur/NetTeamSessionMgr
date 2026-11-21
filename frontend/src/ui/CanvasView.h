@@ -70,6 +70,7 @@ signals:
     void contextMenuRequestedFor(const QString& objectId, const QPoint& globalPos); // "" = empty canvas
     void objectDoubleClicked(const QString& objectId);
     void zoomAreaModeChanged(bool on);
+    void textTyped(const QString& text); // a printable key on the canvas (start editing the selection)
     void viewHistoryChanged();
 
 protected:

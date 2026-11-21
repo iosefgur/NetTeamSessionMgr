@@ -62,9 +62,22 @@ public:
     int jumpCount() const;
     const QPainterPath& hopPath() const { return m_hopPath; } // empty = no hops
 
+    // Handles of the single selected connector: its two ends (re-attach) and the
+    // middle points of its inner segments (drag to reshape).
+    enum class Handle { None, Source, Target, Segment };
+    Handle handleAt(const QPointF& scenePos, int* segment = nullptr) const;
+    QPointF segmentHandle(int segment) const; // scene
+
     QRectF boundingRect() const override;
     QPainterPath shape() const override;
     void paint(QPainter* painter, const QStyleOptionGraphicsItem* option, QWidget* widget) override;
+
+protected:
+    void mousePressEvent(QGraphicsSceneMouseEvent* event) override;
+    void mouseMoveEvent(QGraphicsSceneMouseEvent* event) override;
+    void mouseReleaseEvent(QGraphicsSceneMouseEvent* event) override;
+
+public:
 
 private:
     QRectF badgeRect() const;
@@ -84,6 +97,11 @@ private:
     QPainterPath m_hopPath; // the route with hops, drawn when hops are at least ~2 px
     qreal m_jumpRadius = 0.0;
     void rebuildHopPath();
+    bool showsHandles() const;
+    Handle m_drag = Handle::None;
+    int m_dragSegment = -1;
+    QPolygonF m_dragStart; // route when the segment drag started
+    QPointF m_pressPos;
 };
 
 } // namespace visio

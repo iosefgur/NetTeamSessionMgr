@@ -878,6 +878,151 @@ private slots:
         QCOMPARE(b.submit(cleanup), QString());
         QTRY_VERIFY_WITH_TIMEOUT(pa.page(page.id) == nullptr, 5000);
     }
+    // Direct editing in the real window, each step saved and undoable; B checks the server.
+    void directEditingInTheWindow()
+    {
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_D_") + uid().left(6);
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        Client b(QStringLiteral("E2E_DB_") + uid().left(6));
+        const QString n1 = uid(), n2 = uid(), n3 = uid(), e1 = uid();
+        const int X = 40000 + QRandomGenerator::global()->bounded(1000) * 20;
+        ObjectRecord link = edgeRec(e1, n1, n2);
+        link.properties.insert("data", QJsonObject{{"vlan", "42"}});
+        QCOMPARE(b.submit(new CreateObjectsCommand(&b.scene, {nodeRec(n1, X, 0), nodeRec(n2, X + 400, 300),
+                                                              nodeRec(n3, X, 500), link},
+                                                   "Add")),
+                 QString());
+
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.activateWindow();
+        w.connectTo(server, user, login.token);
+        VisioScene* scene = w.scene();
+        QTRY_VERIFY_WITH_TIMEOUT(scene->edge(e1) != nullptr, 10000);
+        auto* coord = w.findChild<UndoCoordinator*>();
+        auto* stack = w.findChild<QUndoStack*>();
+        auto* view = w.findChild<CanvasView*>();
+        QVERIFY(coord && stack && view);
+        view->setZoom(1.0);
+        view->centerOn(X + 250, 300);
+        auto* vp = view->viewport();
+        auto send = [&](QEvent::Type type, const QPointF& at, Qt::MouseButtons buttons, Qt::KeyboardModifiers mods = {}) {
+            const QPoint p = view->mapFromScene(at);
+            QMouseEvent ev(type, QPointF(p), QPointF(vp->mapToGlobal(p)), Qt::LeftButton, buttons, mods);
+            QApplication::sendEvent(vp, &ev);
+        };
+        auto dragTo = [&](const QPointF& from, const QPointF& to, Qt::KeyboardModifiers mods = {}, int lockWait = 0) {
+            send(QEvent::MouseButtonPress, from, Qt::LeftButton, mods);
+            if (lockWait)
+                QTest::qWait(lockWait);
+            for (int i = 1; i <= 4; ++i) {
+                send(QEvent::MouseMove, from + (to - from) * i / 4.0, Qt::LeftButton, mods);
+                QTest::qWait(60);
+            }
+            send(QEvent::MouseButtonRelease, to, Qt::NoButton, mods);
+        };
+        auto selectOnly = [&](QGraphicsItem* item) {
+            scene->clearSelection();
+            item->setSelected(true);
+            QTest::qWait(30);
+        };
+        auto stepDone = [&](const QString& text) {
+            QTRY_VERIFY_WITH_TIMEOUT(stack->index() > 0 && stack->text(stack->index() - 1) == text && !coord->isBusy(),
+                                     10000);
+            QTest::qWait(100);
+        };
+        auto undo = [&] { coord->requestUndo(); QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy(), 10000); QTest::qWait(100); };
+
+        // ---- Resize by the bottom-right handle.
+        selectOnly(scene->node(n1));
+        dragTo(QPointF(X + 120, 70), QPointF(X + 200, 100), {}, 400);
+        stepDone("Resize");
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n1).value("width").toInt(), 200, 5000);
+        QCOMPARE(b.props(n1).value("height").toInt(), 100);
+        QCOMPARE(b.props(n1).value("x").toInt(), X); // the top-left corner stayed
+        undo();
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n1).value("width").toInt(), 120, 5000);
+
+        // ---- Arrow key nudge (one grid step).
+        selectOnly(scene->node(n3));
+        view->setFocus();
+        QTest::keyClick(vp, Qt::Key_Right);
+        stepDone("Nudge");
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n3).value("x").toInt(), X + 20, 5000);
+        undo();
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n3).value("x").toInt(), X, 5000);
+
+        // ---- Text in place: F2-style edit, Esc cancels, typing on the selection replaces.
+        w.startInlineEdit(n1);
+        QTRY_VERIFY(scene->focusItem() != nullptr);
+        QTest::keyClicks(vp, "Core");
+        QTest::keyClick(vp, Qt::Key_Return);
+        stepDone("Edit Text");
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n1).value("label").toString(), QString("Core"), 5000);
+        const int depth = stack->index();
+        w.startInlineEdit(n1);
+        QTRY_VERIFY(scene->focusItem() != nullptr);
+        QTest::keyClicks(vp, "zzz");
+        QTest::keyClick(vp, Qt::Key_Escape);
+        QTest::qWait(300);
+        QCOMPARE(stack->index(), depth); // nothing saved
+        QCOMPARE(b.props(n1).value("label").toString(), QString("Core"));
+        selectOnly(scene->node(n3));
+        view->setFocus();
+        QTest::keyClicks(vp, "A"); // typing "A" on the selected shape
+        QTRY_VERIFY(scene->focusItem() != nullptr);
+        QTest::keyClicks(vp, "ccess");
+        QTest::keyClick(vp, Qt::Key_Return);
+        stepDone("Edit Text");
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n3).value("label").toString(), QString("Access"), 5000);
+
+        // ---- Re-attach the connector's end from n2 to n3; undo brings the original back.
+        selectOnly(scene->edge(e1));
+        const QPointF end = scene->edge(e1)->route().last();
+        dragTo(end, scene->node(n3)->portScenePos(core::PortSide::North) + QPointF(2, 3));
+        stepDone("Reconnect");
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(e1) == nullptr, 5000);
+        QString moved;
+        for (const VisioEdgeItem* e : b.scene.allEdges())
+            if (e->endpoints().sourceNodeId == n1 && e->endpoints().targetNodeId == n3)
+                moved = e->id();
+        QVERIFY(!moved.isEmpty());
+        QCOMPARE(b.props(moved).value("data").toObject().value("vlan").toString(), QString("42")); // data kept
+        undo();
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.edge(e1) != nullptr && b.scene.edge(moved) == nullptr, 5000);
+        QCOMPARE(b.scene.edge(e1)->endpoints().targetNodeId, n2);
+
+        // ---- Reshape: drag an inner segment of the connector.
+        QTRY_VERIFY(scene->edge(e1) != nullptr);
+        selectOnly(scene->edge(e1));
+        VisioEdgeItem* e = scene->edge(e1);
+        QVERIFY2(e->route().size() >= 4, "elbowed route");
+        const QPointF handle = e->segmentHandle(1);
+        const bool horizontal = std::abs(e->route()[1].y() - e->route()[2].y()) < std::abs(e->route()[1].x() - e->route()[2].x());
+        dragTo(handle, handle + (horizontal ? QPointF(0, 60) : QPointF(60, 0)));
+        stepDone("Reshape Connector");
+        QTRY_VERIFY_WITH_TIMEOUT(!b.props(e1).value("waypoints").toArray().isEmpty(), 5000);
+        undo();
+        QTRY_VERIFY_WITH_TIMEOUT(b.props(e1).value("waypoints").toArray().isEmpty(), 5000);
+
+        // ---- Ctrl+drag copies n3.
+        const int before = int(b.scene.allNodes().size());
+        selectOnly(scene->node(n3));
+        dragTo(QPointF(X + 60, 530), QPointF(X + 260, 530), Qt::ControlModifier);
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size()), before + 1, 5000);
+        int copies = 0;
+        for (const VisioNodeItem* n : b.scene.allNodes())
+            copies += n->properties().value("label").toString() == QLatin1String("Access") &&
+                      n->properties().value("x").toInt() == X + 200;
+        QCOMPARE(copies, 1);
+        undo();
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size()), before, 5000);
+    }
+
     // Data Graphics are part of the page: shared with B, undone as one step.
     void dataGraphicsAcrossUsers()
     {
@@ -926,6 +1071,78 @@ private slots:
     }
 
     // Re-Layout of a 300-shape network in the real window: one undo step, B sees
+    // Copy / paste of a large network: fast, one undo step, B sees all of it.
+    void pasteLargeNetwork()
+    {
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_P_") + uid().left(6);
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        Client b(QStringLiteral("E2E_PB_") + uid().left(6));
+        PageSet pb;
+        b.scene.setPages(&pb);
+        QObject::connect(&b.sync, &SyncClient::pagesReceived, &pb, &PageSet::setFromJson);
+        b.sync.requestPages();
+        QTRY_VERIFY_WITH_TIMEOUT(pb.loaded(), 5000);
+        Page page;
+        page.id = uid();
+        page.name = QStringLiteral("Paste ") + page.id.left(4);
+        page.sortOrder = pb.nextSortOrder();
+        QCOMPARE(b.submit(new PageCommand(&b.scene, &pb, {{page.id, {}, page.toJson()}}, "New Page")), QString());
+        b.scene.setCurrentPage(page.id);
+        constexpr int kNodes = 1000;
+        QVector<ObjectRecord> recs;
+        QStringList ids;
+        for (int i = 0; i < kNodes; ++i) {
+            ids.append(uid());
+            recs.append(nodeRec(ids.last(), (i % 40) * 200, (i / 40) * 160));
+        }
+        for (int i = 1; i < kNodes; ++i)
+            recs.append(edgeRec(uid(), ids[(i - 1) / 4], ids[i]));
+        QCOMPARE(b.submit(new CreateObjectsCommand(&b.scene, recs, "Add")), QString());
+        const int bBefore = int(b.scene.allNodes().size() + b.scene.allEdges().size());
+
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.connectTo(server, user, login.token);
+        VisioScene* scene = w.scene();
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(ids.last()) != nullptr, 20000);
+        auto* pages = w.findChild<PageSet*>();
+        QTRY_VERIFY_WITH_TIMEOUT(pages->page(page.id) != nullptr, 5000);
+        auto* coord = w.findChild<UndoCoordinator*>();
+        auto* stack = w.findChild<QUndoStack*>();
+        w.selectObjects(ids, false); // shows that page; connectors between them come along
+        QElapsedTimer t;
+        t.start();
+        w.copySelection();
+        qInfo("Copy of %d shapes in %lld ms", kNodes, t.elapsed());
+        t.restart();
+        w.pasteClipboard();
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->count() == 1, 60000);
+        qInfo("Paste of %d objects confirmed in %lld ms", 2 * kNodes - 1, t.elapsed());
+        QCOMPARE(stack->text(0), QString("Paste %1 object(s)").arg(2 * kNodes - 1));
+        QTRY_COMPARE_WITH_TIMEOUT(int(scene->selectedItems().size()), 2 * kNodes - 1, 10000); // the copy is selected
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size() + b.scene.allEdges().size()),
+                                  bBefore + 2 * kNodes - 1, 20000);
+
+        t.restart();
+        coord->requestUndo();
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->index() == 0, 60000);
+        qInfo("Undo of the paste confirmed in %lld ms", t.elapsed());
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size() + b.scene.allEdges().size()), bBefore, 20000);
+
+        t.restart();
+        coord->requestRedo();
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->index() == 1, 60000);
+        qInfo("Redo of the paste confirmed in %lld ms", t.elapsed());
+        QTRY_COMPARE_WITH_TIMEOUT(int(b.scene.allNodes().size() + b.scene.allEdges().size()),
+                                  bBefore + 2 * kNodes - 1, 20000);
+
+        QCOMPARE(b.submit(new DeletePageCommand(&b.scene, &pb, page.id, "Delete Page")), QString());
+    }
+
     // every shape moved without overlaps, and undo puts them all back.
     void reLayoutLargeNetwork()
     {

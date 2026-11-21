@@ -20,6 +20,7 @@ import logging
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterable, Sequence
+from pathlib import Path
 from typing import Annotated, Any, Literal, Union
 
 import asyncpg
@@ -43,6 +44,7 @@ LOCK_TTL_SECONDS: float = float(os.environ.get("LOCK_TTL_SECONDS", "30"))
 SWEEP_INTERVAL_SECONDS: float = float(os.environ.get("LOCK_SWEEP_INTERVAL_SECONDS", "5"))
 # Postgres lock_timeout guard so a pathological wait can never hang a handler forever.
 DB_LOCK_TIMEOUT_MS: int = int(os.environ.get("DB_LOCK_TIMEOUT_MS", "5000"))
+EDGE_INDEX_MIGRATION = Path(__file__).resolve().parent / "migrations" / "007_edge_indexes.sql"
 MAX_IDS_PER_MESSAGE = 20000  # an undoable file import may lock/delete up to 20000 objects at once
 MAX_USER_ID_LEN = 64  # graph_objects.locked_by is VARCHAR(64)
 WS_CLOSE_UNAUTHORIZED = 4401  # WebSocket close code: not logged in / session invalid
@@ -71,8 +73,9 @@ class LockMsg(_Msg):
     ids: IdList
 
 
-class CreateMsg(_Msg):
-    action: Literal["CREATE"]
+class CreateItem(BaseModel):
+    """The fields of one CREATE (also an item of CREATE_BATCH)."""
+    model_config = ConfigDict(extra="ignore")
     id: uuid.UUID
     object_type: Literal["NODE", "CONTAINER", "EDGE"]
     parent_id: uuid.UUID | None = None
@@ -84,7 +87,7 @@ class CreateMsg(_Msg):
     target_port: PortName = "WEST"
 
     @model_validator(mode="after")
-    def _check_edge_fields(self) -> "CreateMsg":
+    def _check_edge_fields(self) -> "CreateItem":
         if self.object_type == "EDGE":
             if self.source_node_id is None or self.target_node_id is None:
                 raise ValueError("EDGE requires source_node_id and target_node_id")
@@ -95,6 +98,18 @@ class CreateMsg(_Msg):
         if self.parent_id == self.id:
             raise ValueError("object cannot be its own parent")
         return self
+
+
+class CreateMsg(CreateItem):
+    action: Literal["CREATE"]
+    req_id: ReqId = None
+
+
+class CreateBatchMsg(_Msg):
+    """v1.11: many CREATEs in one transaction (paste, duplicate, import, undo of a
+    delete). All or nothing. Items may reference each other (parents, edge ends)."""
+    action: Literal["CREATE_BATCH"]
+    items: Annotated[list[CreateItem], Field(min_length=1, max_length=MAX_IDS_PER_MESSAGE)]
 
 
 class UpdateMsg(_Msg):
@@ -201,7 +216,7 @@ class PageDeleteMsg(_Msg):
 
 
 ClientMessage = Annotated[
-    Union[LockMsg, CreateMsg, UpdateMsg, UpdateBatchMsg, DeleteMsg, UnlockMsg,
+    Union[LockMsg, CreateMsg, CreateBatchMsg, UpdateMsg, UpdateBatchMsg, DeleteMsg, UnlockMsg,
           LibraryGetMsg, CategoryUpsertMsg, CategoryDeleteMsg, ItemUpsertMsg, ItemDeleteMsg,
           RulesGetMsg, RuleUpsertMsg, RuleDeleteMsg, PagesGetMsg, PageUpsertMsg, PageDeleteMsg],
     Field(discriminator="action"),
@@ -612,6 +627,103 @@ async def handle_update_batch(pool: asyncpg.Pool, mgr: ConnectionManager, client
     mgr.unicast(client, {"event": "UPDATE_BATCH_ACK", "req_id": msg.req_id, "versions": versions})
 
 
+async def handle_create_batch(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client,
+                              msg: CreateBatchMsg) -> None:
+    """All items in one transaction (two multi-row INSERTs). References may point at
+    existing objects or at other items of the batch; the existing ones are KEY SHARE
+    locked in sorted id order (CLAUDE.md rule 1), like CREATE. Everyone gets ONE
+    OBJECTS_CREATED {req_id, created_by, objects: [{object, edge}]} in item order:
+    a client applies (and routes) the whole batch at once. A rejection is one ERROR
+    (ALREADY_EXISTS / INVALID_REFERENCE / INVALID_MESSAGE) listing the offending ids."""
+
+    def err(code: str, message: str, ids: Sequence[str]) -> None:
+        mgr.unicast(client, error_event(code, message, action="CREATE_BATCH", req_id=msg.req_id, ids=list(ids)))
+
+    items = msg.items
+    new_ids = [str(i.id) for i in items]
+    if len(set(new_ids)) != len(new_ids):
+        err("INVALID_MESSAGE", "an object may appear only once per batch", [])
+        return
+    types: dict[str, str] = {str(i.id): i.object_type for i in items}
+    parents: dict[str, str] = {str(i.id): str(i.parent_id) for i in items if i.parent_id is not None}
+    refs = {str(r) for i in items for r in (i.parent_id, i.source_node_id, i.target_node_id) if r is not None}
+    outside = sorted_ids(r for r in refs if r not in types)
+    # A parent chain inside the batch must end (no A-in-B-in-A).
+    for start in parents:
+        seen, cur = set(), start
+        while cur in parents and cur not in seen:
+            seen.add(cur)
+            cur = parents[cur]
+        if cur in seen:
+            err("INVALID_REFERENCE", "the parents of the batch form a cycle", sorted(seen))
+            return
+    edges = [i for i in items if i.object_type == "EDGE"]
+    try:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                if outside:
+                    rows = await conn.fetch(
+                        "SELECT id, object_type FROM graph_objects WHERE id = ANY($1::uuid[]) "
+                        "ORDER BY id FOR KEY SHARE",
+                        outside,
+                    )
+                    found = {str(r["id"]): r["object_type"] for r in rows}
+                    missing = [r for r in outside if r not in found]
+                    if missing:
+                        err("INVALID_REFERENCE", "referenced objects do not exist", missing)
+                        return
+                    types.update(found)
+                bad = [str(i.parent_id) for i in items if i.parent_id is not None
+                       and types[str(i.parent_id)] != "CONTAINER"]
+                if bad:
+                    err("INVALID_REFERENCE", "parent_id must reference a CONTAINER", sorted(set(bad)))
+                    return
+                bad = [str(e) for i in edges for e in (i.source_node_id, i.target_node_id)
+                       if types[str(e)] == "EDGE"]
+                if bad:
+                    err("INVALID_REFERENCE", "edge endpoints must be NODE or CONTAINER", sorted(set(bad)))
+                    return
+                taken = await conn.fetch("SELECT id FROM graph_objects WHERE id = ANY($1::uuid[]) ORDER BY id",
+                                         new_ids)
+                if taken:
+                    err("ALREADY_EXISTS", "some objects already exist", [str(r["id"]) for r in taken])
+                    return
+                # One statement each: the foreign keys are checked at its end, so items
+                # may reference each other in any order.
+                objs = await conn.fetch(
+                    "INSERT INTO graph_objects (id, object_type, parent_id, properties) "
+                    "SELECT * FROM unnest($1::uuid[], $2::varchar[], $3::uuid[], $4::jsonb[]) "
+                    f"RETURNING {OBJECT_COLUMNS}",
+                    new_ids, [i.object_type for i in items],
+                    [str(i.parent_id) if i.parent_id else None for i in items],
+                    [i.properties for i in items],
+                )
+                edge_rows = []
+                if edges:
+                    edge_rows = await conn.fetch(
+                        "INSERT INTO graph_edges (edge_id, source_node_id, target_node_id, source_port, target_port) "
+                        "SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::varchar[], $5::varchar[]) "
+                        "RETURNING edge_id, source_node_id, target_node_id, source_port, target_port",
+                        [str(i.id) for i in edges], [str(i.source_node_id) for i in edges],
+                        [str(i.target_node_id) for i in edges], [i.source_port for i in edges],
+                        [i.target_port for i in edges],
+                    )
+    except asyncpg.UniqueViolationError:  # created concurrently by someone else
+        err("ALREADY_EXISTS", "some objects already exist", [])
+        return
+    except asyncpg.ForeignKeyViolationError as exc:  # a referenced object was deleted concurrently
+        err("INVALID_REFERENCE", str(exc), [])
+        return
+    by_id = {str(r["id"]): r for r in objs}
+    edge_by_id = {str(r["edge_id"]): r for r in edge_rows}
+    mgr.broadcast({
+        "event": "OBJECTS_CREATED", "req_id": msg.req_id, "created_by": client.user_id,
+        "objects": [{"object": object_row_to_dict(by_id[oid]),
+                     "edge": edge_row_to_dict(edge_by_id[oid]) if oid in edge_by_id else None}
+                    for oid in new_ids],
+    })
+
+
 async def handle_create(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: CreateMsg) -> None:
     oid = str(msg.id)
     refs = [r for r in (msg.parent_id, msg.source_node_id, msg.target_node_id) if r is not None]
@@ -920,6 +1032,7 @@ async def handle_page_delete(pool: asyncpg.Pool, mgr: ConnectionManager, client:
 
 
 HANDLERS = {
+    "CREATE_BATCH": handle_create_batch,
     "UPDATE_BATCH": handle_update_batch,
     "PAGES_GET": handle_pages_get,
     "PAGE_UPSERT": handle_page_upsert,
@@ -982,6 +1095,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await auth.ensure_schema(pool)  # idempotent; upgrades databases created before 003
     await rules.ensure_schema(pool)  # idempotent; upgrades databases created before 004
     await pages.ensure_schema(pool)  # idempotent; adds the default page (005)
+    await pool.execute(EDGE_INDEX_MIGRATION.read_text(encoding="utf-8"))  # idempotent (007)
     manager = ConnectionManager()
     app.state.pool = pool
     app.state.manager = manager

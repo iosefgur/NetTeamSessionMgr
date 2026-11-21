@@ -97,8 +97,9 @@ private:
 // Generic property delta (rename, collapse, waypoints / reset routing).
 class PropertyCommand : public GraphCommand {
 public:
+    // appliedVersion >= 0: the Do was already committed (e.g. a resize drag) at that version.
     PropertyCommand(VisioScene* scene, const QString& id, const QJsonObject& before, const QJsonObject& after,
-                    const QString& text);
+                    const QString& text, int appliedVersion = -1);
     NetPlan plan(NetDirection direction) const override;
     void recordVersions(NetDirection direction, const QHash<QString, int>& versions) override;
     void undo() override;
@@ -109,6 +110,7 @@ private:
     QJsonObject m_before;
     QJsonObject m_after;
     int m_version = 0;
+    bool m_applied = false; // Do already committed
 };
 
 // Property deltas on several objects in one undo step (align, distribute,
@@ -144,6 +146,25 @@ public:
 private:
     QStringList ids() const;
     QVector<ObjectRecord> m_records; // parents before children, nodes before edges
+};
+
+// Objects replaced by others in one step: the new ones are created, then the old
+// ones deleted (undo: the reverse). Used to re-attach a connector end - the server
+// keeps a connector's ends fixed, so the connector is re-created with new ends and
+// the same properties.
+class ReplaceObjectsCommand : public GraphCommand {
+public:
+    ReplaceObjectsCommand(VisioScene* scene, QVector<ObjectRecord> oldRecords, QVector<ObjectRecord> newRecords,
+                          const QString& text);
+    NetPlan plan(NetDirection direction) const override;
+    void recordVersions(NetDirection direction, const QHash<QString, int>& versions) override;
+    void undo() override;
+    void redo() override;
+
+private:
+    static QStringList idsOf(const QVector<ObjectRecord>& records);
+    QVector<ObjectRecord> m_old;
+    QVector<ObjectRecord> m_new;
 };
 
 // Deletion of objects (+ server cascade). Undo re-creates the snapshot.

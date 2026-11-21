@@ -312,6 +312,14 @@ void CanvasView::keyPressEvent(QKeyEvent* event)
         event->accept();
         return;
     }
+    // Typing on the drawing (no text item has the focus): edit the selection's text.
+    const QString text = event->text();
+    if (scene() && !scene()->focusItem() && !text.isEmpty() && text.at(0).isPrint() &&
+        !(event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))) {
+        emit textTyped(text);
+        event->accept();
+        return;
+    }
     QGraphicsView::keyPressEvent(event);
 }
 

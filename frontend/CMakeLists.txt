@@ -128,6 +128,8 @@ add_library(visio_app STATIC
   src/ui/DataGraphicsDialog.cpp
   src/ui/ReportDialog.h
   src/ui/ReportDialog.cpp
+  src/ui/InlineTextEditor.h
+  src/ui/InlineTextEditor.cpp
   src/ui/StencilItemDialog.h
   src/ui/StencilItemDialog.cpp
   src/ui/Ribbon.h
@@ -193,7 +195,8 @@ if(VISIO_BUILD_TESTS)
   set(tst_pages_LIBS visio_app)
   set(tst_layout_LIBS visio_app)
   set(tst_datagraphics_LIBS visio_app)
-  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats tst_findperf tst_connect tst_validation tst_clipboard tst_pages tst_layout tst_datagraphics)
+  set(tst_editing_LIBS visio_app)
+  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats tst_findperf tst_connect tst_validation tst_clipboard tst_pages tst_layout tst_datagraphics tst_editing)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE ${${test_name}_LIBS} Qt6::Test)
     visio_set_warnings(${test_name})

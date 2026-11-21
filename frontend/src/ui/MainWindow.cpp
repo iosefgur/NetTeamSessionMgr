@@ -25,6 +25,7 @@
 #include "model/ValidationRules.h"
 #include "model/Validator.h"
 #include "ui/FindPane.h"
+#include "ui/InlineTextEditor.h"
 #include "io/ImportCommon.h"
 #include "ui/FormatDialogs.h"
 #include "ui/LayersDialog.h"
@@ -337,6 +338,35 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_scene, &VisioScene::movesCommitted, this, [this](const QVector<NodeMove>& moves) {
         m_coordinator->submit(std::make_unique<MoveNodesCommand>(m_scene, moves));
     });
+    // Resize by handles: already written; one undo step.
+    connect(m_scene, &VisioScene::propertiesCommitted, this,
+            [this](const QString& id, const QJsonObject& before, const QJsonObject& after, int version) {
+                m_coordinator->submit(std::make_unique<PropertyCommand>(m_scene, id, before, after, tr("Resize"), version));
+            });
+    connect(m_scene, &VisioScene::copyDragRequested, this, &MainWindow::copyObjects);
+    connect(m_scene, &VisioScene::reattachRequested, this, &MainWindow::reattachConnector);
+    connect(m_scene, &VisioScene::waypointsRequested, this, [this](const QString& id, const QJsonArray& waypoints) {
+        VisioEdgeItem* e = m_scene->edge(id);
+        if (!e)
+            return;
+        auto lock = beginEdit({id}, tr("the connector"));
+        if (!lock || !m_scene->edge(id)) {
+            if (VisioEdgeItem* still = m_scene->edge(id))
+                m_scene->rerouteEdge(still); // drop the preview
+            return;
+        }
+        const QJsonValue before = m_scene->edge(id)->properties().value(QStringLiteral("waypoints"));
+        m_coordinator->submit(std::make_unique<PropertyCommand>(
+                                  m_scene, id, QJsonObject{{QStringLiteral("waypoints"), before.isUndefined() ? QJsonValue(QJsonArray()) : before}},
+                                  QJsonObject{{QStringLiteral("waypoints"), waypoints}}, tr("Reshape Connector")),
+                              lock->takeIds());
+        // Until the server confirms, the route shows the new shape; a rejection re-routes it.
+        connect(m_coordinator, &UndoCoordinator::busyChanged, this, [this, id](bool busy) {
+            if (!busy)
+                if (VisioEdgeItem* still = m_scene->edge(id))
+                    m_scene->rerouteEdge(still);
+        }, Qt::SingleShotConnection);
+    });
     connect(m_scene, &VisioScene::objectsChanged, this, [this] {
         if (m_selectWhenCreated.isEmpty())
             return;
@@ -417,6 +447,10 @@ MainWindow::MainWindow(QWidget* parent)
 
 MainWindow::~MainWindow()
 {
+    // An in-place text edit still holds its lock: release it while the sync client lives.
+    if (m_inlineEditor)
+        m_inlineEditor->disconnect(this);
+    m_inlineLock.reset();
     // Qt would delete our children in creation order (SyncClient first) and only
     // after this destructor has run, so the scene's selectionChanged etc. would call
     // slots on a half-destroyed MainWindow. Cut every signal into this window, then
@@ -555,6 +589,30 @@ void MainWindow::buildActions()
     m_duplicateAction = makeAction(QStringLiteral("duplicate"), tr("Duplicate"), tr("Duplicate (Ctrl+D)"));
     canvasKey(m_duplicateAction, QKeySequence(Qt::CTRL | Qt::Key_D));
     connect(m_duplicateAction, &QAction::triggered, this, &MainWindow::duplicateSelection);
+    // Arrow keys nudge the selection: one grid step, Shift + arrow one pixel.
+    for (const auto& [key, dx, dy] : std::vector<std::tuple<int, int, int>>{
+             {Qt::Key_Left, -1, 0}, {Qt::Key_Right, 1, 0}, {Qt::Key_Up, 0, -1}, {Qt::Key_Down, 0, 1}}) {
+        for (const bool fine : {false, true}) {
+            auto* a = new QAction(this);
+            canvasKey(a, QKeySequence(fine ? (Qt::SHIFT | Qt::Key(key)) : QKeyCombination(Qt::Key(key))));
+            const qreal step = fine ? 1.0 : VisioScene::kGridSize;
+            connect(a, &QAction::triggered, this, [this, dx = dx, dy = dy, step] { nudgeSelection(dx * step, dy * step); });
+        }
+    }
+    // F2: edit the selected shape's / connector's text in place.
+    auto* editText = new QAction(this);
+    canvasKey(editText, QKeySequence(Qt::Key_F2));
+    connect(editText, &QAction::triggered, this, [this] {
+        const QStringList ids = selectedIds(ApplyTo::Both);
+        if (ids.size() == 1)
+            startInlineEdit(ids.first());
+    });
+    // Typing on a selected shape starts editing its text with that character.
+    connect(m_view, &CanvasView::textTyped, this, [this](const QString& text) {
+        const QStringList ids = selectedIds(ApplyTo::Both);
+        if (ids.size() == 1)
+            startInlineEdit(ids.first(), text);
+    });
     m_selectAllAction = makeAction(QStringLiteral("select_all"), tr("Select All"), tr("Select All (Ctrl+A)"));
     canvasKey(m_selectAllAction, QKeySequence::SelectAll);
     connect(m_selectAllAction, &QAction::triggered, this, &MainWindow::selectAll);
@@ -1531,28 +1589,7 @@ void MainWindow::editFoundObject(const QString& id, const QString& field)
     }
 }
 
-void MainWindow::editConnectorLabel(const QString& edgeId)
-{
-    VisioEdgeItem* e = m_scene->edge(edgeId);
-    if (!e)
-        return;
-    auto lock = beginEdit({edgeId}, tr("the connector text"));
-    if (!lock)
-        return;
-    e = m_scene->edge(edgeId);
-    if (!e)
-        return;
-    const QString oldLabel = e->properties().value(QStringLiteral("label")).toString();
-    bool ok = false;
-    const QString newLabel =
-        QInputDialog::getText(this, tr("Connector Text"), tr("Text:"), QLineEdit::Normal, oldLabel, &ok).trimmed();
-    if (!ok || newLabel == oldLabel || !m_scene->edge(edgeId))
-        return;
-    m_coordinator->submit(std::make_unique<PropertyCommand>(
-                              m_scene, edgeId, QJsonObject{{QStringLiteral("label"), oldLabel}},
-                              QJsonObject{{QStringLiteral("label"), newLabel}}, tr("Edit Text")),
-                          lock->takeIds());
-}
+void MainWindow::editConnectorLabel(const QString& edgeId) { startInlineEdit(edgeId); }
 
 // ---------------------------------------------------------------------------
 // Ribbon: format / arrange the selection. Each is one MultiPropertyCommand,
@@ -2178,6 +2215,138 @@ void MainWindow::duplicateSelection()
     createPasted(records, tr("Duplicate %n object(s)", nullptr, int(records.size())));
 }
 
+void MainWindow::startInlineEdit(const QString& id, const QString& typed)
+{
+    if (m_inlineEditor && !m_inlineEditor->finished())
+        return; // one at a time
+    VisioNodeItem* n = m_scene->node(id);
+    VisioEdgeItem* e = n ? nullptr : m_scene->edge(id);
+    if (!n && !e)
+        return;
+    if (m_scene->isLayerLocked(id)) {
+        showStatus(tr("That object is on a locked layer (View > Layers)"), 4000);
+        return;
+    }
+    auto lock = beginEdit({id}, tr("the text"));
+    if (!lock)
+        return;
+    n = m_scene->node(id); // re-resolve: the LOCK round trip ran the event loop
+    e = n ? nullptr : m_scene->edge(id);
+    if (!n && !e)
+        return;
+    const QJsonObject props = m_scene->currentProperties(id);
+    const QString oldText = props.value(QStringLiteral("label")).toString();
+    QRectF rect;
+    if (n) {
+        rect = n->bodySceneRect();
+    } else {
+        const QPointF mid = e->path().pointAtPercent(0.5);
+        rect = QRectF(mid.x() - 90, mid.y() - 14, 180, 28);
+    }
+    m_inlineLock = std::move(lock);
+    m_inlineId = id;
+    const bool replace = !typed.isEmpty(); // typing on a selected shape replaces its text
+    auto* editor = new InlineTextEditor(replace ? typed : oldText, rect, fontFromProperties(props, m_view->font()),
+                                        !replace);
+    m_scene->addItem(editor); // the scene owns it until it is removed below
+    m_inlineEditor = editor;
+    auto done = [this, editor](bool commit, const QString& text) {
+        const QString target = m_inlineId;
+        std::unique_ptr<EditLock> lockHeld = std::move(m_inlineLock);
+        m_inlineId.clear();
+        m_scene->removeItem(editor);
+        editor->deleteLater();
+        m_view->setFocus();
+        if (!commit || !lockHeld || !m_scene->containsObject(target))
+            return; // the lock is released with lockHeld
+        const QString oldLabel = m_scene->currentProperties(target).value(QStringLiteral("label")).toString();
+        const QString newLabel = text.trimmed();
+        if (newLabel == oldLabel)
+            return;
+        m_coordinator->submit(std::make_unique<PropertyCommand>(
+                                  m_scene, target, QJsonObject{{QStringLiteral("label"), oldLabel}},
+                                  QJsonObject{{QStringLiteral("label"), newLabel}},
+                                  m_scene->node(target) ? tr("Edit Text") : tr("Edit Connector Text")),
+                              lockHeld->takeIds());
+    };
+    connect(editor, &InlineTextEditor::committed, this, [done](const QString& text) { done(true, text); });
+    connect(editor, &InlineTextEditor::cancelled, this, [done] { done(false, {}); });
+    m_view->setFocus();
+    editor->setFocus();
+}
+
+void MainWindow::reattachConnector(const QString& edgeId, bool source, const QString& nodeId, const QString& port)
+{
+    VisioEdgeItem* e = m_scene->edge(edgeId);
+    if (!e || !m_scene->node(nodeId))
+        return;
+    auto oldRec = m_scene->snapshotObject(edgeId);
+    if (!oldRec)
+        return;
+    ObjectRecord next = *oldRec;
+    next.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    next.version = 1;
+    if (source) {
+        next.endpoints.sourceNodeId = nodeId;
+        next.endpoints.sourcePort = port;
+    } else {
+        next.endpoints.targetNodeId = nodeId;
+        next.endpoints.targetPort = port;
+    }
+    if (next.endpoints.sourceNodeId == oldRec->endpoints.sourceNodeId &&
+        next.endpoints.targetNodeId == oldRec->endpoints.targetNodeId &&
+        next.endpoints.sourcePort == oldRec->endpoints.sourcePort &&
+        next.endpoints.targetPort == oldRec->endpoints.targetPort)
+        return; // dropped where it was
+    if (next.endpoints.sourceNodeId == next.endpoints.targetNodeId)
+        return;
+    next.properties.remove(QStringLiteral("waypoints")); // manual elbows belonged to the old ends
+    m_selectWhenCreated = {next.id};
+    m_coordinator->submit(std::make_unique<ReplaceObjectsCommand>(m_scene, QVector<ObjectRecord>{*oldRec},
+                                                                  QVector<ObjectRecord>{next}, tr("Reconnect")));
+}
+
+void MainWindow::nudgeSelection(qreal dx, qreal dy)
+{
+    // Shapes whose container is not selected too (contents move with it).
+    QStringList ids;
+    const QList<VisioNodeItem*> nodes = m_scene->selectedNodes();
+    const QSet<const VisioNodeItem*> selected(nodes.cbegin(), nodes.cend());
+    for (VisioNodeItem* n : nodes) {
+        bool insideSelected = false;
+        for (const QGraphicsItem* p = n->parentItem(); p && !insideSelected; p = p->parentItem())
+            insideSelected = p->type() == VisioNodeItem::Type && selected.contains(static_cast<const VisioNodeItem*>(p));
+        if (!insideSelected)
+            ids.append(n->id());
+    }
+    if (ids.isEmpty())
+        return;
+    auto lock = beginEdit(ids, tr("the selection"));
+    if (!lock)
+        return;
+    QVector<MultiPropertyCommand::Change> changes;
+    for (const QString& id : std::as_const(ids)) {
+        const VisioNodeItem* n = m_scene->node(id);
+        if (!n)
+            continue;
+        const QPointF p = n->pos();
+        changes.append({id, QJsonObject{{QStringLiteral("x"), p.x()}, {QStringLiteral("y"), p.y()}},
+                        QJsonObject{{QStringLiteral("x"), p.x() + dx}, {QStringLiteral("y"), p.y() + dy}}});
+    }
+    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, tr("Nudge")), lock->takeIds());
+}
+
+void MainWindow::copyObjects(const QStringList& ids, const QPointF& delta)
+{
+    const QJsonObject clipData = clip::capture(m_scene, ids);
+    if (!clip::isClip(clipData))
+        return;
+    const qreal g = m_scene->snapToGrid() ? VisioScene::kGridSize : 1.0;
+    const QPointF offset(std::round(delta.x() / g) * g, std::round(delta.y() / g) * g);
+    const QVector<ObjectRecord> records = clip::instantiate(clipData, offset);
+    createPasted(records, tr("Copy %n object(s)", nullptr, int(records.size())));
+}
+
 void MainWindow::selectAll()
 {
     QStringList ids;
@@ -2592,27 +2761,7 @@ void MainWindow::onObjectDoubleClicked(const QString& objectId)
     }
 }
 
-void MainWindow::renameObject(const QString& id)
-{
-    if (!m_scene->node(id))
-        return;
-    auto lock = beginEdit({id}, tr("the name"));
-    if (!lock)
-        return;
-    VisioNodeItem* n = m_scene->node(id);
-    if (!n)
-        return;
-    const QString oldLabel = n->properties().value(QStringLiteral("label")).toString();
-    bool ok = false;
-    const QString newLabel =
-        QInputDialog::getText(this, tr("Rename"), tr("Label:"), QLineEdit::Normal, oldLabel, &ok).trimmed();
-    if (!ok || newLabel == oldLabel || !m_scene->node(id)) // node may have been deleted meanwhile
-        return;
-    m_coordinator->submit(std::make_unique<PropertyCommand>(
-                              m_scene, id, QJsonObject{{QStringLiteral("label"), oldLabel}},
-                              QJsonObject{{QStringLiteral("label"), newLabel}}, tr("Rename")),
-                          lock->takeIds());
-}
+void MainWindow::renameObject(const QString& id) { startInlineEdit(id); }
 
 void MainWindow::submitShapeData(const QString& id, const QJsonObject& newData, const QString& text, EditLock* lock)
 {

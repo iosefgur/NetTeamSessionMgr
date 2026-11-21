@@ -7,6 +7,7 @@
 // (success, failure, conflict, timeout or disconnect). Correlation rules:
 //   LOCK   -> LOCK_ACK.req_id
 //   CREATE -> OBJECT_CREATED.req_id (or ERROR.req_id)
+//   CREATE_BATCH -> OBJECTS_CREATED.req_id (or ERROR.req_id)
 //   UPDATE -> CONFLICT/ERROR.req_id, otherwise the next OBJECT_UPDATED for that
 //             id with updated_by == me (server handles one connection's
 //             messages strictly in order, so a per-id FIFO is exact)
@@ -74,6 +75,10 @@ public:
 
     int lock(QStringList ids, QObject* context, LockCallback cb);
     int create(const ObjectRecord& record, QObject* context, OpCallback cb);
+    // v1.11: many CREATEs in one server transaction, all or nothing. Everyone (we
+    // too) gets one OBJECTS_CREATED (objectsCreated(), emitted before cb succeeds,
+    // with the versions); a rejection is one ERROR (ALREADY_EXISTS / INVALID_REFERENCE).
+    int createBatch(const QVector<ObjectRecord>& records, QObject* context, OpCallback cb);
     int update(const QString& id, const QJsonObject& properties, std::optional<int> expectedVersion,
                QObject* context = nullptr, OpCallback cb = {});
     // v1.9: many UPDATEs in one server transaction, all or nothing. Every object's
@@ -120,6 +125,7 @@ signals:
     void objectsUnlocked(const QStringList& ids);
     void objectUpdated(const QString& id, const QJsonObject& properties, int version, const QString& updatedBy);
     void objectCreated(const QJsonObject& object, const QJsonObject& edge, const QString& createdBy); // edge empty unless EDGE
+    void objectsCreated(const QJsonArray& objects, const QString& createdBy); // [{object, edge}] (OBJECTS_CREATED)
     void objectsDeleted(const QStringList& ids, const QString& deletedBy);
     void conflictReceived(const QString& id, int currentVersion, const QJsonObject& currentProperties);
     void libraryReceived(const QJsonArray& categories, const QString& scope); // "personal" | "shared"
@@ -131,7 +137,7 @@ signals:
 
 private:
     QNetworkRequest request() const; // m_url + Authorization header
-    enum class OpKind { Create, Update, Delete, Library, Batch };
+    enum class OpKind { Create, Update, Delete, Library, Batch, CreateBatch };
     struct PendingLock {
         QPointer<QObject> context;
         bool hadContext = false;
@@ -158,6 +164,8 @@ private:
     void handleLockAck(const QJsonObject& msg);
     void handleUpdated(const QJsonObject& msg);
     void handleCreated(const QJsonObject& msg);
+    void handleObjectsCreated(const QJsonObject& msg);
+    static QJsonObject createFields(const ObjectRecord& record); // CREATE / CREATE_BATCH item
     void handleDeleted(const QJsonObject& msg);
     void handleConflict(const QJsonObject& msg);
     void handleError(const QJsonObject& msg);

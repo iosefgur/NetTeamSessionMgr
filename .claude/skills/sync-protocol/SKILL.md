@@ -196,6 +196,14 @@ Team-wide rules for the Problems pane. The server only stores/broadcasts them; e
 - Rejection: one `ERROR` with `action:"UPDATE_BATCH"` and the offending `ids`: `NOT_FOUND`, `LOCK_REQUIRED` (every object needs the requester's active lock), `CONFLICT` (an `expected_version` mismatch), `INVALID_MESSAGE` (duplicate ids). Nothing is written.
 - Client: `UndoCoordinator` sends a command's updates of 2+ distinct objects as `UPDATE_BATCH` chunks of 5000 (Re-Layout, Bulk Edit, align, group, undo / redo of moves); single updates and drags still use `UPDATE`. A batch's own echoes count as pending updates until they arrive (they are not applied twice). Bursts of updates re-route each connector once per event-loop pass.
 
+## Batch Creates (v1.11; `handle_create_batch` in `backend/server.py`, `migrations/007_edge_indexes.sql`, client `SyncClient::createBatch`)
+- `{"action":"CREATE_BATCH","req_id","items":[<CREATE fields: id, object_type, parent_id?, properties?, source_node_id?, target_node_id?, source_port?, target_port?>]}` (1..20000 items, each id once): one transaction (two multi-row INSERTs), **all or nothing**. Items may reference each other in any order (parents, connector ends); references to existing objects are `FOR KEY SHARE` locked `ORDER BY id` (CLAUDE.md rule 1), like `CREATE`.
+- Success: ONE `{"event":"OBJECTS_CREATED","req_id","created_by","objects":[{"object":<as OBJECT_CREATED.object>,"edge":<graph_edges row or null>}]}` to everyone, in item order (it also answers the requester; versions are the objects' `version`).
+- Rejection: one `ERROR` with `action:"CREATE_BATCH"` and the offending `ids`: `ALREADY_EXISTS`, `INVALID_REFERENCE` (missing reference, parent not a CONTAINER, connector end is an EDGE, parent cycle inside the batch), `INVALID_MESSAGE` (duplicate ids). Nothing is written.
+- Client: `UndoCoordinator` sends a command's 2+ creates as `CREATE_BATCH` chunks of 5000, shapes by nesting depth first and connectors last (paste, duplicate, Ctrl+drag copy, import, undo of a delete / page delete, reconnect); a single create still uses `CREATE`. `VisioScene::ensureObjects` applies `OBJECTS_CREATED` in one pass: one `objectsChanged`, each connector routed once (on all cores) after the batch. Undo commands re-apply only objects still missing (the echo created them).
+- Rerouting: shapes that appear or move only reroute connectors whose current route passes within the router's clearance of their new area (an added obstacle cannot shorten a route); areas a shape left still reroute every connector whose route window meets them.
+- `graph_edges(source_node_id)` and `(target_node_id)` are indexed (007, applied at server start): deleting shapes cascades to their connectors without scanning the table.
+
 ## Re-Layout & Line Jumps (client only; no message changes)
 - Re-Layout (`core/Layout`, Design tab): hierarchy (top-down / left-right), radial, circular, compact grid, for the selection (2+ shapes) or the whole current page; container contents move with their container. One `MultiPropertyCommand` (x / y, plus `waypoints: []` for manually routed connectors among the moved shapes) under an `EditLock` -> `UPDATE_BATCH`.
 - Line jumps (`core/LineJumps`): computed locally for visible connectors 80 ms after routing settles; the more horizontal segment hops. Not stored in the database; a per-user view option (Design > Line Jumps).
@@ -204,3 +212,8 @@ Team-wide rules for the Problems pane. The server only stores/broadcasts them; e
 - `pages.graphics JSONB` (default `{}`), sent / stored with the page (`PAGE_UPSERT.page.graphics`, `PAGES`, `INIT_GRAPH.pages`): `{"items":[{"type":"text|color|icon|bar","key","position"?,"label"?,"map"?,"min"?,"max"?}],"legend":bool}`; at most 16 items, 32 KB. Interpreted by the clients only (`DataGraphics::fromJson`); unknown fields are kept.
 - Changing a page's data graphics is a `PageCommand` (one undo step, rule 3 as for other page changes).
 - Reports (`model/Report`) are client-side only: no messages.
+
+## Direct Editing (client only; no message changes)
+- Resize by handles: the drag protocol (LOCK, throttled `UPDATE` of `x/y/width/height`, final `UPDATE`, `UNLOCK`); the undo step is a `PropertyCommand` created as already applied.
+- Arrow-key nudge, in-place text edits, connector reshaping (`waypoints`): `EditLock`, then a (Multi)PropertyCommand.
+- Reconnect (dragging a connector end to another port): the server keeps `graph_edges` ends fixed, so a `ReplaceObjectsCommand` CREATEs a copy with the new ends (same properties minus `waypoints`, new id) and DELETEs the old connector under its lock; undo re-creates the original id.

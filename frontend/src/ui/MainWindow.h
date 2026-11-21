@@ -15,6 +15,7 @@
 #include <QMap>
 #include <QPair>
 #include <QPointF>
+#include <QPointer>
 
 class QAction;
 class QLabel;
@@ -73,6 +74,15 @@ public slots:
     void pasteClipboard();     // Ctrl+V: at the mouse (or the window centre)
     void duplicateSelection(); // Ctrl+D: copy next to the original, no clipboard
     void selectAll();          // Ctrl+A
+    // Arrow keys: move the selection by dx, dy (one undo step per press).
+    void nudgeSelection(qreal dx, qreal dy);
+    // A connector end dropped on another shape's port: re-created there (one undo step).
+    void reattachConnector(const QString& edgeId, bool source, const QString& nodeId, const QString& port);
+    // Edit a shape's / connector's text in place (double-click, F2, typing). `typed`
+    // replaces the text (typing on the selection); empty = edit the current text.
+    void startInlineEdit(const QString& id, const QString& typed = {});
+    // Copies of `ids` moved by `delta` (Ctrl+drag), one undo step.
+    void copyObjects(const QStringList& ids, const QPointF& delta);
     void groupSelection();     // Ctrl+G
     // Selects objects (on another page: shows that page first); scrollTo brings them into view.
     void selectObjects(const QStringList& ids, bool scrollTo);
@@ -209,7 +219,10 @@ private:
     QHash<QString, QPair<qreal, QPointF>> m_pageViews; // page -> zoom, centre
     QString m_showPageWhenCreated;             // a new page: switch to it once it exists
     double m_layoutSpacing = 1.0;
-    class LegendWidget* m_legend = nullptr;   // Data Graphics legend (child of the view)              // Re-Layout gaps: 0.6 compact, 1 normal, 1.6 wide
+    class LegendWidget* m_legend = nullptr;   // Data Graphics legend (child of the view)
+    QPointer<class InlineTextEditor> m_inlineEditor;
+    std::unique_ptr<class EditLock> m_inlineLock; // held while the text is edited
+    QString m_inlineId;              // Re-Layout gaps: 0.6 compact, 1 normal, 1.6 wide
     void rebuildPageTabs();
     void applyPageOrder(const QStringList& orderedIds, const QString& text);
     class RuleHistory* m_ruleHistory = nullptr; // child

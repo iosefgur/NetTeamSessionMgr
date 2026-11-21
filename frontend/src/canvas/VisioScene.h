@@ -7,6 +7,7 @@
 //  - connector creation by dragging from a magnetic port
 
 #include "core/Geometry.h"
+#include "core/OrthoRouter.h"
 #include "model/GraphTypes.h"
 #include "model/DataGraphics.h"
 #include "model/Pages.h"
@@ -69,6 +70,11 @@ public:
 
     // ---- local application (idempotent; used by server events and undo commands) ----
     void ensureObject(const ObjectRecord& record);
+    // Many objects at once (a paste, an import, undo of a delete, OBJECTS_CREATED):
+    // every connector is routed once at the end, objectsChanged() is emitted once.
+    // onlyMissing: objects that exist already are left alone (an undo command's
+    // local application after the server's echo created them).
+    void ensureObjects(const QVector<ObjectRecord>& records, bool onlyMissing = false);
     void removeObjectsLocal(const QStringList& ids);
     void applyPropertiesLocal(const QString& id, const QJsonObject& props, int version = 0);
 
@@ -100,6 +106,19 @@ public:
     QStringList dragFollowers(const VisioNodeItem* leader) const;
     void requestDragLock(VisioNodeItem* node, const QStringList& followers = {});
     void sendLiveGeometry(VisioNodeItem* node);
+    void sendLiveUpdate(const QString& id, const QJsonObject& props); // throttled by the caller
+    // Resize by handles finished: final UPDATE, then propertiesCommitted (one undo step) + UNLOCK.
+    void commitNodeResize(VisioNodeItem* node, const QJsonObject& before, const QJsonObject& after, bool changed,
+                          const QStringList& lockIds);
+    // The only selected object ("" = none or several): it shows resize handles.
+    QString singleSelection() const { return m_single; }
+    // A handle of the single selected connector under scenePos (shapes let such
+    // presses through: a connector's end sits on a shape's port).
+    bool selectedConnectorHandleAt(const QPointF& scenePos) const;
+    // Ctrl+drag copy: dashed outlines of the copies while dragging; then copyDragRequested.
+    void setCopyGhost(VisioNodeItem* pressed, const QPointF& delta);
+    void clearCopyGhost();
+    void requestCopyDrag(VisioNodeItem* pressed, const QPointF& delta);
     void commitNodeDrag(VisioNodeItem* node, const QPointF& fromPos, bool moved, const QStringList& lockIds,
                         const QVector<QPair<QString, QPointF>>& followers = {});
 
@@ -114,6 +133,11 @@ public:
 
     // ---- connector creation (called by VisioNodeItem) ----
     void beginConnection(VisioNodeItem* source, core::PortSide side);
+    // Dragging a selected connector's end: the preview starts at the end that
+    // stays; dropping on a port emits reattachRequested.
+    void beginReattach(VisioEdgeItem* edge, bool movingSource);
+    // A selected connector's middle segment was dragged: its new elbow points.
+    void requestWaypoints(VisioEdgeItem* edge, const QPolygonF& interior);
     void updateConnection(const QPointF& scenePos);
     void finishConnection(const QPointF& scenePos);
     bool isConnecting() const { return !m_connectSourceId.isEmpty(); }
@@ -198,6 +222,7 @@ public:
 public slots:
     void loadSnapshot(const QJsonArray& objects, const QJsonArray& edges);
     void onObjectCreated(const QJsonObject& object, const QJsonObject& edge, const QString& createdBy);
+    void onObjectsCreated(const QJsonArray& objects, const QString& createdBy); // [{object, edge}]
     void onObjectsDeleted(const QStringList& ids, const QString& deletedBy);
     void onObjectUpdated(const QString& id, const QJsonObject& props, int version, const QString& updatedBy);
     void onObjectsLocked(const QStringList& ids, const QString& lockedBy);
@@ -210,6 +235,12 @@ signals:
     void moveCommitted(const QString& id, const QPointF& from, const QPointF& to, int version);
     // A multi-shape drag finished: the moves the server confirmed (one undo step).
     void movesCommitted(const QVector<visio::NodeMove>& moves);
+    // An interaction (resize) already wrote these properties at `version`.
+    void propertiesCommitted(const QString& id, const QJsonObject& before, const QJsonObject& after, int version);
+    // Ctrl+drag: copy these objects (the selection + the pressed shape), moved by delta.
+    void copyDragRequested(const QStringList& ids, const QPointF& delta);
+    void reattachRequested(const QString& edgeId, bool source, const QString& nodeId, const QString& port);
+    void waypointsRequested(const QString& edgeId, const QJsonArray& waypoints);
     void connectionRequested(const QString& sourceId, const QString& sourcePort, const QString& targetId,
                              const QString& targetPort);
     void graphReset();
@@ -235,6 +266,12 @@ private:
     void heartbeatLocks();
     QVector<VisioNodeItem*> nodesDeepestFirst(const QStringList& ids) const;
     bool findMagneticPort(const QPointF& scenePos, VisioNodeItem** node, core::PortSide* side) const;
+    core::RouteRequest routeRequest(VisioNodeItem* source, core::PortSide sourceSide, VisioNodeItem* target,
+                                    core::PortSide targetSide) const;
+    // Everything of rerouteEdge() but the A* search: true = *request must be routed.
+    bool prepareRoute(VisioEdgeItem* e, core::RouteRequest* request);
+    // Many connectors (paste, dirty pass, load, page switch): searched on all cores.
+    void rerouteEdges(const QVector<VisioEdgeItem*>& edges);
     QPolygonF computeRoute(VisioNodeItem* source, core::PortSide sourceSide, VisioNodeItem* target,
                            core::PortSide targetSide) const;
     void cancelConnection();
@@ -251,12 +288,17 @@ private:
     QHash<QString, VisioEdgeItem*> m_edges;
     QHash<QString, QList<VisioEdgeItem*>> m_edgesByNode; // node id -> attached edges
 
-    // Incremental rerouting: areas where obstacles appeared/moved/vanished since
-    // the last pass; connectors whose routeWindow() meets one are rerouted.
+    // Incremental rerouting. m_dirtyAreas: areas obstacles left (moved away,
+    // vanished) - connectors whose routeWindow() meets one may find a shorter
+    // route and are rerouted. m_occupiedAreas: areas obstacles newly cover - an
+    // added obstacle can only remove options, so only connectors whose current
+    // route runs through one (within the router's clearance) are rerouted.
     void noteNodeArea(VisioNodeItem* node);
     void markDirty(const QRectF& sceneRect);
     void growSceneRect(const QRectF& area); // content area always contains every shape
+    bool routeBlockedBy(const VisioEdgeItem* e, const QVector<QRectF>& areas, const QRectF& all) const;
     QVector<QRectF> m_dirtyAreas;
+    QVector<QRectF> m_occupiedAreas;
     QHash<QString, QRectF> m_knownArea; // node id -> body rect at the last note
 
     // Uniform grid over m_knownArea for obstacle lookups while routing
@@ -279,6 +321,7 @@ private:
     // Bursts (a 3000-shape Re-Layout echo, an undo step): connectors are re-routed
     // once, on the next event-loop pass, instead of once per moved end.
     int m_deferReroutes = 0;
+    int m_batchApply = 0; // inside ensureObjects(): one objectsChanged() at its end
     QSet<QString> m_rerouteSoon;
     QTimer* m_rerouteSoonTimer = nullptr;
     void rerouteSoon(VisioEdgeItem* e);
@@ -293,6 +336,8 @@ private:
     QSet<QString> m_prevSelection; // for applyGroupSelection()
     bool m_applyingGroupSel = false;
     QHash<QString, QStringList> m_selectedGroups;
+    QString m_single;            // see singleSelection()
+    QVector<QRectF> m_copyGhost; // scene rects of the copies being dragged
     QHash<QString, QString> m_problemTips;
     bool problemBadgeCenter(const QString& id, QPointF* at) const;
     QHash<QString, int> m_foreignVersion; // see lastForeignVersion()
@@ -304,6 +349,8 @@ private:
 
     // Connector creation state.
     QString m_connectSourceId;
+    QString m_reattachEdge;    // connector whose end is being dragged ("" = a new connection)
+    bool m_reattachSource = false;
     core::PortSide m_connectSide = core::PortSide::East;
     QString m_hoverTargetId;
     core::PortSide m_hoverTargetSide = core::PortSide::West;

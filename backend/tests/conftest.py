@@ -206,7 +206,9 @@ class LiveServer:
 
     async def open_ws(self, user_id: str, token: str | None) -> websockets.ClientConnection:
         headers = {"Authorization": f"Bearer {token}"} if token else None
-        return await websockets.connect(f"ws://127.0.0.1:{self.port}/ws/{user_id}", additional_headers=headers)
+        # no 1 MiB cap: batch events of thousands of objects are larger (the Qt client has none)
+        return await websockets.connect(f"ws://127.0.0.1:{self.port}/ws/{user_id}", additional_headers=headers,
+                                        max_size=None)
 
     async def connect(self, user_id: str) -> WSClient:
         ws = await self.open_ws(user_id, await self.token_for(user_id))

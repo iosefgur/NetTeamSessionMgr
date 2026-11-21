@@ -8,6 +8,7 @@
 
 #include <QJsonArray>
 #include <QSet>
+#include <QSignalSpy>
 #include <QtTest>
 
 using namespace visio;
@@ -226,6 +227,59 @@ private slots:
         // Alone: nothing follows.
         scene.clearSelection();
         QVERIFY(scene.dragFollowers(scene.node(kD)).isEmpty());
+    }
+
+    // A paste (OBJECTS_CREATED, an undo command's local application) is applied in
+    // one pass: one objectsChanged(), new connectors routed, and of the existing
+    // ones only those whose route runs through a new shape move.
+    void pastedBatchAppliesOnceAndReroutesOnlyBlockedConnectors()
+    {
+        const QString p = "00000000-0000-0000-0000-0000000000f1", q = "00000000-0000-0000-0000-0000000000f2";
+        const QString r = "00000000-0000-0000-0000-0000000000f3", t = "00000000-0000-0000-0000-0000000000f4";
+        const QString pq = "00000000-0000-0000-0000-0000000000f5", rt = "00000000-0000-0000-0000-0000000000f6";
+        SyncClient sync;
+        VisioScene scene(&sync);
+        scene.loadSnapshot(QJsonArray{obj(p, "NODE", {}, node(0, 0, "P")), obj(q, "NODE", {}, node(600, 0, "Q")),
+                                      obj(r, "NODE", {}, node(0, 400, "R")), obj(t, "NODE", {}, node(600, 400, "T")),
+                                      obj(pq, "EDGE", {}, {{"waypoints", QJsonArray()}}),
+                                      obj(rt, "EDGE", {}, {{"waypoints", QJsonArray()}})},
+                           QJsonArray{edge(pq, p, q), edge(rt, r, t)});
+        const QPolygonF pqBefore = scene.edge(pq)->route();
+        const QPolygonF rtBefore = scene.edge(rt)->route();
+        auto crosses = [](const QPolygonF& route, const QRectF& area) {
+            for (int i = 1; i < route.size(); ++i)
+                if (QRectF(route[i - 1], route[i]).normalized().adjusted(-0.5, -0.5, 0.5, 0.5).intersects(area))
+                    return true;
+            return false;
+        };
+        QVERIFY2(crosses(pqBefore, QRectF(280, -20, 100, 60)), "P-Q runs where X will be");
+
+        // X sits on P-Q's line; Y is far from R-T; a new connector X-Y.
+        const QString x = "00000000-0000-0000-0000-0000000000f7", y = "00000000-0000-0000-0000-0000000000f8";
+        const QString xy = "00000000-0000-0000-0000-0000000000f9";
+        QVector<ObjectRecord> batch;
+        batch.append(objectRecordFromJson(obj(xy, "EDGE", {}, {{"waypoints", QJsonArray()}}))); // before its shapes
+        batch.last().endpoints = edgeEndpointsFromJson(edge(xy, x, y));
+        batch.append(objectRecordFromJson(obj(x, "NODE", {}, node(280, -20, "X"))));
+        batch.append(objectRecordFromJson(obj(y, "NODE", {}, node(280, 700, "Y"))));
+        QSignalSpy changed(&scene, &VisioScene::objectsChanged);
+        scene.ensureObjects(batch);
+        QCOMPARE(changed.count(), 1);
+        QVERIFY(scene.node(x) && scene.node(y) && scene.edge(xy));
+
+        // Routed right away (no timer needed), around X; R-T is untouched.
+        const QPolygonF pqAfter = scene.edge(pq)->route();
+        QVERIFY(pqAfter != pqBefore);
+        QVERIFY2(!crosses(pqAfter, scene.node(x)->bodySceneRect()), "the P-Q connector goes around X");
+        QCOMPARE(scene.edge(rt)->route(), rtBefore);
+        QVERIFY(scene.edge(xy)->route().size() >= 2);
+        QVERIFY(scene.edge(xy)->isVisible());
+
+        // An undo command's local application after the server's echo: nothing to do.
+        scene.ensureObjects(batch, true);
+        QCOMPARE(changed.count(), 1);
+        QTest::qWait(150); // the debounced passes find nothing left
+        QCOMPARE(scene.edge(rt)->route(), rtBefore);
     }
 };
 

@@ -152,8 +152,7 @@ void DeletePageCommand::undo()
 {
     if (!m_scene)
         return;
-    for (const ObjectRecord& r : m_snapshot)
-        m_scene->ensureObject(r);
+    m_scene->ensureObjects(m_snapshot, true); // the server's echo usually created them already
 }
 
 void DeletePageCommand::redo()

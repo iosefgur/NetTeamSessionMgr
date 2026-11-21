@@ -77,7 +77,11 @@ public:
     bool isAncestorOf(const VisioNodeItem* other) const;
 
     // ---- drag protocol hooks (called by VisioScene) ----
-    bool isDragging() const { return m_mode == Mode::Dragging; }
+    bool isDragging() const { return m_mode == Mode::Dragging || m_mode == Mode::Resizing; }
+    bool isResizing() const { return m_mode == Mode::Resizing; }
+    // Resize handles (single selection): corner 0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left.
+    int handleAt(const QPointF& scenePos) const; // -1 = none
+    QRectF handleRect(int corner) const;          // local
     // followers: other shapes moved along (selection / group members), already locked.
     bool acceptDragLock(const QStringList& ids, const QStringList& followers = {}); // false => caller unlocks
     void setPosUnsnapped(const QPointF& pos); // follower move: keeps relative positions
@@ -102,10 +106,11 @@ protected:
     void mouseMoveEvent(QGraphicsSceneMouseEvent* event) override;
     void mouseReleaseEvent(QGraphicsSceneMouseEvent* event) override;
     void hoverEnterEvent(QGraphicsSceneHoverEvent* event) override;
+    void hoverMoveEvent(QGraphicsSceneHoverEvent* event) override;
     void hoverLeaveEvent(QGraphicsSceneHoverEvent* event) override;
 
 private:
-    enum class Mode { None, Dragging, Connecting };
+    enum class Mode { None, Dragging, Connecting, Resizing, CopyDrag };
 
     VisioScene* visioScene() const;
     void paintDecoration(QPainter* painter, const QRectF& body, const Decoration& deco) const;
@@ -133,6 +138,9 @@ private:
     QPointF m_pressPos;
     QStringList m_dragLockIds;
     QVector<QPair<QString, QPointF>> m_followers; // id, position at drag start
+    int m_resizeCorner = -1;
+    QRectF m_resizeStart; // x, y, width, height at the start (parent coordinates)
+    QJsonObject resizeProps(const QRectF& r) const;
     QElapsedTimer m_throttle; // 50ms UPDATE throttle (CLAUDE.md rule 4)
 };
 

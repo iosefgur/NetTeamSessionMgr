@@ -10,6 +10,7 @@
 #include "model/DataGraphics.h"
 #include "model/Pages.h"
 
+#include <QCursor>
 #include <QFontMetricsF>
 #include <QJsonArray>
 #include <QGraphicsSceneHoverEvent>
@@ -641,8 +642,14 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
     if (!deco.isEmpty())
         paintDecoration(painter, body, deco);
 
-    // Magnetic ports: visible on hover, while a connector is being drawn, or when selected.
     const VisioScene* vs = visioScene();
+    if (!exporting && vs && vs->singleSelection() == m_id && !isCollapsed() && !isLockedByOther()) {
+        painter->setPen(QPen(QColor(0x25, 0x63, 0xEB), 1.0));
+        painter->setBrush(Qt::white);
+        for (int c = 0; c < 4; ++c)
+            painter->drawRect(handleRect(c));
+    }
+    // Magnetic ports: visible on hover, while a connector is being drawn, or when selected.
     const bool showPorts = !exporting && (m_hovered || isSelected() || (vs && vs->isConnecting()));
     if (showPorts) {
         for (core::PortSide s : kAllPorts) {
@@ -692,6 +699,32 @@ void VisioNodeItem::mousePressEvent(QGraphicsSceneMouseEvent* event)
     }
     if (!vs || event->button() != Qt::LeftButton) {
         QGraphicsItem::mousePressEvent(event);
+        return;
+    }
+    if (vs->selectedConnectorHandleAt(event->scenePos())) {
+        event->ignore(); // the selected connector's end / segment handle is under this shape's port
+        return;
+    }
+
+    // Resize handle of the selected shape: lock, then resize (like a drag).
+    if (const int corner = handleAt(event->scenePos()); corner >= 0 && !m_hasLocalLock) {
+        m_mode = Mode::Resizing;
+        m_resizeCorner = corner;
+        m_moved = false;
+        m_awaitingLock = true;
+        m_pressScenePos = event->scenePos();
+        m_resizeStart = QRectF(pos(), size());
+        event->accept();
+        vs->requestDragLock(this, {});
+        return;
+    }
+    // Ctrl+drag: drop a copy of the selection (Ctrl+click still toggles the selection).
+    if (event->modifiers() & Qt::ControlModifier) {
+        QGraphicsItem::mousePressEvent(event);
+        event->accept();
+        m_mode = Mode::CopyDrag;
+        m_moved = false;
+        m_pressScenePos = event->scenePos();
         return;
     }
 
@@ -745,8 +778,15 @@ void VisioNodeItem::mousePressEvent(QGraphicsSceneMouseEvent* event)
 
 bool VisioNodeItem::acceptDragLock(const QStringList& ids, const QStringList& followers)
 {
-    if (m_mode != Mode::Dragging || !m_awaitingLock)
+    if ((m_mode != Mode::Dragging && m_mode != Mode::Resizing) || !m_awaitingLock)
         return false;
+    if (m_mode == Mode::Resizing) {
+        m_awaitingLock = false;
+        m_dragLockIds = ids;
+        m_resizeStart = QRectF(pos(), size()); // may have changed remotely before the ACK
+        m_throttle.start();
+        return true;
+    }
     m_awaitingLock = false;
     m_dragLockIds = ids;
     m_pressPos = pos(); // may have changed remotely between press and ACK
@@ -768,10 +808,37 @@ void VisioNodeItem::setPosUnsnapped(const QPointF& p)
 
 void VisioNodeItem::dragLockDenied()
 {
-    if (m_mode == Mode::Dragging) {
+    if (m_mode == Mode::Dragging || m_mode == Mode::Resizing) {
         m_mode = Mode::None;
         m_awaitingLock = false;
     }
+}
+
+QRectF VisioNodeItem::handleRect(int corner) const
+{
+    const VisioScene* vs = visioScene();
+    const qreal h = std::min(6.0, 4.5 / (vs ? vs->viewScale() : 1.0)); // ~9 px squares, within the margin
+    const QRectF b = bodyRect();
+    const QPointF c = corner == 0 ? b.topLeft() : corner == 1 ? b.topRight() : corner == 2 ? b.bottomRight() : b.bottomLeft();
+    return QRectF(c.x() - h, c.y() - h, 2 * h, 2 * h);
+}
+
+int VisioNodeItem::handleAt(const QPointF& scenePos) const
+{
+    const VisioScene* vs = visioScene();
+    if (!vs || vs->singleSelection() != m_id || isCollapsed() || isLockedByOther())
+        return -1;
+    const QPointF local = mapFromScene(scenePos);
+    for (int c = 0; c < 4; ++c)
+        if (handleRect(c).adjusted(-2, -2, 2, 2).contains(local))
+            return c;
+    return -1;
+}
+
+QJsonObject VisioNodeItem::resizeProps(const QRectF& r) const
+{
+    return QJsonObject{{QStringLiteral("x"), r.x()}, {QStringLiteral("y"), r.y()},
+                       {QStringLiteral("width"), r.width()}, {QStringLiteral("height"), r.height()}};
 }
 
 void VisioNodeItem::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
@@ -781,6 +848,49 @@ void VisioNodeItem::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
         return;
     if (m_mode == Mode::Connecting) {
         vs->updateConnection(event->scenePos());
+        return;
+    }
+    if (m_mode == Mode::CopyDrag) {
+        const QPointF delta = event->scenePos() - m_pressScenePos;
+        if (!m_moved && delta.manhattanLength() >= 4.0)
+            m_moved = true;
+        if (m_moved)
+            vs->setCopyGhost(this, delta);
+        return;
+    }
+    if (m_mode == Mode::Resizing) {
+        if (m_awaitingLock || !m_hasLocalLock)
+            return;
+        // The dragged corner follows the mouse; the opposite one stays put.
+        const QPointF parentOrigin = parentItem() ? parentItem()->scenePos() : QPointF();
+        QPointF corner = event->scenePos() - parentOrigin;
+        if (vs->snapToGrid()) {
+            corner.setX(core::snapToGrid(corner.x(), VisioScene::kGridSize));
+            corner.setY(core::snapToGrid(corner.y(), VisioScene::kGridSize));
+        }
+        const QRectF s = m_resizeStart;
+        const QPointF fixed = m_resizeCorner == 0 ? s.bottomRight() : m_resizeCorner == 1 ? s.bottomLeft()
+                              : m_resizeCorner == 2 ? s.topLeft()
+                                                    : s.topRight();
+        constexpr qreal kMin = 20.0;
+        qreal w = std::max(kMin, std::abs(corner.x() - fixed.x()));
+        qreal h = std::max(kMin, std::abs(corner.y() - fixed.y()));
+        if (event->modifiers() & Qt::ShiftModifier) { // keep proportions
+            const qreal k = std::max(w / s.width(), h / s.height());
+            w = std::max(kMin, s.width() * k);
+            h = std::max(kMin, s.height() * k);
+        }
+        const bool left = m_resizeCorner == 0 || m_resizeCorner == 3;
+        const bool top = m_resizeCorner == 0 || m_resizeCorner == 1;
+        const QRectF r(left ? fixed.x() - w : fixed.x(), top ? fixed.y() - h : fixed.y(), w, h);
+        if (r != QRectF(pos(), size())) {
+            m_moved = true;
+            applyProperties(resizeProps(r));
+        }
+        if (m_moved && m_throttle.elapsed() >= VisioScene::kUpdateThrottleMs) {
+            vs->sendLiveUpdate(m_id, resizeProps(QRectF(pos(), size())));
+            m_throttle.restart();
+        }
         return;
     }
     if (m_mode != Mode::Dragging || m_awaitingLock || !m_hasLocalLock)
@@ -836,6 +946,27 @@ void VisioNodeItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
             vs->finishConnection(event->scenePos());
         return;
     }
+    if (m_mode == Mode::CopyDrag) {
+        QGraphicsItem::mouseReleaseEvent(event); // an unmoved Ctrl+click toggles the selection
+        m_mode = Mode::None;
+        if (vs) {
+            vs->clearCopyGhost();
+            if (m_moved)
+                vs->requestCopyDrag(this, event->scenePos() - m_pressScenePos);
+        }
+        return;
+    }
+    if (m_mode == Mode::Resizing) {
+        const bool held = !m_awaitingLock && m_hasLocalLock && !m_dragLockIds.isEmpty();
+        const QStringList lockIds = m_dragLockIds;
+        m_mode = Mode::None;
+        m_awaitingLock = false;
+        m_dragLockIds.clear();
+        if (vs && held)
+            vs->commitNodeResize(this, resizeProps(m_resizeStart), resizeProps(QRectF(pos(), size())), m_moved,
+                                 lockIds);
+        return;
+    }
     QGraphicsItem::mouseReleaseEvent(event);
     if (m_mode != Mode::Dragging)
         return;
@@ -852,6 +983,16 @@ void VisioNodeItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
         if (held)
             vs->commitNodeDrag(this, m_pressPos, m_moved, lockIds, followers); // final UPDATEs + UNLOCK
     }
+}
+
+void VisioNodeItem::hoverMoveEvent(QGraphicsSceneHoverEvent* event)
+{
+    const int c = handleAt(event->scenePos());
+    if (c < 0)
+        unsetCursor();
+    else
+        setCursor(c == 0 || c == 2 ? Qt::SizeFDiagCursor : Qt::SizeBDiagCursor);
+    QGraphicsItem::hoverMoveEvent(event);
 }
 
 void VisioNodeItem::hoverEnterEvent(QGraphicsSceneHoverEvent* event)

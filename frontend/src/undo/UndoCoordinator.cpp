@@ -10,6 +10,7 @@
 #include <QUndoStack>
 
 #include <algorithm>
+#include <limits>
 
 namespace visio {
 
@@ -214,6 +215,15 @@ void UndoCoordinator::runNext()
         return;
     }
 
+    if (a.createsDone < a.plan.creates.size() && a.plan.creates.size() >= 2) {
+        // Several objects (paste, duplicate, import, undo of a delete): one
+        // CREATE_BATCH per chunk - one transaction, all or nothing, and one
+        // OBJECTS_CREATED that every client applies (and routes) in one pass.
+        if (a.createIdx == 0)
+            sendCreateBatch(0);
+        return;
+    }
+
     if (a.createsDone < a.plan.creates.size()) {
         // Pipelined: the server handles a socket's messages in order, so parents
         // (sent first) still exist before their children; a window keeps large
@@ -240,8 +250,8 @@ void UndoCoordinator::runNext()
         return;
     }
 
-    if (a.updatesDone < a.plan.updates.size() && a.plan.updates.size() >= 2 && !a.batchUnsupported &&
-        a.updateIdx == 0 && a.updatesInFlight == 0) {
+    if (a.updatesDone < a.plan.updates.size() && a.plan.updates.size() >= 2 && a.updateIdx == 0 &&
+        a.updatesInFlight == 0) {
         // Several objects (Re-Layout, Bulk Edit, align, group, their undo): one
         // UPDATE_BATCH per chunk - one transaction, all or nothing on the server.
         QSet<QString> unique;
@@ -330,6 +340,49 @@ void UndoCoordinator::sendBatch(int from)
         m_active->updateIdx = to;
         if (to < m_active->plan.updates.size())
             sendBatch(to);
+        else
+            runNext();
+    });
+}
+
+void UndoCoordinator::sendCreateBatch(int from)
+{
+    constexpr int kBatchSize = 5000;
+    Active& a = *m_active;
+    if (from == 0) {
+        // A chunk may only reference earlier chunks (or itself): shapes by nesting
+        // depth inside the batch, connectors last.
+        QHash<QString, QString> parentOf;
+        for (const ObjectRecord& r : a.plan.creates)
+            if (!r.parentId.isEmpty())
+                parentOf.insert(r.id, r.parentId);
+        auto depth = [&](const ObjectRecord& r) {
+            if (r.isEdge())
+                return std::numeric_limits<int>::max();
+            int d = 0;
+            for (QString p = r.parentId; parentOf.contains(p) && d < 64; p = parentOf.value(p))
+                ++d;
+            return d;
+        };
+        a.batchCreates = a.plan.creates;
+        std::stable_sort(a.batchCreates.begin(), a.batchCreates.end(),
+                         [&](const ObjectRecord& x, const ObjectRecord& y) { return depth(x) < depth(y); });
+    }
+    const int to = std::min(int(a.batchCreates.size()), from + kBatchSize);
+    a.createIdx = to;
+    const quint64 gen = m_generation;
+    m_sync->createBatch(a.batchCreates.mid(from, to - from), this, [this, gen, to](const SyncClient::OpResult& r) {
+        if (gen != m_generation || !m_active)
+            return;
+        if (!r.success) {
+            fail(tr("create rejected (%1) %2").arg(r.errorCode, r.message));
+            return;
+        }
+        for (auto it = r.versions.constBegin(); it != r.versions.constEnd(); ++it)
+            m_active->versions.insert(it.key(), it.value());
+        m_active->createsDone = to;
+        if (to < m_active->batchCreates.size())
+            sendCreateBatch(to);
         else
             runNext();
     });

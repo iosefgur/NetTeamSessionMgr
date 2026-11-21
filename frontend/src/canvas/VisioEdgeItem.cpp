@@ -5,6 +5,7 @@
 #include "canvas/VisioScene.h"
 
 #include <QFontMetricsF>
+#include <QGraphicsSceneMouseEvent>
 #include <QStyleOptionGraphicsItem>
 #include <QJsonArray>
 #include <QPainter>
@@ -143,6 +144,101 @@ void VisioEdgeItem::setRoute(const QPolygonF& polyline)
     m_hopPath = QPainterPath();
     if (auto* vs = qobject_cast<VisioScene*>(scene()))
         vs->scheduleLineJumps();
+}
+
+bool VisioEdgeItem::showsHandles() const
+{
+    const auto* vs = qobject_cast<const VisioScene*>(scene());
+    return vs && vs->singleSelection() == m_id && !isLockedByOther() && m_route.size() >= 2 && !vs->isExporting();
+}
+
+QPointF VisioEdgeItem::segmentHandle(int segment) const
+{
+    return (m_route.at(segment) + m_route.at(segment + 1)) / 2.0;
+}
+
+VisioEdgeItem::Handle VisioEdgeItem::handleAt(const QPointF& scenePos, int* segment) const
+{
+    if (!showsHandles())
+        return Handle::None;
+    const auto* vs = qobject_cast<const VisioScene*>(scene());
+    const qreal r = 7.0 / (vs ? vs->viewScale() : 1.0);
+    if (QLineF(scenePos, m_route.first()).length() <= r)
+        return Handle::Source;
+    if (QLineF(scenePos, m_route.last()).length() <= r)
+        return Handle::Target;
+    if (routingStyle() == QLatin1String("orthogonal") || routingStyle().isEmpty()) {
+        // Inner segments only: the first and the last stay attached to their ports.
+        for (int k = 1; k + 2 < m_route.size(); ++k)
+            if (QLineF(scenePos, segmentHandle(k)).length() <= r) {
+                if (segment)
+                    *segment = k;
+                return Handle::Segment;
+            }
+    }
+    return Handle::None;
+}
+
+void VisioEdgeItem::mousePressEvent(QGraphicsSceneMouseEvent* event)
+{
+    auto* vs = qobject_cast<VisioScene*>(scene());
+    int segment = -1;
+    const Handle h = event->button() == Qt::LeftButton ? handleAt(event->scenePos(), &segment) : Handle::None;
+    if (!vs || h == Handle::None) {
+        QGraphicsPathItem::mousePressEvent(event);
+        return;
+    }
+    event->accept();
+    m_drag = h;
+    m_pressPos = event->scenePos();
+    if (h == Handle::Segment) {
+        m_dragSegment = segment;
+        m_dragStart = m_route;
+    } else {
+        vs->beginReattach(this, h == Handle::Source);
+    }
+}
+
+void VisioEdgeItem::mouseMoveEvent(QGraphicsSceneMouseEvent* event)
+{
+    auto* vs = qobject_cast<VisioScene*>(scene());
+    if (!vs || m_drag == Handle::None) {
+        QGraphicsPathItem::mouseMoveEvent(event);
+        return;
+    }
+    if (m_drag != Handle::Segment) {
+        vs->updateConnection(event->scenePos());
+        return;
+    }
+    // Move the segment across its direction; its neighbours stretch to follow.
+    QPolygonF r = m_dragStart;
+    const QPointF a = r.at(m_dragSegment), b = r.at(m_dragSegment + 1);
+    QPointF d = event->scenePos() - m_pressPos;
+    if (vs->snapToGrid())
+        d = QPointF(std::round(d.x() / VisioScene::kGridSize) * VisioScene::kGridSize,
+                    std::round(d.y() / VisioScene::kGridSize) * VisioScene::kGridSize);
+    const bool horizontal = std::abs(a.y() - b.y()) < std::abs(a.x() - b.x());
+    const QPointF shift = horizontal ? QPointF(0, d.y()) : QPointF(d.x(), 0);
+    r[m_dragSegment] += shift;
+    r[m_dragSegment + 1] += shift;
+    setRoute(r); // preview only; saved on release
+}
+
+void VisioEdgeItem::mouseReleaseEvent(QGraphicsSceneMouseEvent* event)
+{
+    auto* vs = qobject_cast<VisioScene*>(scene());
+    const Handle h = std::exchange(m_drag, Handle::None);
+    if (!vs || h == Handle::None) {
+        QGraphicsPathItem::mouseReleaseEvent(event);
+        return;
+    }
+    if (h != Handle::Segment) {
+        vs->finishConnection(event->scenePos()); // re-attach (or nothing when not over a port)
+        return;
+    }
+    if (m_route == m_dragStart)
+        return;
+    vs->requestWaypoints(this, m_route.mid(1, m_route.size() - 2)); // the interior points
 }
 
 void VisioEdgeItem::setJumps(const QVector<QVector<qreal>>& perSegment, qreal radius)
@@ -293,6 +389,20 @@ void VisioEdgeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem* opt
     const qreal lod = option ? option->levelOfDetailFromTransform(painter->worldTransform()) : 1.0;
     painter->drawPath(!m_hopPath.isEmpty() && m_jumpRadius * lod >= 2.0 ? m_hopPath : path());
 
+    if (showsHandles()) {
+        // Ends: re-attach; inner segment middles: reshape.
+        const qreal r = 4.5 / (vs ? vs->viewScale() : 1.0);
+        painter->save();
+        painter->setPen(QPen(QColor(0x25, 0x63, 0xEB), 0));
+        painter->setBrush(QColor(0x22, 0xC5, 0x5E));
+        for (const QPointF& end : {m_route.first(), m_route.last()})
+            painter->drawRect(QRectF(end.x() - r, end.y() - r, 2 * r, 2 * r));
+        painter->setBrush(Qt::white);
+        if (routingStyle() == QLatin1String("orthogonal") || routingStyle().isEmpty())
+            for (int k = 1; k + 2 < m_route.size(); ++k)
+                painter->drawEllipse(segmentHandle(k), r * 0.8, r * 0.8);
+        painter->restore();
+    }
     drawArrow(painter, m_route.last(), m_route.at(m_route.size() - 2),
               m_props.value(QStringLiteral("end_arrow")).toString(QStringLiteral("arrow")), p.color());
     drawArrow(painter, m_route.first(), m_route.at(1),

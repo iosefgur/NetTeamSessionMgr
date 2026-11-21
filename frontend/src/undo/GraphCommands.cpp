@@ -7,6 +7,8 @@
 #include <QJsonArray>
 #include <QSet>
 
+#include <algorithm>
+
 namespace visio {
 
 namespace {
@@ -125,11 +127,13 @@ void MoveNodesCommand::redo()
 // ---------------------------------------------------------------------------
 
 PropertyCommand::PropertyCommand(VisioScene* scene, const QString& id, const QJsonObject& before,
-                                 const QJsonObject& after, const QString& text)
+                                 const QJsonObject& after, const QString& text, int appliedVersion)
     : GraphCommand(scene, text)
     , m_id(id)
     , m_before(before)
     , m_after(after)
+    , m_version(std::max(0, appliedVersion))
+    , m_applied(appliedVersion >= 0)
 {
     // Keys absent before must be cleared on undo (server merges with ||).
     for (auto it = m_after.constBegin(); it != m_after.constEnd(); ++it)
@@ -140,6 +144,8 @@ PropertyCommand::PropertyCommand(VisioScene* scene, const QString& id, const QJs
 NetPlan PropertyCommand::plan(NetDirection direction) const
 {
     NetPlan p;
+    if (direction == NetDirection::Do && m_applied)
+        return p; // committed by the interaction itself
     if (!m_scene || !m_scene->containsObject(m_id)) {
         p.blockedReason = QObject::tr("the object no longer exists");
         return p;
@@ -305,8 +311,87 @@ void CreateObjectsCommand::redo()
 {
     if (!m_scene)
         return;
-    for (const ObjectRecord& r : m_records)
-        m_scene->ensureObject(r);
+    m_scene->ensureObjects(m_records, true); // the server's echo usually created them already
+}
+
+// ---------------------------------------------------------------------------
+// ReplaceObjectsCommand
+// ---------------------------------------------------------------------------
+
+ReplaceObjectsCommand::ReplaceObjectsCommand(VisioScene* scene, QVector<ObjectRecord> oldRecords,
+                                             QVector<ObjectRecord> newRecords, const QString& text)
+    : GraphCommand(scene, text)
+    , m_old(std::move(oldRecords))
+    , m_new(std::move(newRecords))
+{
+    for (ObjectRecord& r : m_old)
+        r.lockedBy.clear();
+    for (ObjectRecord& r : m_new)
+        r.lockedBy.clear();
+}
+
+QStringList ReplaceObjectsCommand::idsOf(const QVector<ObjectRecord>& records)
+{
+    QStringList out;
+    for (const ObjectRecord& r : records)
+        out.append(r.id);
+    return SyncClient::sortedUnique(out);
+}
+
+NetPlan ReplaceObjectsCommand::plan(NetDirection direction) const
+{
+    NetPlan p;
+    if (!m_scene) {
+        p.blockedReason = QObject::tr("scene unavailable");
+        return p;
+    }
+    const bool forward = direction != NetDirection::Undo;
+    const QVector<ObjectRecord>& gone = forward ? m_old : m_new;
+    const QVector<ObjectRecord>& coming = forward ? m_new : m_old;
+    for (const ObjectRecord& r : coming)
+        if (m_scene->containsObject(r.id)) {
+            p.blockedReason = QObject::tr("object %1 already exists").arg(r.id);
+            return p;
+        }
+    for (const ObjectRecord& r : gone)
+        if (!m_scene->containsObject(r.id)) {
+            p.blockedReason = QObject::tr("the object no longer exists");
+            return p;
+        }
+    const QStringList goneIds = idsOf(gone);
+    if (m_scene->deleteClosure(goneIds) != goneIds) {
+        p.blockedReason = QObject::tr("other objects were attached to it meanwhile");
+        return p;
+    }
+    p.lockIds = goneIds;
+    if (direction != NetDirection::Do)
+        for (const ObjectRecord& r : gone)
+            p.ownSince.append(qMakePair(r.id, r.version)); // CLAUDE.md rule 3 (DELETE has no expected_version)
+    p.creates = coming;
+    p.deletes = goneIds;
+    return p;
+}
+
+void ReplaceObjectsCommand::recordVersions(NetDirection direction, const QHash<QString, int>& versions)
+{
+    for (ObjectRecord& r : direction == NetDirection::Undo ? m_old : m_new)
+        r.version = versions.value(r.id, 1);
+}
+
+void ReplaceObjectsCommand::undo()
+{
+    if (!m_scene)
+        return;
+    m_scene->removeObjectsLocal(idsOf(m_new));
+    m_scene->ensureObjects(m_old, true);
+}
+
+void ReplaceObjectsCommand::redo()
+{
+    if (!m_scene)
+        return;
+    m_scene->removeObjectsLocal(idsOf(m_old));
+    m_scene->ensureObjects(m_new, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -375,8 +460,7 @@ void DeleteObjectsCommand::undo()
 {
     if (!m_scene)
         return;
-    for (const ObjectRecord& r : m_snapshot)
-        m_scene->ensureObject(r);
+    m_scene->ensureObjects(m_snapshot, true);
 }
 
 void DeleteObjectsCommand::redo()

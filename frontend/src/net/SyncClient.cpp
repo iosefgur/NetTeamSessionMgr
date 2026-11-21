@@ -177,25 +177,31 @@ int SyncClient::lock(QStringList ids, QObject* context, LockCallback cb)
     return reqId;
 }
 
+QJsonObject SyncClient::createFields(const ObjectRecord& record)
+{
+    QJsonObject o{{QStringLiteral("id"), record.id},
+                  {QStringLiteral("object_type"), record.objectType},
+                  {QStringLiteral("parent_id"),
+                   record.parentId.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(record.parentId)},
+                  {QStringLiteral("properties"), record.properties}};
+    if (record.isEdge()) {
+        o.insert(QStringLiteral("source_node_id"), record.endpoints.sourceNodeId);
+        o.insert(QStringLiteral("target_node_id"), record.endpoints.targetNodeId);
+        o.insert(QStringLiteral("source_port"), record.endpoints.sourcePort);
+        o.insert(QStringLiteral("target_port"), record.endpoints.targetPort);
+    }
+    return o;
+}
+
 int SyncClient::create(const ObjectRecord& record, QObject* context, OpCallback cb)
 {
     const int reqId = nextReqId();
     PendingOp op{OpKind::Create, context, context != nullptr, std::move(cb), record.id};
     m_ops.insert(reqId, op);
 
-    QJsonObject msg{{QStringLiteral("action"), QStringLiteral("CREATE")},
-                    {QStringLiteral("req_id"), reqId},
-                    {QStringLiteral("id"), record.id},
-                    {QStringLiteral("object_type"), record.objectType},
-                    {QStringLiteral("parent_id"),
-                     record.parentId.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(record.parentId)},
-                    {QStringLiteral("properties"), record.properties}};
-    if (record.isEdge()) {
-        msg.insert(QStringLiteral("source_node_id"), record.endpoints.sourceNodeId);
-        msg.insert(QStringLiteral("target_node_id"), record.endpoints.targetNodeId);
-        msg.insert(QStringLiteral("source_port"), record.endpoints.sourcePort);
-        msg.insert(QStringLiteral("target_port"), record.endpoints.targetPort);
-    }
+    QJsonObject msg = createFields(record);
+    msg.insert(QStringLiteral("action"), QStringLiteral("CREATE"));
+    msg.insert(QStringLiteral("req_id"), reqId);
     if (!send(msg)) {
         QTimer::singleShot(0, this, [this, reqId] {
             OpResult r;
@@ -206,6 +212,29 @@ int SyncClient::create(const ObjectRecord& record, QObject* context, OpCallback 
         return reqId;
     }
     armTimeout(reqId, kOpTimeoutMs);
+    return reqId;
+}
+
+int SyncClient::createBatch(const QVector<ObjectRecord>& records, QObject* context, OpCallback cb)
+{
+    const int reqId = nextReqId();
+    m_ops.insert(reqId, PendingOp{OpKind::CreateBatch, context, context != nullptr, std::move(cb), QString()});
+    QJsonArray items;
+    for (const ObjectRecord& record : records)
+        items.append(createFields(record));
+    const QJsonObject msg{{QStringLiteral("action"), QStringLiteral("CREATE_BATCH")},
+                          {QStringLiteral("req_id"), reqId},
+                          {QStringLiteral("items"), items}};
+    if (records.isEmpty() || !send(msg)) {
+        QTimer::singleShot(0, this, [this, reqId] {
+            OpResult r;
+            r.errorCode = QStringLiteral("DISCONNECTED");
+            r.message = tr("Not connected to the server");
+            resolveOp(reqId, r);
+        });
+        return reqId;
+    }
+    armTimeout(reqId, kOpTimeoutMs + int(records.size()) * 5); // big batches take a little longer
     return reqId;
 }
 
@@ -501,6 +530,8 @@ void SyncClient::onTextMessage(const QString& text)
         handleConflict(msg);
     } else if (event == QLatin1String("OBJECT_CREATED")) {
         handleCreated(msg);
+    } else if (event == QLatin1String("OBJECTS_CREATED")) {
+        handleObjectsCreated(msg);
     } else if (event == QLatin1String("OBJECT_DELETED")) {
         handleDeleted(msg);
     } else if (event == QLatin1String("LIBRARY")) {
@@ -627,6 +658,26 @@ void SyncClient::handleCreated(const QJsonObject& msg)
         }
     }
     emit objectCreated(object, edge, by);
+}
+
+void SyncClient::handleObjectsCreated(const QJsonObject& msg)
+{
+    const QJsonArray objects = msg.value(QStringLiteral("objects")).toArray();
+    const QString by = jsonString(msg.value(QStringLiteral("created_by")));
+    // Applied first (the whole batch at once), then the request resolves: the
+    // undo step's local application then finds everything in place.
+    emit objectsCreated(objects, by);
+    if (by != m_userId)
+        return;
+    if (const auto reqId = reqIdOf(msg)) {
+        OpResult r;
+        r.success = true;
+        for (const QJsonValue& v : objects) {
+            const QJsonObject o = v.toObject().value(QStringLiteral("object")).toObject();
+            r.versions.insert(jsonString(o.value(QStringLiteral("id"))), o.value(QStringLiteral("version")).toInt(1));
+        }
+        resolveOp(*reqId, r);
+    }
 }
 
 void SyncClient::handleDeleted(const QJsonObject& msg)

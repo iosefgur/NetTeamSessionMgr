@@ -10,6 +10,8 @@
 #include "model/Validator.h"
 #include "net/SyncClient.h"
 
+#include <thread>
+#include <atomic>
 #include <QDebug>
 #include <QGraphicsPathItem>
 #include <QGraphicsView>
@@ -71,6 +73,7 @@ VisioScene::VisioScene(SyncClient* sync, QObject* parent)
     if (m_sync) {
         connect(m_sync, &SyncClient::initGraph, this, &VisioScene::loadSnapshot);
         connect(m_sync, &SyncClient::objectCreated, this, &VisioScene::onObjectCreated);
+        connect(m_sync, &SyncClient::objectsCreated, this, &VisioScene::onObjectsCreated);
         connect(m_sync, &SyncClient::objectsDeleted, this, &VisioScene::onObjectsDeleted);
         connect(m_sync, &SyncClient::objectUpdated, this, &VisioScene::onObjectUpdated);
         connect(m_sync, &SyncClient::objectsLocked, this, &VisioScene::onObjectsLocked);
@@ -275,7 +278,10 @@ void VisioScene::ensureObject(const ObjectRecord& rec)
 {
     if (rec.id.isEmpty())
         return;
-    const auto notify = qScopeGuard([this] { emit objectsChanged(); });
+    const auto notify = qScopeGuard([this] {
+        if (m_batchApply == 0)
+            emit objectsChanged();
+    });
 
     if (rec.isEdge()) {
         VisioEdgeItem* e = edge(rec.id);
@@ -293,7 +299,11 @@ void VisioScene::ensureObject(const ObjectRecord& rec)
         }
         e->applyProperties(rec.properties);
         e->setConfirmedProperties(e->properties());
-        if (!m_bulkLoading)
+        if (m_bulkLoading)
+            return; // routed with everything at the end of the load
+        if (m_deferReroutes > 0)
+            rerouteSoon(e); // a burst: once its shapes are all there
+        else
             rerouteEdge(e);
         return;
     }
@@ -319,6 +329,60 @@ void VisioScene::ensureObject(const ObjectRecord& rec)
     if (fresh)
         reparentPending(); // children that arrived before this container
     nodeGeometryChanged(n);
+}
+
+void VisioScene::ensureObjects(const QVector<ObjectRecord>& records, bool onlyMissing)
+{
+    bool any = false;
+    ++m_deferReroutes;
+    ++m_batchApply;
+    for (const ObjectRecord& rec : records) {
+        if (onlyMissing && containsObject(rec.id))
+            continue;
+        ensureObject(rec);
+        any = true;
+    }
+    --m_batchApply;
+    --m_deferReroutes;
+    if (!any)
+        return;
+    if (m_deferReroutes == 0 && !m_bulkLoading && !m_destroying) {
+        // Right away, in one pass: connectors near the new shapes first (this also
+        // routes new connectors whose window meets them), then the rest of the new
+        // ones (each connector exactly once: rerouteEdge() drops it from the queue).
+        m_rerouteTimer->stop();
+        rerouteDirty();
+        flushReroutes();
+    }
+    if (m_batchApply == 0)
+        emit objectsChanged();
+}
+
+void VisioScene::onObjectsCreated(const QJsonArray& objects, const QString& createdBy)
+{
+    QVector<ObjectRecord> records;
+    records.reserve(objects.size());
+    const bool foreign = createdBy != localUser();
+    for (const QJsonValue& v : objects) {
+        const QJsonObject item = v.toObject();
+        ObjectRecord rec = objectRecordFromJson(item.value(QStringLiteral("object")).toObject());
+        if (rec.id.isEmpty())
+            continue;
+        if (rec.isEdge()) {
+            const QJsonValue edgeJson = item.value(QStringLiteral("edge"));
+            if (!edgeJson.isObject()) {
+                qWarning().noquote() << "[scene] OBJECTS_CREATED edge without endpoints:" << rec.id;
+                continue;
+            }
+            rec.endpoints = edgeEndpointsFromJson(edgeJson.toObject());
+        }
+        if (foreign)
+            m_foreignVersion.insert(rec.id, rec.version);
+        else
+            m_foreignVersion.remove(rec.id); // a fresh incarnation (e.g. undo of a delete)
+        records.append(rec);
+    }
+    ensureObjects(records);
 }
 
 QVector<VisioNodeItem*> VisioScene::nodesDeepestFirst(const QStringList& ids) const
@@ -372,7 +436,7 @@ void VisioScene::removeObjectsLocal(const QStringList& ids)
         removedAny = true;
     }
     if (removedAny) {
-        if (!m_dirtyAreas.isEmpty())
+        if (!m_dirtyAreas.isEmpty() || !m_occupiedAreas.isEmpty())
             m_rerouteTimer->start();
         emit objectsChanged();
     }
@@ -407,6 +471,7 @@ void VisioScene::clearGraph()
     m_knownArea.clear();
     m_nodeGrid.clear();
     m_dirtyAreas.clear();
+    m_occupiedAreas.clear();
     m_fullRerouteDue = false;
     qDeleteAll(edges);
     const QVector<VisioNodeItem*> nodes = nodesDeepestFirst(m_nodes.keys());
@@ -545,9 +610,11 @@ void VisioScene::flushReroutes()
 {
     m_rerouteSoonTimer->stop();
     const QSet<QString> ids = std::exchange(m_rerouteSoon, {});
+    QVector<VisioEdgeItem*> edges;
     for (const QString& id : ids)
         if (VisioEdgeItem* e = edge(id)) // may have been deleted meanwhile
-            rerouteEdge(e);
+            edges.append(e);
+    rerouteEdges(edges);
 }
 
 void VisioScene::setLineJumps(bool on)
@@ -604,6 +671,7 @@ void VisioScene::rebuildIndexAndRoutes()
         indexArea(n, area, true);
     }
     m_dirtyAreas.clear();
+    m_occupiedAreas.clear();
     m_fullRerouteDue = false;
     m_rerouteTimer->stop();
     rerouteAll(); // each connector exactly once
@@ -960,6 +1028,79 @@ void VisioScene::sendLiveGeometry(VisioNodeItem* n)
     m_sync->update(n->id(), n->geometryProperties(), std::nullopt);
 }
 
+void VisioScene::sendLiveUpdate(const QString& id, const QJsonObject& props)
+{
+    m_sync->update(id, props, std::nullopt);
+}
+
+void VisioScene::commitNodeResize(VisioNodeItem* n, const QJsonObject& before, const QJsonObject& after, bool changed,
+                                  const QStringList& lockIds)
+{
+    const QString id = n->id();
+    m_dragLocks.remove(id);
+    if (m_dragLocks.isEmpty())
+        m_heartbeat->stop();
+    if (changed && before != after) {
+        m_sync->update(id, after, std::nullopt, this, [this, id, before, after](const SyncClient::OpResult& r) {
+            if (r.success) {
+                emit propertiesCommitted(id, before, after, r.version);
+                return;
+            }
+            showStatus(tr("Resize rejected (%1): %2").arg(r.errorCode, r.message), 6000);
+            if (VisioNodeItem* target = node(id))
+                target->applyProperties(target->confirmedProperties());
+        });
+    }
+    unlockObjects(lockIds); // the server handles the UPDATE before the UNLOCK
+}
+
+bool VisioScene::selectedConnectorHandleAt(const QPointF& scenePos) const
+{
+    const VisioEdgeItem* e = edge(m_single);
+    return e && e->handleAt(scenePos) != VisioEdgeItem::Handle::None;
+}
+
+void VisioScene::setCopyGhost(VisioNodeItem* pressed, const QPointF& delta)
+{
+    QRectF dirty;
+    for (const QRectF& r : std::as_const(m_copyGhost))
+        dirty |= r;
+    m_copyGhost.clear();
+    const QList<VisioNodeItem*> selected = selectedNodes(); // one list: begin and end of the same one
+    QSet<VisioNodeItem*> nodes(selected.cbegin(), selected.cend());
+    nodes.insert(pressed);
+    for (VisioNodeItem* n : std::as_const(nodes)) {
+        const QRectF r = n->bodySceneRect().translated(delta);
+        m_copyGhost.append(r);
+        dirty |= r;
+    }
+    update(dirty.adjusted(-4, -4, 4, 4));
+}
+
+void VisioScene::clearCopyGhost()
+{
+    QRectF dirty;
+    for (const QRectF& r : std::as_const(m_copyGhost))
+        dirty |= r;
+    m_copyGhost.clear();
+    if (!dirty.isNull())
+        update(dirty.adjusted(-4, -4, 4, 4));
+}
+
+void VisioScene::requestCopyDrag(VisioNodeItem* pressed, const QPointF& delta)
+{
+    QStringList ids;
+    for (const QGraphicsItem* it : selectedItems()) {
+        if (it->type() == VisioNodeItem::Type)
+            ids.append(static_cast<const VisioNodeItem*>(it)->id());
+        else if (it->type() == VisioEdgeItem::Type)
+            ids.append(static_cast<const VisioEdgeItem*>(it)->id());
+    }
+    if (!ids.contains(pressed->id()))
+        ids.append(pressed->id());
+    emit copyDragRequested(clip::withGroupMembers(this, ids), delta);
+}
+
 void VisioScene::commitNodeDrag(VisioNodeItem* n, const QPointF& fromPos, bool moved, const QStringList& lockIds,
                                 const QVector<QPair<QString, QPointF>>& followers)
 {
@@ -1021,7 +1162,7 @@ void VisioScene::commitNodeDrag(VisioNodeItem* n, const QPointF& fromPos, bool m
                        });
     }
     unlockObjects(lockIds); // server processes UPDATE before UNLOCK (in-order per socket)
-    if (!m_dirtyAreas.isEmpty())
+    if (!m_dirtyAreas.isEmpty() || !m_occupiedAreas.isEmpty())
         m_rerouteTimer->start();
 }
 
@@ -1081,6 +1222,17 @@ void VisioScene::applyGroupSelection()
         }
     }
     m_prevSelection = now;
+    // Resize handles: only on a lone selected shape.
+    const QString single = now.size() == 1 ? *now.cbegin() : QString(); // a shape or a connector
+    if (single != m_single) {
+        const QString old = std::exchange(m_single, single);
+        for (const QString& id : {old, single}) {
+            if (VisioNodeItem* n = node(id))
+                n->update();
+            else if (VisioEdgeItem* e = edge(id))
+                e->update();
+        }
+    }
     // Frames of the selected groups (drawn in drawForeground).
     QSet<QString> groups;
     for (const QString& id : std::as_const(now))
@@ -1189,6 +1341,12 @@ VisioNodeItem* VisioScene::effectiveEndpoint(const QString& nodeId) const
 
 QPolygonF VisioScene::computeRoute(VisioNodeItem* s, core::PortSide ss, VisioNodeItem* t, core::PortSide ts) const
 {
+    return toQtPolygon(core::routeOrthogonal(routeRequest(s, ss, t, ts)).points);
+}
+
+core::RouteRequest VisioScene::routeRequest(VisioNodeItem* s, core::PortSide ss, VisioNodeItem* t,
+                                            core::PortSide ts) const
+{
     core::RouteRequest req;
     req.source = toCore(s->portScenePos(ss));
     req.sourceSide = ss;
@@ -1204,13 +1362,55 @@ QPolygonF VisioScene::computeRoute(VisioNodeItem* s, core::PortSide ss, VisioNod
             continue; // never treat an enclosing container as an obstacle
         req.obstacles.push_back(toCore(n->bodySceneRect()));
     }
-    return toQtPolygon(core::routeOrthogonal(req).points);
+    return req;
 }
 
 void VisioScene::rerouteEdge(VisioEdgeItem* e)
 {
+    core::RouteRequest req;
+    if (prepareRoute(e, &req))
+        e->setRoute(toQtPolygon(core::routeOrthogonal(req).points));
+}
+
+void VisioScene::rerouteEdges(const QVector<VisioEdgeItem*>& edges)
+{
+    QVector<VisioEdgeItem*> searched;
+    std::vector<core::RouteRequest> requests;
+    for (VisioEdgeItem* e : edges) {
+        core::RouteRequest req;
+        if (prepareRoute(e, &req)) {
+            searched.append(e);
+            requests.push_back(std::move(req));
+        }
+    }
+    std::vector<std::vector<core::Point>> results(requests.size());
+    const int workers = std::min<int>(int(std::max(1u, std::thread::hardware_concurrency())),
+                                      int(requests.size() / 8)); // small sets: not worth a thread
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (size_t i = next++; i < requests.size(); i = next++)
+            results[i] = core::routeOrthogonal(requests[i]).points; // pure; thread_local workspace
+    };
+    if (workers > 1) {
+        std::vector<std::thread> pool;
+        for (int w = 1; w < workers; ++w)
+            pool.emplace_back(work);
+        work(); // this thread too
+        for (std::thread& th : pool)
+            th.join();
+    } else {
+        work();
+    }
+    for (int i = 0; i < searched.size(); ++i)
+        searched[i]->setRoute(toQtPolygon(results[size_t(i)]));
+}
+
+bool VisioScene::prepareRoute(VisioEdgeItem* e, core::RouteRequest* request)
+{
     if (m_destroying || !e)
-        return;
+        return false;
+    if (!m_rerouteSoon.isEmpty())
+        m_rerouteSoon.remove(e->id()); // routed now: not again on the next flush
     VisioNodeItem* s = effectiveEndpoint(e->endpoints().sourceNodeId);
     VisioNodeItem* t = effectiveEndpoint(e->endpoints().targetNodeId);
     const bool layerLocked = m_pages && m_pages->lockedByLayers(e->properties());
@@ -1218,14 +1418,14 @@ void VisioScene::rerouteEdge(VisioEdgeItem* e)
         e->setFlag(QGraphicsItem::ItemIsSelectable, !layerLocked);
     if (!s || !t || s == t || (m_pages && m_pages->hiddenByLayers(e->properties()))) {
         e->setVisible(false);
-        return;
+        return false;
     }
     e->setVisible(true);
 
     const QString style = e->routingStyle();
     if (style == QLatin1String("straight")) {
         e->setRoute(QPolygonF{s->portScenePos(e->sourceSide()), t->portScenePos(e->targetSide())});
-        return;
+        return false;
     }
     if (style == QLatin1String("curved")) {
         // Cubic Bezier leaving/entering along the port normals, sampled as a polyline
@@ -1245,7 +1445,7 @@ void VisioScene::rerouteEdge(VisioEdgeItem* e)
             poly.append(v * v * v * p0 + 3 * v * v * u * c1 + 3 * v * u * u * c2 + u * u * u * p3);
         }
         e->setRoute(poly);
-        return;
+        return false;
     }
 
     const QPolygonF manual = e->manualWaypoints();
@@ -1255,15 +1455,15 @@ void VisioScene::rerouteEdge(VisioEdgeItem* e)
         poly += manual;
         poly.append(t->portScenePos(e->targetSide()));
         e->setRoute(poly);
-        return;
+        return false;
     }
-    e->setRoute(computeRoute(s, e->sourceSide(), t, e->targetSide()));
+    *request = routeRequest(s, e->sourceSide(), t, e->targetSide());
+    return true;
 }
 
 void VisioScene::rerouteAll()
 {
-    for (VisioEdgeItem* e : m_edges)
-        rerouteEdge(e);
+    rerouteEdges(QVector<VisioEdgeItem*>(m_edges.cbegin(), m_edges.cend()));
 }
 
 void VisioScene::scheduleFullReroute()
@@ -1350,8 +1550,9 @@ void VisioScene::noteNodeArea(VisioNodeItem* n)
     const QRectF before = m_knownArea.value(n->id());
     if (now == before)
         return;
-    markDirty(before);
-    markDirty(now);
+    markDirty(before); // vacated: routes nearby may get shorter
+    if (!now.isEmpty())
+        m_occupiedAreas.append(now); // covered: only routes through it must move
     indexArea(n, before, false);
     indexArea(n, now, true);
     m_knownArea.insert(n->id(), now);
@@ -1368,33 +1569,69 @@ void VisioScene::rerouteDirty()
     if (m_fullRerouteDue) {
         m_fullRerouteDue = false;
         m_dirtyAreas.clear();
+        m_occupiedAreas.clear();
         rerouteAll();
         return;
     }
-    if (m_dirtyAreas.isEmpty())
+    if (m_dirtyAreas.isEmpty() && m_occupiedAreas.isEmpty())
         return;
     const QVector<QRectF> dirty = std::exchange(m_dirtyAreas, {});
     QRectF all;
     for (const QRectF& r : dirty)
         all |= r;
+    // Covered areas, grown by the router's clearance: a grid point closer than
+    // obstacleMargin + gridSize / 2 to a shape is blocked (core/OrthoRouter).
+    const core::RouterConfig router;
+    const qreal reach = router.obstacleMargin + router.gridSize / 2.0 + 1.0;
+    QVector<QRectF> occupied = std::exchange(m_occupiedAreas, {});
+    QRectF allOccupied;
+    for (QRectF& r : occupied) {
+        r.adjust(-reach, -reach, reach, reach);
+        allOccupied |= r;
+    }
     // The router adds port stubs and a 3-cell border to the window: test a bit wider.
     constexpr qreal kSlack = 80.0;
+    QVector<VisioEdgeItem*> due;
     for (VisioEdgeItem* e : std::as_const(m_edges)) {
         const VisioNodeItem* s = effectiveEndpoint(e->endpoints().sourceNodeId);
         const VisioNodeItem* t = effectiveEndpoint(e->endpoints().targetNodeId);
         if (!s || !t)
             continue;
-        const QRectF w = routeWindow(s->portScenePos(e->sourceSide()), t->portScenePos(e->targetSide()))
-                             .adjusted(-kSlack, -kSlack, kSlack, kSlack);
-        if (!w.intersects(all))
-            continue;
-        for (const QRectF& r : dirty) {
-            if (w.intersects(r)) {
-                rerouteEdge(e);
-                break;
-            }
+        bool reroute = false;
+        if (!dirty.isEmpty()) {
+            const QRectF w = routeWindow(s->portScenePos(e->sourceSide()), t->portScenePos(e->targetSide()))
+                                 .adjusted(-kSlack, -kSlack, kSlack, kSlack);
+            if (w.intersects(all))
+                for (const QRectF& r : dirty)
+                    if (w.intersects(r)) {
+                        reroute = true;
+                        break;
+                    }
         }
+        if (!reroute && !occupied.isEmpty())
+            reroute = routeBlockedBy(e, occupied, allOccupied);
+        if (reroute)
+            due.append(e);
     }
+    rerouteEdges(due);
+}
+
+bool VisioScene::routeBlockedBy(const VisioEdgeItem* e, const QVector<QRectF>& areas, const QRectF& all) const
+{
+    // A connector not routed yet (new, hidden) is routed by whoever queued it.
+    const QPolygonF& route = e->route();
+    if (route.size() < 2 || !route.boundingRect().adjusted(-1, -1, 1, 1).intersects(all))
+        return false;
+    for (int i = 1; i < route.size(); ++i) {
+        // Orthogonal segments: their bounding box is the segment (others: conservative).
+        const QRectF seg = QRectF(route[i - 1], route[i]).normalized().adjusted(-0.5, -0.5, 0.5, 0.5);
+        if (!seg.intersects(all))
+            continue;
+        for (const QRectF& r : areas)
+            if (seg.intersects(r))
+                return true;
+    }
+    return false;
 }
 
 void VisioScene::nodeGeometryChanged(VisioNodeItem* n)
@@ -1556,9 +1793,30 @@ void VisioScene::finishConnection(const QPointF& scenePos)
     const core::PortSide sourceSide = m_connectSide;
     const QString targetId = m_hoverTargetId;
     const core::PortSide targetSide = m_hoverTargetSide;
+    const QString reattach = std::exchange(m_reattachEdge, {});
     cancelConnection();
-    if (!sourceId.isEmpty() && !targetId.isEmpty() && sourceId != targetId)
+    if (sourceId.isEmpty() || targetId.isEmpty() || sourceId == targetId)
+        return;
+    if (!reattach.isEmpty())
+        emit reattachRequested(reattach, m_reattachSource, targetId, portName(targetSide));
+    else
         emit connectionRequested(sourceId, portName(sourceSide), targetId, portName(targetSide));
+}
+
+void VisioScene::beginReattach(VisioEdgeItem* e, bool movingSource)
+{
+    const EdgeEndpoints& ep = e->endpoints();
+    VisioNodeItem* fixed = node(movingSource ? ep.targetNodeId : ep.sourceNodeId);
+    if (!fixed)
+        return;
+    beginConnection(fixed, movingSource ? e->targetSide() : e->sourceSide());
+    m_reattachEdge = e->id();
+    m_reattachSource = movingSource;
+}
+
+void VisioScene::requestWaypoints(VisioEdgeItem* e, const QPolygonF& interior)
+{
+    emit waypointsRequested(e->id(), VisioEdgeItem::waypointsToJson(interior));
 }
 
 void VisioScene::cancelConnection()
@@ -1695,6 +1953,19 @@ void VisioScene::drawForeground(QPainter* painter, const QRectF& rect)
                 painter->drawPath(e->mapToScene(e->path()));
             }
         }
+        painter->restore();
+    }
+
+    if (!m_copyGhost.isEmpty()) {
+        // Ctrl+drag: where the copies will land.
+        painter->save();
+        QPen pen(QColor(0x25, 0x63, 0xEB), 1.2, Qt::DashLine);
+        pen.setCosmetic(true);
+        painter->setPen(pen);
+        painter->setBrush(QColor(0x25, 0x63, 0xEB, 30));
+        for (const QRectF& r : std::as_const(m_copyGhost))
+            if (r.intersects(rect))
+                painter->drawRect(r);
         painter->restore();
     }
 
