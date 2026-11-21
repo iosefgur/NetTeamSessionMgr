@@ -25,6 +25,7 @@
 #include "model/ValidationRules.h"
 #include "model/Validator.h"
 #include "ui/FindPane.h"
+#include "ui/HelpWindow.h"
 #include "ui/InlineTextEditor.h"
 #include "io/ImportCommon.h"
 #include "ui/FormatDialogs.h"
@@ -989,6 +990,54 @@ void MainWindow::buildActions()
     guides->setChecked(m_scene->smartGuides());
     connect(guides, &QAction::toggled, m_scene, &VisioScene::setSmartGuides);
     m_ribbon->addGroup(view, tr("Visual Aids"))->addSmallActions({grid, snap, guides});
+
+    // ================= Help =================
+    const int helpTab = m_ribbon->addTab(tr("Help"));
+    QAction* helpAct = makeAction(QStringLiteral("help"), tr("Help"),
+                                  tr("Help (F1): the user manual, with contents and search"));
+    helpAct->setShortcut(QKeySequence::HelpContents);
+    helpAct->setShortcutContext(Qt::ApplicationShortcut);
+    connect(helpAct, &QAction::triggered, this, [this] { showHelp(); });
+    QAction* searchHelpAct = makeAction(QStringLiteral("find"), tr("Search Help"),
+                                        tr("Search the user manual"));
+    connect(searchHelpAct, &QAction::triggered, this, [this] {
+        showHelp();
+        if (m_help)
+            m_help->focusSearch();
+    });
+    QAction* tourAct = makeAction(QStringLiteral("zoom_fit"), tr("Tour of the Window"));
+    connect(tourAct, &QAction::triggered, this, [this] { showHelp(QStringLiteral("4-a-tour-of-the-window")); });
+    QAction* keysAct = makeAction(QStringLiteral("text"), tr("Keyboard Shortcuts"));
+    connect(keysAct, &QAction::triggered, this,
+            [this] { showHelp(QStringLiteral("14-keyboard-and-mouse-reference")); });
+    QAction* troubleAct = makeAction(QStringLiteral("problems"), tr("Troubleshooting"));
+    connect(troubleAct, &QAction::triggered, this, [this] { showHelp(QStringLiteral("15-troubleshooting")); });
+    RibbonGroup* helpGroup = m_ribbon->addGroup(helpTab, tr("Help"));
+    helpGroup->addLargeAction(helpAct);
+    helpGroup->addLargeAction(searchHelpAct);
+    helpGroup->addSmallActions({tourAct, keysAct, troubleAct});
+    QAction* aboutAct = makeAction(QStringLiteral("help"), tr("About"));
+    connect(aboutAct, &QAction::triggered, this, [this] {
+        QMessageBox::about(this, tr("About Network Designer"),
+                           tr("<b>Net Team Session Manager: Network Designer</b> %1<br><br>"
+                              "A shared, live network diagram for teams.<br>"
+                              "Built with Qt %2.<br><br>Press F1 for the user manual.")
+                               .arg(QCoreApplication::applicationVersion(), QString::fromLatin1(qVersion())));
+    });
+    m_ribbon->addGroup(helpTab, tr("About"))->addLargeAction(aboutAct);
+    // The "?" at the right end of the tab row, as in Office.
+    m_ribbon->addTabRowAction(helpAct);
+}
+
+void MainWindow::showHelp(const QString& topic)
+{
+    if (!m_help)
+        m_help = new HelpWindow(this); // a separate top-level window owned by the main window
+    if (!topic.isEmpty())
+        m_help->showTopic(topic);
+    m_help->show();
+    m_help->raise();
+    m_help->activateWindow();
 }
 
 void MainWindow::buildStatusBar()

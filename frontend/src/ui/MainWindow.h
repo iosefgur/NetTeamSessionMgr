@@ -98,6 +98,8 @@ public slots:
     void reLayout(int style);
     void showDataGraphicsDialog(); // the current page's (shared, one undo step)
     void showReports();
+    // Help (F1): the user manual with search; `topic` is a section anchor or heading start.
+    void showHelp(const QString& topic = QString());
     void assignLayers();                    // put the selection on layers
     void ungroupSelection();   // Ctrl+Shift+U: removes the outermost group
 
@@ -221,6 +223,7 @@ private:
     double m_layoutSpacing = 1.0;
     class LegendWidget* m_legend = nullptr;   // Data Graphics legend (child of the view)
     QPointer<class InlineTextEditor> m_inlineEditor;
+    QPointer<class HelpWindow> m_help;
     std::unique_ptr<class EditLock> m_inlineLock; // held while the text is edited
     QString m_inlineId;              // Re-Layout gaps: 0.6 compact, 1 normal, 1.6 wide
     void rebuildPageTabs();

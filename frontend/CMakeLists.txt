@@ -128,6 +128,8 @@ add_library(visio_app STATIC
   src/ui/DataGraphicsDialog.cpp
   src/ui/ReportDialog.h
   src/ui/ReportDialog.cpp
+  src/ui/HelpWindow.h
+  src/ui/HelpWindow.cpp
   src/ui/InlineTextEditor.h
   src/ui/InlineTextEditor.cpp
   src/ui/StencilItemDialog.h
@@ -146,6 +148,14 @@ target_link_libraries(visio_app PUBLIC visio_core Qt6::Widgets Qt6::Network Qt6:
 # Qt6::CorePrivate: QZipReader/QZipWriter for the Visio (.vsdx) packages (io/ZipArchive only).
 target_link_libraries(visio_app PRIVATE Qt6::CorePrivate)
 visio_set_warnings(visio_app)
+
+# Help > User Manual: docs/USER_MANUAL.md and its screenshots, compiled in as :/manual/...
+set(VISIO_DOCS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../docs)
+file(GLOB VISIO_MANUAL_IMAGES CONFIGURE_DEPENDS ${VISIO_DOCS_DIR}/images/*.png)
+qt_add_resources(visio_app "user_manual"
+  PREFIX "/manual"
+  BASE ${VISIO_DOCS_DIR}
+  FILES ${VISIO_DOCS_DIR}/USER_MANUAL.md ${VISIO_MANUAL_IMAGES})
 
 add_executable(visio_designer WIN32 src/main.cpp)
 target_link_libraries(visio_designer PRIVATE visio_app)
@@ -196,7 +206,8 @@ if(VISIO_BUILD_TESTS)
   set(tst_layout_LIBS visio_app)
   set(tst_datagraphics_LIBS visio_app)
   set(tst_editing_LIBS visio_app)
-  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats tst_findperf tst_connect tst_validation tst_clipboard tst_pages tst_layout tst_datagraphics tst_editing)
+  set(tst_help_LIBS visio_app)
+  foreach(test_name tst_orthorouter tst_guidesnap tst_arrange tst_lifecycle tst_search tst_nodedefaults tst_paintbounds tst_remotedrag tst_undo_e2e tst_perf tst_canvaspan tst_fileformats tst_findperf tst_connect tst_validation tst_clipboard tst_pages tst_layout tst_datagraphics tst_editing tst_help)
     add_executable(${test_name} tests/${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE ${${test_name}_LIBS} Qt6::Test)
     visio_set_warnings(${test_name})
@@ -207,4 +218,9 @@ if(VISIO_BUILD_TESTS)
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>;QT_QPA_PLATFORM=set:offscreen")
     endif()
   endforeach()
+
+  # Screenshots of docs/USER_MANUAL.md (not a test): manual_shots <ws://server> <out dir>
+  add_executable(manual_shots tools/manual_shots.cpp)
+  target_link_libraries(manual_shots PRIVATE visio_app Qt6::Test)
+  visio_set_warnings(manual_shots)
 endif()

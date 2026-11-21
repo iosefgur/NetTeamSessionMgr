@@ -376,6 +376,16 @@ void paintIcon(QPainter& p, const QString& n)
         p.setPen(QPen(QColor(0x16, 0xA3, 0x4A), 2.2, Qt::SolidLine, Qt::RoundCap));
         p.drawLine(QPointF(18, 3), QPointF(18, 11));
         p.drawLine(QPointF(14, 7), QPointF(22, 7));
+    } else if (n == QLatin1String("help")) {
+        p.setPen(Qt::NoPen);
+        p.setBrush(kBlue);
+        p.drawEllipse(QPointF(12, 12), 10, 10);
+        QFont f = p.font();
+        f.setPixelSize(15);
+        f.setBold(true);
+        p.setFont(f);
+        p.setPen(Qt::white);
+        p.drawText(QRectF(0, 0, 24, 24), Qt::AlignCenter, QStringLiteral("?"));
     } else if (n == QLatin1String("find")) {
         p.setPen(QPen(kInk, 2.0, Qt::SolidLine, Qt::RoundCap));
         p.setBrush(QColor(0xE0, 0xF2, 0xFE));

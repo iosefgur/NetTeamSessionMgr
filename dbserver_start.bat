@@ -1,8 +1,16 @@
 @echo off
 rem Starts PostgreSQL (Docker) and the FastAPI backend on port 8000.
 rem Works from any folder: everything is resolved relative to this script.
+rem Usage: dbserver_start.bat [database] [port]
+rem   database  which drawing database to serve (default visio_graph); create or
+rem             restore others with: python backend\db_tool.py create/restore ...
+rem   port      default 8000; clients log in to ws://<host>:<port>
 setlocal
 set "ROOT=%~dp0"
+set "DBNAME=%~1"
+if "%DBNAME%"=="" set "DBNAME=visio_graph"
+set "PORT=%~2"
+if "%PORT%"=="" set "PORT=8000"
 
 rem 1. Docker Desktop must be running (the database is a Docker container).
 docker info >nul 2>&1
@@ -34,4 +42,6 @@ echo Database is ready.
 
 rem 3. Backend (must run inside backend\ so "server" can be imported).
 cd /d "%ROOT%backend"
-python -m uvicorn server:app --reload --port 8000
+set "DATABASE_URL=postgresql://visio_user:visio_password@localhost:5432/%DBNAME%"
+echo Serving database %DBNAME% on ws://localhost:%PORT%  (Ctrl+C to stop)
+python -m uvicorn server:app --reload --port %PORT%

@@ -1,3 +1,7 @@
+# Fixed project name: the database volume (netteamsessionmgr_pgdata) is the same
+# whichever folder the repository was cloned into.
+name: netteamsessionmgr
+
 services:
   db:
     image: postgres:16-alpine

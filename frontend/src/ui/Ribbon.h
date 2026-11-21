@@ -54,6 +54,8 @@ public:
     void setUserText(const QString& text);
 
     int addTab(const QString& title);
+    // Icon button at the right end of the tab row (e.g. Help), like Office's "?".
+    QToolButton* addTabRowAction(QAction* action);
     RibbonGroup* addGroup(int tab, const QString& title);
 
     // Recolours an icon's opaque pixels (used for the white QAT arrows).
@@ -66,6 +68,7 @@ private:
     QToolButton* m_fileButton = nullptr;
     QMenu* m_fileMenu = nullptr;
     QTabBar* m_tabs = nullptr;
+    QHBoxLayout* m_tabRowLayout = nullptr;
     QStackedWidget* m_pages = nullptr;
 };
 

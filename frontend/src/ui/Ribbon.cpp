@@ -215,6 +215,7 @@ Ribbon::Ribbon(QWidget* parent)
     m_tabs->setExpanding(false);
     tabLayout->addWidget(m_tabs, 0, Qt::AlignBottom);
     tabLayout->addStretch(1);
+    m_tabRowLayout = tabLayout;
     root->addWidget(tabRow);
 
     m_pages = new QStackedWidget(this);
@@ -258,6 +259,18 @@ int Ribbon::addTab(const QString& title)
     layout->addStretch(1);
     m_pages->addWidget(page);
     return m_tabs->addTab(title);
+}
+
+QToolButton* Ribbon::addTabRowAction(QAction* action)
+{
+    auto* b = new QToolButton(m_tabRowLayout->parentWidget());
+    b->setDefaultAction(action);
+    b->setToolButtonStyle(Qt::ToolButtonIconOnly);
+    b->setIconSize(QSize(18, 18));
+    b->setAutoRaise(true);
+    m_tabRowLayout->addWidget(b, 0, Qt::AlignVCenter);
+    m_tabRowLayout->addSpacing(6);
+    return b;
 }
 
 RibbonGroup* Ribbon::addGroup(int tab, const QString& title)
