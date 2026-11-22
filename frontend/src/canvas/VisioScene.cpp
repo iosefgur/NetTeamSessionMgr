@@ -34,6 +34,11 @@ VisioScene::VisioScene(SyncClient* sync, QObject* parent)
 {
     setSceneRect(-2000, -2000, 8000, 6000);
     setItemIndexMethod(QGraphicsScene::BspTreeIndex);
+    // Link badges: which shapes have one, and whether the target still exists.
+    connect(this, &VisioScene::objectChanged, this, [this](const QString& id) { refreshLinks(id); });
+    connect(this, &VisioScene::objectsChanged, this, [this] { refreshLinks(); });
+    connect(this, &VisioScene::graphReset, this, [this] { refreshLinks(); }); // snapshot loaded
+    connect(this, &VisioScene::currentPageChanged, this, [this] { refreshLinks(); });
 
     m_heartbeat->setInterval(kLockHeartbeatMs);
     connect(m_heartbeat, &QTimer::timeout, this, &VisioScene::heartbeatLocks);
@@ -1734,6 +1739,89 @@ bool VisioScene::isHighlightedPort(const VisioNodeItem* n, core::PortSide side) 
     return isConnecting() && n && n->id() == m_hoverTargetId && side == m_hoverTargetSide;
 }
 
+void VisioScene::requestLinkActivation(const QString& shapeId)
+{
+    QMetaObject::invokeMethod(this, [this, shapeId] { emit linkActivated(shapeId); }, Qt::QueuedConnection);
+}
+
+QStringList VisioScene::linksTo(const QString& targetId) const
+{
+    QStringList out;
+    for (const QString& id : m_linkers)
+        if (const VisioNodeItem* n = node(id); n && n->linkTarget() == targetId)
+            out.append(id);
+    return out;
+}
+
+void VisioScene::rebuildLinkIndex()
+{
+    m_linkers.clear();
+    for (const VisioNodeItem* n : std::as_const(m_nodes))
+        if (n->hasLink())
+            m_linkers.insert(n->id());
+}
+
+void VisioScene::refreshLinks(const QString& changedId)
+{
+    if (changedId.isEmpty()) { // objects added / removed (a target may be gone or back), page switch
+        rebuildLinkIndex();
+        if (!m_linkers.isEmpty())
+            repaintViews();
+        return;
+    }
+    // One object's properties changed: did it gain, lose or retarget its link? The
+    // badge lies inside the shape, so repainting the shape repaints the badge.
+    VisioNodeItem* n = node(changedId);
+    if (n && n->hasLink())
+        m_linkers.insert(changedId);
+    else
+        m_linkers.remove(changedId);
+    if (n)
+        n->update();
+}
+
+bool VisioScene::linkBadgeRect(const QString& id, QRectF* rect) const
+{
+    const VisioNodeItem* n = node(id);
+    if (!n || !n->hasLink() || !n->isVisible())
+        return false;
+    const qreal zoom = viewScale();
+    const qreal r = 8.0 / zoom; // constant size on screen
+    const QRectF body = n->bodySceneRect();
+    // Inside the bottom-right corner, clear of the resize handle; on the corner when
+    // the shape is too small on screen for that.
+    QPointF c = body.bottomRight();
+    if (body.width() >= 5 * r && body.height() >= 5 * r)
+        c -= QPointF(r + 5.0 / zoom, r + 5.0 / zoom);
+    *rect = QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r);
+    return true;
+}
+
+QString VisioScene::linkBadgeAt(const QPointF& scenePos) const
+{
+    for (const QString& id : m_linkers) {
+        QRectF r;
+        if (linkBadgeRect(id, &r) && QLineF(r.center(), scenePos).length() <= r.width() / 2 + 1.0 / viewScale())
+            return id;
+    }
+    return {};
+}
+
+QString VisioScene::linkTip(const QString& id) const
+{
+    const VisioNodeItem* n = node(id);
+    if (!n || !n->hasLink())
+        return {};
+    const VisioNodeItem* target = node(n->linkTarget());
+    if (!target)
+        return tr("<b>Link</b>: its target was deleted<br>Right-click &gt; Change Link... or Remove Link");
+    const QString page = pageOfObject(target->id());
+    const QString where =
+        !pages() || page == currentPage() ? tr("on this page") : tr("on %1").arg(pages()->nameOf(page));
+    return tr("<b>Link</b> to %1 %2<br>Click the badge to go there; Previous View (Alt+Left) comes back")
+        .arg(target->label().toHtmlEscaped(), where.toHtmlEscaped());
+}
+
 void VisioScene::beginConnection(VisioNodeItem* source, core::PortSide side)
 {
     cancelConnection();
@@ -2011,6 +2099,32 @@ void VisioScene::drawForeground(QPainter* painter, const QRectF& rect)
             painter->setPen(Qt::white);
             painter->drawText(badge, Qt::AlignCenter, it.value() == QLatin1String("info") ? QStringLiteral("i")
                                                                                           : QStringLiteral("!"));
+        }
+        painter->restore();
+    }
+
+    if (!m_linkers.isEmpty() && !m_exporting) {
+        // Link badges: a chain in a teal disc (red: the target was deleted).
+        painter->save();
+        painter->setRenderHint(QPainter::Antialiasing);
+        const qreal zoom = viewScale();
+        for (const QString& id : std::as_const(m_linkers)) {
+            QRectF badge;
+            if (!linkBadgeRect(id, &badge) || !badge.intersects(rect))
+                continue;
+            const bool broken = !node(node(id)->linkTarget());
+            painter->save();
+            painter->translate(badge.center());
+            painter->scale(1.0 / zoom, 1.0 / zoom); // draw in screen pixels: radius 8
+            painter->setPen(QPen(Qt::white, 1.5));
+            painter->setBrush(broken ? QColor(0xDC, 0x26, 0x26) : QColor(0x0D, 0x94, 0x88));
+            painter->drawEllipse(QPointF(0, 0), 8.0, 8.0);
+            painter->rotate(-45);
+            painter->setPen(QPen(Qt::white, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawRoundedRect(QRectF(-6.0, -2.4, 7.0, 4.8), 2.4, 2.4);
+            painter->drawRoundedRect(QRectF(-1.0, -2.4, 7.0, 4.8), 2.4, 2.4);
+            painter->restore();
         }
         painter->restore();
     }

@@ -51,6 +51,7 @@ Check every statement against the code before you write it. Never document a fea
 | Login and accounts (3) | `ui/LoginDialog.cpp`, `net/AuthClient.cpp`, `backend/auth.py`, `backend/manage_users.py` |
 | Shapes, containers, connectors, text (5, 6) | `canvas/VisioScene.cpp`, `canvas/VisioNodeItem.cpp`, `canvas/VisioEdgeItem.cpp`, `ui/InlineTextEditor.cpp`, `ui/ConnectDialog.cpp`, `ui/FormatDialogs.cpp`, `ui/ShapeDataDialog.cpp`, `ui/PropertyTable.cpp` |
 | Arrange, guides, routing, layout, line jumps (6, 7) | `core/Arrange.cpp`, `core/GuideSnap.cpp`, `core/OrthoRouter.cpp`, `core/Layout.cpp`, `core/LineJumps.cpp` |
+| Links on shapes (5.4), view history across pages (6.9) | `canvas/VisioScene.cpp` (link badge: `linkBadgeRect`, `linkTip`, `drawForeground`), `ui/CanvasView.cpp` (badge click, tooltip, `ViewState::page`), `ui/MainWindow.cpp` (`followLink`, `setLinkTarget`, context menu, Home > Links), `ui/ConnectDialog.cpp` (LinkTarget mode) |
 | Copy/paste, undo (6) | `model/Clipboard.cpp`, `undo/*.cpp` |
 | Find (6.8) | `ui/FindPane.cpp`, `model/ObjectSearch.cpp` |
 | Pages, layers, Data Graphics, Reports (7) | `model/Pages.cpp`, `ui/LayersDialog.cpp`, `model/DataGraphics.cpp`, `ui/DataGraphicsDialog.cpp`, `model/Report.cpp`, `ui/ReportDialog.cpp` |

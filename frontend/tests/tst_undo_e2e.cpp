@@ -1143,6 +1143,136 @@ private slots:
         QCOMPARE(b.submit(new DeletePageCommand(&b.scene, &pb, page.id, "Delete Page")), QString());
     }
 
+    // Links (a property of any shape, two-way pairs): link a router to one on another
+    // page, change the partner, remove the link from the other side - each one undo step
+    // over every shape involved, seen by another user; following a link is in the view
+    // history, not Undo; a deleted partner breaks it, undo heals it.
+    void linksAcrossPages()
+    {
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_K_") + uid().left(6);
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        Client b(QStringLiteral("E2E_KB_") + uid().left(6));
+        PageSet pb;
+        b.scene.setPages(&pb);
+        QObject::connect(&b.sync, &SyncClient::pagesReceived, &pb, &PageSet::setFromJson);
+        b.sync.requestPages();
+        QTRY_VERIFY_WITH_TIMEOUT(pb.loaded(), 5000);
+        Page page;
+        page.id = uid();
+        page.name = QStringLiteral("Links ") + page.id.left(4);
+        page.sortOrder = pb.nextSortOrder();
+        QCOMPARE(b.submit(new PageCommand(&b.scene, &pb, {{page.id, {}, page.toJson()}}, "New Page")), QString());
+        const QString here = uid(), there = uid(), spare = uid();
+        const int X = 60000 + QRandomGenerator::global()->bounded(1000) * 20;
+        ObjectRecord far = nodeRec(there, X, 0);
+        far.properties.insert("page", page.id);
+        far.properties.insert("label", "Far-RTR");
+        ObjectRecord near = nodeRec(here, X, 0);
+        near.properties.insert("label", "Near-RTR");
+        ObjectRecord other = nodeRec(spare, X + 400, 0);
+        other.properties.insert("label", "Spare-RTR");
+        QCOMPARE(b.submit(new CreateObjectsCommand(&b.scene, {near, far, other}, "Add")), QString());
+
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.connectTo(server, user, login.token);
+        VisioScene* scene = w.scene();
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(there) && scene->node(here) && scene->node(spare), 10000);
+        auto* pages = w.findChild<PageSet*>();
+        QTRY_VERIFY_WITH_TIMEOUT(pages->page(page.id) != nullptr, 5000);
+        auto* coord = w.findChild<UndoCoordinator*>();
+        auto* stack = w.findChild<QUndoStack*>();
+        auto* view = w.findChild<CanvasView*>();
+        w.selectObjects({here}, true); // the near router's page
+        const QString home = scene->currentPage();
+        QVERIFY(home != page.id);
+        auto settle = [&](int index) {
+            QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->index() == index, 10000);
+            QTest::qWait(100);
+        };
+        auto bLink = [&](const QString& id) { return b.props(id).value("link_target").toString(); };
+        // User B sees the links of the three routers as `n`, `f`, `o` (two-way pairs).
+        auto bSees = [&](const QString& n, const QString& f, const QString& o) {
+            QTRY_VERIFY_WITH_TIMEOUT(bLink(here) == n && bLink(there) == f && bLink(spare) == o, 5000);
+        };
+
+        // ---- Link the near router to the far one: one undo step sets both sides.
+        w.setLinkTarget(here, there);
+        settle(1);
+        QCOMPARE(stack->text(0), QString("Link Near-RTR and Far-RTR"));
+        bSees(there, here, QString());
+        QCOMPARE(scene->node(there)->linkTarget(), here);
+        QCOMPARE(b.props(here).value("shape").toString(), QString("router")); // still a router
+        QVERIFY(scene->node(here)->hasLink());
+        coord->requestUndo();
+        settle(0);
+        bSees(QString(), QString(), QString());
+        QVERIFY(!scene->node(here)->hasLink() && !scene->node(there)->hasLink());
+        coord->requestRedo();
+        settle(1);
+        bSees(there, here, QString());
+
+        // ---- Follow it: the far page is shown, the target selected; Previous View returns.
+        view->setZoom(1.0);
+        view->centerOn(X + 60, 40);
+        view->markView("here");
+        w.followLink(here);
+        QCOMPARE(scene->currentPage(), page.id);
+        QVERIFY(scene->node(there)->isSelected());
+        QCOMPARE(stack->index(), 1); // following is not an edit
+        view->goBack();
+        QCOMPARE(scene->currentPage(), home);
+        QVERIFY(QLineF(view->viewCenter(), QPointF(X + 60, 40)).length() < 3.0);
+        w.followLink(there); // and back again from the far side
+        QCOMPARE(scene->currentPage(), home);
+        QVERIFY(scene->node(here)->isSelected());
+
+        // ---- Change the partner: the far router is released, the spare one links back
+        // (three shapes locked together, version-checked); Undo / Redo.
+        w.setLinkTarget(here, spare);
+        settle(2);
+        QCOMPARE(stack->text(1), QString("Change Link of Near-RTR to Spare-RTR"));
+        bSees(spare, QString(), here);
+        coord->requestUndo();
+        settle(1);
+        bSees(there, here, QString());
+        coord->requestRedo();
+        settle(2);
+        bSees(spare, QString(), here);
+
+        // ---- Remove the link from the OTHER side: both routers stay, without badges;
+        // Undo brings back both sides.
+        w.setLinkTarget(spare, QString());
+        settle(3);
+        QCOMPARE(stack->text(2), QString("Remove Link between Spare-RTR and Near-RTR"));
+        bSees(QString(), QString(), QString());
+        QVERIFY(!scene->node(here)->hasLink() && !scene->node(spare)->hasLink());
+        QVERIFY(!scene->linkedShapes().contains(here)); // other runs may have left linked shapes
+        coord->requestUndo();
+        settle(2);
+        bSees(spare, QString(), here);
+        QVERIFY(scene->linkedShapes().contains(here) && scene->linkedShapes().contains(spare));
+
+        // ---- Deleting the target breaks the link; undoing the delete heals it.
+        QCOMPARE(b.submit(new DeleteObjectsCommand(&b.scene, {spare}, "Delete")), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(spare) == nullptr, 5000);
+        QVERIFY(scene->linkTip(here).contains("deleted"));
+        w.followLink(here);
+        QCOMPARE(scene->currentPage(), home);
+        QCOMPARE(b.undo(), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(spare) != nullptr, 5000);
+        w.followLink(here);
+        QVERIFY(scene->node(spare)->isSelected());
+
+        // Clean up: the routers on the home page, then the extra page (with Far-RTR).
+        QCOMPARE(b.submit(new DeleteObjectsCommand(&b.scene, {here, spare}, "Delete")), QString());
+        QCOMPARE(b.submit(new DeletePageCommand(&b.scene, &pb, page.id, "Delete Page")), QString());
+    }
+
     // every shape moved without overlaps, and undo puts them all back.
     void reLayoutLargeNetwork()
     {

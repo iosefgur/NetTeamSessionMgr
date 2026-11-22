@@ -62,6 +62,14 @@ public:
     QString shapeName() const;
     bool isCollapsed() const;
 
+    // ---- Link (a property of any shape) ----
+    // properties.link_target = id of another shape / container, on this page or another
+    // ("" or missing = no link). The shape stays an ordinary shape (ports, connectors,
+    // validation, reports); the scene draws a chain badge on it, and clicking the badge
+    // shows the target (VisioScene::linkActivated).
+    QString linkTarget() const;
+    bool hasLink() const { return !linkTarget().isEmpty(); }
+
     // ---- locking ----
     QString lockedBy() const { return m_lockedBy; }
     bool hasLocalLock() const { return m_hasLocalLock; }

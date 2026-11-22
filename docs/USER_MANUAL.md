@@ -218,7 +218,7 @@ To allow only accounts created by an administrator, start the server with `set V
 
 ### The ribbon
 
-**Home:** Clipboard, Editing (Find, Delete, Select All), Font, Shape Styles (Fill, Line, Weight, Dashes), Tools (Pointer, Move, Connector, Connect Shapes), Validate (Problems, Rules, Bulk Edit), Connector (Routing, Begin and End arrows, Properties) and Arrange (Align, Position, Bring to Front, Send to Back, Group, Ungroup).
+**Home:** Clipboard, Editing (Find, Delete, Select All), Font, Shape Styles (Fill, Line, Weight, Dashes), Tools (Pointer, Move, Connector, Connect Shapes), Links (Link / Change Link, Go to Target, Remove Link), Validate (Problems, Rules, Bulk Edit), Connector (Routing, Begin and End arrows, Properties) and Arrange (Align, Position, Bring to Front, Send to Back, Group, Ungroup).
 
 ![Home tab](images/ribbon_home.png)
 
@@ -305,6 +305,34 @@ In the table you can:
 Properties that break a validation rule are marked with the rule's icon; hover over the mark for details. The dialog above shows the invalid `ip_address` of BR-RTR.
 
 - **Connector Data:** right-click a connector and choose **Connector Data...**.
+
+### 5.4 Links to other shapes and pages
+
+Any shape (a router, a switch, a server, a container) can have a **link** to another shape on the same page or on any other page, like a hyperlink in Visio. **Links work both ways:** when you link A to B, B is linked back to A, and both get a badge. A linked shape stays an ordinary shape. It keeps its connection points, connectors, Shape Data and validation, and it gets a small **chain badge** in its bottom-right corner. **Click the badge and the window jumps to the other shape.** If it is on another page, that page opens, and the shape is selected and centred. Its own badge takes you back.
+
+![SW-Access-2 is linked with BR-RTR: its chain badge](images/link_shape.png)
+
+Hover over the badge to see where the link goes: the other shape's name and **on this page** or **on *page name***. If the other shape is deleted, the badge turns red. Undoing the delete brings it back, and the link works again.
+
+**Adding a link:** select one shape and use **Home > Links > Link**, or right-click it and choose **Link to...**. Pick the other shape in the list (every shape on every page, with its page name; type to filter). A shape has one link at a time: if either shape was already linked to something else, that old link is removed on both of its sides.
+
+![Choosing a link's target](images/link_picker.png)
+
+**Using a link:**
+
+| Action | How |
+|---|---|
+| Go to the target | Click the chain badge. Or right-click the shape and choose **Go to "*target*"**, or select it and use **Home > Links > Go to Target**. |
+| Come back | **Previous View** (Alt+Left, or the mouse's back button). **Next View** (Alt+Right) goes to the target again. |
+| Select, move or connect the shape | As usual: clicking the shape outside its badge never follows the link. |
+| Point it at another shape | Right-click > **Change Link...**, or **Home > Links > Change Link**. The old partner loses its link, the new one links back. |
+| Remove the link | Right-click > **Remove Link**, or **Home > Links > Remove Link**, on either of the two shapes. Both lose the link; the shapes stay. |
+
+![The right-click menu of a linked shape](images/context_link.png)
+
+Adding, changing and removing a link are normal drawing changes, shared with everyone and undone with Ctrl+Z (one step, covering both sides). Following a link only changes *your* view, so it is in the view history (Previous / Next View), not in Undo.
+
+When you copy both shapes of a link together, the two copies are linked to each other. When you copy only one of them, the copy has no link: the other shape stays linked with the original.
 
 ---
 
@@ -417,7 +445,7 @@ Select one connector to see its handles:
 | Zoom to Area | Ctrl+Shift+A, then drag a rectangle |
 | Zoom to Selection | Ctrl+Shift+S |
 | Pan | Ctrl + right-drag, the scroll bars, or the **Move** tool (Ctrl+2) |
-| Previous / Next View | Alt+Left / Alt+Right: step back and forward through your zooms and scrolls, like a browser |
+| Previous / Next View | Alt+Left / Alt+Right (or the mouse's back / forward buttons): step back and forward through your zooms, scrolls, page changes and followed links, like a browser. A view on another page shows that page again. |
 
 **View > Visual Aids:**
 
@@ -832,7 +860,7 @@ Do not edit these tables while a server is running on the database: connected cl
 | Ctrl+O / Ctrl+Shift+E | Import / Export |
 | Ctrl + plus / Ctrl + minus | Zoom in / out |
 | Ctrl+Shift+W / Ctrl+Shift+A / Ctrl+Shift+S | Fit to Window / Zoom to Area / Zoom to Selection |
-| Alt+Left / Alt+Right | Previous View / Next View |
+| Alt+Left / Alt+Right | Previous View / Next View (also across pages, e.g. back from a followed link) |
 
 | Mouse | Action |
 |---|---|
@@ -843,7 +871,8 @@ Do not edit these tables while a server is running on the database: connected cl
 | Ctrl+drag a shape | Copy it |
 | Shift + drag a corner handle | Resize keeping the proportions |
 | Double-click | Edit text |
-| Right-click | Context menu: Rename, Connect to..., Shape Data, Font..., Collapse/Expand, clipboard and Delete |
+| Click a chain badge | Go to the shape's link target (Shift+click selects the shape instead) |
+| Right-click | Context menu: Rename, Connect to..., Link to..., Shape Data, Font..., Collapse/Expand, clipboard and Delete. On a linked shape also: Go to, Change Link..., Remove Link |
 
 ---
 

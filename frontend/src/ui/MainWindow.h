@@ -63,6 +63,19 @@ public slots:
     void connectSelectedShapes();                  // exactly two shapes selected
     void connectShapes(const QString& sourceId, const QString& targetId);
 
+    // ---- Links: any shape can point at another shape (properties.link_target) ----
+    // Follow: switch to the target's page, select it and bring it into view; recorded
+    // in the view history, so Previous View (Alt+Left) returns to the linked shape.
+    void followLink(const QString& shapeId);
+    void changeLinkTarget(const QString& shapeId); // pick the target (Link to... / Change Link...)
+    // Set ("" = remove) the link of a shape. Links are two-way pairs: the target links
+    // back, and a pair either shape leaves is undone on both sides. One undo step over
+    // every shape involved, locked together + version-checked.
+    void setLinkTarget(const QString& shapeId, const QString& targetId);
+    // shape id -> new link_target for setLinkTarget (only what actually changes).
+    QHash<QString, QString> linkPairChanges(const QString& shapeId, const QString& targetId) const;
+    VisioNodeItem* selectedShape() const; // exactly one shape selected (no connectors)
+
     // Network validation (Problems pane, team-wide rules).
     void runValidation();
     void showRulesDialog();
@@ -213,6 +226,9 @@ private:
     QAction* m_pointerAction = nullptr;
     QAction* m_connectorAction = nullptr;
     QAction* m_connectShapesAction = nullptr; // enabled with exactly two shapes selected
+    QAction* m_setLinkAction = nullptr;       // Link / Change Link: one shape selected
+    QAction* m_goToLinkAction = nullptr;      // ... and it has a link
+    QAction* m_removeLinkAction = nullptr;
     class RuleSet* m_rules = nullptr;          // child
     class PageSet* m_pages = nullptr;          // child
     class QTabBar* m_pageTabs = nullptr;
@@ -224,6 +240,7 @@ private:
     class LegendWidget* m_legend = nullptr;   // Data Graphics legend (child of the view)
     QPointer<class InlineTextEditor> m_inlineEditor;
     QPointer<class HelpWindow> m_help;
+    bool m_quietPageSwitch = false; // followLink: no per-page view record
     std::unique_ptr<class EditLock> m_inlineLock; // held while the text is edited
     QString m_inlineId;              // Re-Layout gaps: 0.6 compact, 1 normal, 1.6 wide
     void rebuildPageTabs();

@@ -13,6 +13,8 @@ namespace visio {
 inline const QString kTypeNode = QStringLiteral("NODE");
 inline const QString kTypeContainer = QStringLiteral("CONTAINER");
 inline const QString kTypeEdge = QStringLiteral("EDGE");
+// Link of any shape / container: id of the shape it points at, on any page ("" = none).
+inline const QString kLinkTargetKey = QStringLiteral("link_target");
 
 struct EdgeEndpoints {
     QString sourceNodeId;

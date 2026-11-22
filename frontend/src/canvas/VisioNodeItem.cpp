@@ -190,6 +190,8 @@ QString VisioNodeItem::shapeName() const
     return isContainer() ? QStringLiteral("container") : QStringLiteral("router");
 }
 
+QString VisioNodeItem::linkTarget() const { return m_props.value(kLinkTargetKey).toString(); }
+
 bool VisioNodeItem::isCollapsed() const
 {
     return isContainer() && m_props.value(QStringLiteral("collapsed")).toBool(false);

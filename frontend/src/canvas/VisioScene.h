@@ -167,6 +167,19 @@ public:
 
     void showStatus(const QString& message, int timeoutMs = 4000) { emit statusMessage(message, timeoutMs); }
 
+    // ---- Links (properties.link_target on any shape) ----
+    // A click on a shape's link badge: emits linkActivated(id) from the event loop (the
+    // window then switches pages, which must not happen inside a mouse handler).
+    void requestLinkActivation(const QString& shapeId);
+    QStringList linksTo(const QString& targetId) const; // shapes whose link points at targetId
+    QStringList linkedShapes() const { return QStringList(m_linkers.cbegin(), m_linkers.cend()); }
+    void refreshLinks(const QString& changedId = QString()); // after a change ("" = everything)
+    // The link badge: a chain in the bottom-right corner of the shape, constant size on
+    // screen (drawn in drawForeground, not in exports).
+    bool linkBadgeRect(const QString& id, QRectF* rect) const;
+    QString linkBadgeAt(const QPointF& scenePos) const; // shape whose badge covers scenePos ("" = none)
+    QString linkTip(const QString& id) const;          // rich text: where the link goes ("" = no link)
+
     // ---- View options (ribbon "View" tab) ----
     bool showGrid() const { return m_showGrid; }
     bool snapToGrid() const { return m_snapToGrid; }
@@ -245,6 +258,7 @@ signals:
                              const QString& targetPort);
     void graphReset();
     void currentPageChanged(const QString& pageId);
+    void linkActivated(const QString& shapeId); // a shape's link badge was clicked
     void dataGraphicsChanged(); // the shown graphics / legend changed
     // Properties of `id` changed (local apply or remote update) -> refresh panels.
     void objectChanged(const QString& id);
@@ -285,6 +299,8 @@ private:
     bool m_smartGuides = true;
     bool m_connectorTool = false;
     QHash<QString, VisioNodeItem*> m_nodes;
+    QSet<QString> m_linkers; // shapes with a link_target (refreshLinks)
+    void rebuildLinkIndex();
     QHash<QString, VisioEdgeItem*> m_edges;
     QHash<QString, QList<VisioEdgeItem*>> m_edgesByNode; // node id -> attached edges
 

@@ -182,8 +182,13 @@ MainWindow::MainWindow(QWidget* parent)
         if (!m_shownPage.isEmpty() && m_view)
             m_pageViews.insert(m_shownPage, {m_view->zoom(), m_view->viewCenter()});
         m_shownPage = page;
+        if (m_view)
+            m_view->setPage(page);
         if (m_fitOnLoad || !m_view)
             return; // the first snapshot is fitted when it arrives
+        // Previous / Next View or a Link shape sets the view itself (one history entry).
+        if (m_view->isNavigatingHistory() || m_quietPageSwitch)
+            return;
         const QString name = m_pages->nameOf(page);
         if (m_pageViews.contains(page))
             m_view->restoreView({m_pageViews.value(page).first, m_pageViews.value(page).second, name}, name);
@@ -191,6 +196,10 @@ MainWindow::MainWindow(QWidget* parent)
             m_view->zoomToFit();
             m_view->markView(name);
         }
+    });
+    connect(m_view, &CanvasView::pageRequested, this, [this](const QString& page) {
+        if (m_pages->page(page)) // a deleted page stays where we are
+            m_scene->setCurrentPage(page);
     });
     connect(addPage, &QToolButton::clicked, this, &MainWindow::newPage);
     connect(m_pageTabs, &QTabBar::currentChanged, this, [this](int index) {
@@ -345,6 +354,7 @@ MainWindow::MainWindow(QWidget* parent)
                 m_coordinator->submit(std::make_unique<PropertyCommand>(m_scene, id, before, after, tr("Resize"), version));
             });
     connect(m_scene, &VisioScene::copyDragRequested, this, &MainWindow::copyObjects);
+    connect(m_scene, &VisioScene::linkActivated, this, &MainWindow::followLink);
     connect(m_scene, &VisioScene::reattachRequested, this, &MainWindow::reattachConnector);
     connect(m_scene, &VisioScene::waypointsRequested, this, [this](const QString& id, const QJsonArray& waypoints) {
         VisioEdgeItem* e = m_scene->edge(id);
@@ -745,6 +755,29 @@ void MainWindow::buildActions()
     toolsGroup->addLargeAction(m_moveAction);
     toolsGroup->addLargeAction(m_connectorAction);
     toolsGroup->addLargeAction(m_connectShapesAction);
+
+    m_setLinkAction = makeAction(QStringLiteral("link"), tr("Link"),
+                                 tr("Link: let the selected shape point at another shape, on this or another page "
+                                    "(click its chain badge to go there)"));
+    connect(m_setLinkAction, &QAction::triggered, this, [this] {
+        if (VisioNodeItem* n = selectedShape())
+            changeLinkTarget(n->id());
+    });
+    m_goToLinkAction = makeAction(QStringLiteral("link_go"), tr("Go to Target"),
+                                  tr("Show the selected shape's link target (Previous View returns)"));
+    connect(m_goToLinkAction, &QAction::triggered, this, [this] {
+        if (VisioNodeItem* n = selectedShape(); n && n->hasLink())
+            followLink(n->id());
+    });
+    m_removeLinkAction = makeAction(QStringLiteral("delete"), tr("Remove Link"),
+                                    tr("Remove the selected shape's link (the shape stays)"));
+    connect(m_removeLinkAction, &QAction::triggered, this, [this] {
+        if (VisioNodeItem* n = selectedShape(); n && n->hasLink())
+            setLinkTarget(n->id(), QString());
+    });
+    RibbonGroup* linksGroup = m_ribbon->addGroup(home, tr("Links"));
+    linksGroup->addLargeAction(m_setLinkAction);
+    linksGroup->addSmallActions({m_goToLinkAction, m_removeLinkAction});
 
     QAction* problemsAct = makeAction(QStringLiteral("problems"), tr("Problems"),
                                       tr("Problems (F8): check the network against the team's rules"));
@@ -1451,6 +1484,13 @@ void MainWindow::updateActions()
         a->setEnabled(targets >= 3);
     if (m_connectShapesAction)
         m_connectShapesAction->setEnabled(nodes.size() == 2 && m_sync->isConnected());
+    if (m_goToLinkAction) {
+        const VisioNodeItem* one = selectedShape();
+        m_setLinkAction->setEnabled(one != nullptr);
+        m_setLinkAction->setText(one && one->hasLink() ? tr("Change Link") : tr("Link"));
+        m_goToLinkAction->setEnabled(one && one->hasLink());
+        m_removeLinkAction->setEnabled(one && one->hasLink());
+    }
     if (m_pasteAction) {
         const QMimeData* mime = QApplication::clipboard()->mimeData();
         m_pasteAction->setEnabled(mime && mime->hasFormat(kClipMime));
@@ -1930,6 +1970,134 @@ void MainWindow::connectToDialog(const QString& sourceId)
     connectShapes(sourceId, dlg.targetId());
 }
 
+// ---------------------------------------------------------------------------
+// Links (properties.link_target on any shape)
+// ---------------------------------------------------------------------------
+
+VisioNodeItem* MainWindow::selectedShape() const
+{
+    const QList<VisioNodeItem*> nodes = m_scene->selectedNodes();
+    return nodes.size() == 1 && m_scene->selectedEdges().isEmpty() ? nodes.first() : nullptr;
+}
+
+void MainWindow::followLink(const QString& shapeId)
+{
+    const VisioNodeItem* link = m_scene->node(shapeId);
+    if (!link || !link->hasLink())
+        return;
+    VisioNodeItem* target = m_scene->node(link->linkTarget());
+    if (!target) {
+        showStatus(tr("The link's target was deleted: right-click \"%1\" > Change Link... or Remove Link")
+                       .arg(link->label()),
+                   6000);
+        return;
+    }
+    const QString targetId = target->id();
+    m_view->commitPendingView(); // so Previous View returns exactly to the Link
+    const QString page = m_scene->pageOfObject(targetId);
+    if (!page.isEmpty() && page != m_scene->currentPage() && m_pages->page(page)) {
+        m_quietPageSwitch = true; // one history entry: the target, not "page shown" first
+        m_scene->setCurrentPage(page);
+        m_quietPageSwitch = false;
+    }
+    target = m_scene->node(targetId);
+    if (!target)
+        return;
+    if (m_moveAction->isChecked())
+        setTool(Tool::Pointer);
+    m_scene->clearSelection();
+    target->setSelected(true);
+    const QString label = tr("Link to %1").arg(target->label());
+    const QRectF r = target->bodySceneRect();
+    const QRectF visible = m_view->mapToScene(m_view->viewport()->rect()).boundingRect();
+    if (r.width() + 80.0 / m_view->zoom() > visible.width() || r.height() + 80.0 / m_view->zoom() > visible.height()) {
+        m_view->zoomToRect(r, 40.0, label); // bigger than the window (e.g. a container)
+    } else {
+        m_view->centerOn(r.center());
+        m_view->markView(label);
+    }
+    if (!target->isVisible())
+        showStatus(tr("\"%1\" is hidden (collapsed container or hidden layer)").arg(target->label()), 6000);
+    else
+        showStatus(tr("Showing \"%1\" on %2. Previous View (Alt+Left) goes back.")
+                       .arg(target->label(), m_pages->nameOf(m_scene->currentPage())),
+                   6000);
+}
+
+void MainWindow::changeLinkTarget(const QString& shapeId)
+{
+    const VisioNodeItem* shape = m_scene->node(shapeId);
+    if (!shape)
+        return;
+    ConnectDialog dlg(m_scene, shapeId, this, ConnectDialog::Purpose::LinkTarget, shape->linkTarget());
+    if (dlg.exec() != QDialog::Accepted || dlg.targetId().isEmpty())
+        return;
+    setLinkTarget(shapeId, dlg.targetId());
+}
+
+QHash<QString, QString> MainWindow::linkPairChanges(const QString& shapeId, const QString& targetId) const
+{
+    // Links are pairs: A -> B always comes with B -> A. Linking A to B (or "" = unlinking
+    // A) also sets B's side, and clears the far side of any pair A or B leaves.
+    QHash<QString, QString> want; // shape id -> its new link_target
+    want.insert(shapeId, targetId);
+    if (!targetId.isEmpty())
+        want.insert(targetId, shapeId);
+    auto releasePartner = [&](const QString& id) { // id's old partner: unlinked if it points back
+        const VisioNodeItem* n = m_scene->node(id);
+        const QString partner = n ? n->linkTarget() : QString();
+        if (partner.isEmpty() || want.contains(partner))
+            return;
+        if (const VisioNodeItem* p = m_scene->node(partner); p && p->linkTarget() == id)
+            want.insert(partner, QString());
+    };
+    releasePartner(shapeId);
+    if (!targetId.isEmpty())
+        releasePartner(targetId);
+    for (auto it = want.begin(); it != want.end();) { // drop what is already so
+        const VisioNodeItem* n = m_scene->node(it.key());
+        if (!n || n->linkTarget() == it.value())
+            it = want.erase(it);
+        else
+            ++it;
+    }
+    return want;
+}
+
+void MainWindow::setLinkTarget(const QString& shapeId, const QString& targetId)
+{
+    const VisioNodeItem* shape = m_scene->node(shapeId);
+    if (!shape || targetId == shapeId)
+        return;
+    const VisioNodeItem* target = targetId.isEmpty() ? nullptr : m_scene->node(targetId);
+    if (!targetId.isEmpty() && !target)
+        return;
+    const QHash<QString, QString> want = linkPairChanges(shapeId, targetId);
+    if (want.isEmpty())
+        return;
+    auto nameOf = [this](const QString& id) {
+        const VisioNodeItem* n = m_scene->node(id);
+        return n && !n->label().isEmpty() ? n->label() : tr("Shape");
+    };
+    const QString name = nameOf(shapeId);
+    const QString text = targetId.isEmpty()
+                             ? (shape->hasLink() && m_scene->node(shape->linkTarget())
+                                    ? tr("Remove Link between %1 and %2").arg(name, nameOf(shape->linkTarget()))
+                                    : tr("Remove Link from %1").arg(name))
+                         : shape->hasLink() && shape->linkTarget() != targetId
+                             ? tr("Change Link of %1 to %2").arg(name, target->label())
+                             : tr("Link %1 and %2").arg(name, target->label());
+    // One undo step over every shape involved, locked together (sorted) and version
+    // checked. "" = no link (set to "" rather than removed: the server keeps null values).
+    QVector<MultiPropertyCommand::Change> changes;
+    QStringList ids = want.keys();
+    ids.sort();
+    for (const QString& id : std::as_const(ids))
+        changes.append({id, QJsonObject{{kLinkTargetKey, m_scene->node(id)->linkTarget()}},
+                        QJsonObject{{kLinkTargetKey, want.value(id)}}});
+    m_coordinator->submit(std::make_unique<MultiPropertyCommand>(m_scene, changes, text));
+}
+
 void MainWindow::connectSelectedShapes()
 {
     QList<VisioNodeItem*> nodes = m_scene->selectedNodes();
@@ -2034,6 +2202,9 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
     QAction* connPropsAct = nullptr;
     QAction* connDataAct = nullptr;
     QAction* connTextAct = nullptr;
+    QAction* followAct = nullptr;
+    QAction* changeTargetAct = nullptr;
+    QAction* removeLinkAct = nullptr;
     QHash<QAction*, QString> dataValueActs; // action -> property key
 
     // Like Visio, right-clicking an unselected object makes it the selection,
@@ -2049,8 +2220,22 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
     }
 
     if (VisioNodeItem* n = m_scene->node(objectId)) {
+        if (n->hasLink()) { // a linked shape: following it comes first, like Visio's hyperlinks
+            const VisioNodeItem* target = m_scene->node(n->linkTarget());
+            followAct = menu.addAction(visioIcon(QStringLiteral("link_go")),
+                                       target ? tr("Go to \"%1\"").arg(target->label()) : tr("Go to Target (deleted)"));
+            followAct->setEnabled(target != nullptr);
+            QFont bold = followAct->font();
+            bold.setBold(true);
+            followAct->setFont(bold);
+            changeTargetAct = menu.addAction(visioIcon(QStringLiteral("link")), tr("Change Link..."));
+            removeLinkAct = menu.addAction(tr("Remove Link"));
+            menu.addSeparator();
+        }
         renameAct = menu.addAction(tr("Rename..."));
         connectToAct = menu.addAction(visioIcon(QStringLiteral("connect")), tr("Connect to..."));
+        if (!n->hasLink())
+            changeTargetAct = menu.addAction(visioIcon(QStringLiteral("link")), tr("Link to..."));
         if (n->isContainer())
             collapseAct = menu.addAction(n->isCollapsed() ? tr("Expand") : tr("Collapse"));
 
@@ -2143,7 +2328,13 @@ void MainWindow::onContextMenu(const QString& objectId, const QPoint& globalPos)
     QAction* chosen = menu.exec(globalPos); // nested loop: re-resolve ids afterwards
     if (!chosen || !m_scene->containsObject(objectId))
         return;
-    if (chosen == renameAct) {
+    if (chosen && chosen == followAct) {
+        followLink(objectId);
+    } else if (chosen && chosen == changeTargetAct) {
+        changeLinkTarget(objectId);
+    } else if (chosen && chosen == removeLinkAct) {
+        setLinkTarget(objectId, QString());
+    } else if (chosen == renameAct) {
         renameObject(objectId);
     } else if (chosen && chosen == connectToAct) {
         connectToDialog(objectId);

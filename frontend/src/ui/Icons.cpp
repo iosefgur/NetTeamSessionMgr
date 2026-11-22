@@ -376,6 +376,21 @@ void paintIcon(QPainter& p, const QString& n)
         p.setPen(QPen(QColor(0x16, 0xA3, 0x4A), 2.2, Qt::SolidLine, Qt::RoundCap));
         p.drawLine(QPointF(18, 3), QPointF(18, 11));
         p.drawLine(QPointF(14, 7), QPointF(22, 7));
+    } else if (n == QLatin1String("link") || n == QLatin1String("link_go")) {
+        // Two chain links (link_go: with an arrow - follow the link).
+        p.setPen(QPen(kBlue, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.save();
+        p.translate(12, 12);
+        p.rotate(-45);
+        p.drawRoundedRect(QRectF(-10, -3.5, 11, 7), 3.5, 3.5);
+        p.setPen(QPen(kInk, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawRoundedRect(QRectF(-1, -3.5, 11, 7), 3.5, 3.5);
+        p.restore();
+        if (n == QLatin1String("link_go")) {
+            p.setPen(QPen(QColor(0x0D, 0x94, 0x88), 2.0, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(14, 20), QPointF(21, 20));
+            arrowHead(p, QPointF(23, 20), QPointF(1, 0), 3.5);
+        }
     } else if (n == QLatin1String("help")) {
         p.setPen(Qt::NoPen);
         p.setBrush(kBlue);

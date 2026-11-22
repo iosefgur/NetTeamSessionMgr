@@ -163,6 +163,13 @@ Team-wide rules for the Problems pane. The server only stores/broadcasts them; e
 ### Connector Data
 - Connectors carry Shape-Data-like values in `properties.data`: defaults `source_interface`, `target_interface`, `speed`, `vlan` (new connectors are created with them; no message shape changed).
 
+## Links (v1.12, client only; no message shape changed)
+- Any `NODE` or `CONTAINER` may carry `properties.link_target = "<uuid of another node / container, on any page>"`; `""` (or no key) = no link. The shape keeps its kind, ports, connectors, validation and reports.
+- Links are two-way pairs: A -> B always comes with B -> A. Linking, re-linking and removing are one client step over every shape involved (A, B, and the far side of any pair A or B leaves, which is set to `""`): one `LOCK` of all ids (sorted, CLAUDE.md rule 1), one `UPDATE {link_target}` each with `expected_version`, one `UNLOCK` (like `MultiPropertyCommand`). Removing sends `""`, not `null`. Undo/redo needs nothing new on the server.
+- The target is NOT a foreign key: deleting the target leaves the link in place (the client shows a red badge); undoing the delete restores the same id and heals it. The server never needs to lock the target when a link changes.
+- Paste remaps `link_target` when the target is in the same clip.
+- Following a link is local (view history entry with its page id); nothing is sent.
+
 ## Groups & Clipboard (v1.7, client only; no message shape changed)
 - **Groups**: `properties.groups` = `["<outermost group uuid>", ..., "<innermost>"]` on shapes and connectors. Group = one `UPDATE` per member prepending a new uuid (one multi-object undo step, members locked together, sorted); Ungroup removes the first entry (`[]` when none left). Selecting a member selects its outermost group; dragging moves all members.
 - **Multi-shape drag**: one `LOCK` for the leader + every other selected shape / group member (sorted, CLAUDE.md rule 1); live `UPDATE`s every 50 ms for the leader and up to 20 followers (more: final positions only); final `UPDATE` per moved shape, then one `UNLOCK`. Undo/redo of the move: one command over all shapes (`expected_version` per shape).

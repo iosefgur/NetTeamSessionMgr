@@ -43,20 +43,28 @@ public:
     // Zoom commands record their result at once (markView); wheel zoom, panning and
     // scrolling are recorded when the view has been still for kSettleMs (one entry
     // per gesture). Local to this window; not part of the drawing's Undo / Redo.
+    // Each entry remembers its page: going back to a view on another page shows that
+    // page again (pageRequested), e.g. after following a shape's link.
     struct ViewState {
         qreal zoom = 1.0;
         QPointF center; // scene point in the middle of the window
         QString label;  // what produced it ("Fit to Window", "Pan", ...)
+        QString page;   // page id ("" = no pages)
     };
     static constexpr int kMaxViews = 50;
     static constexpr int kSettleMs = 600;
     void markView(const QString& label); // after a zoom command: record the current view
+    void commitPendingView(); // a pan / wheel zoom still settling: record it now (before navigating)
     void restoreView(const ViewState& state, const QString& label); // e.g. a page's last view
     // A widget (child of this view) kept over the drawing's bottom-left corner (legend).
     void setOverlay(QWidget* overlay);
     void placeOverlay();
     QPointF viewCenter() const; // scene point in the middle of the window
     void clearViewHistory();             // new session
+    // The page now shown (set by the window before it records that page's view).
+    void setPage(const QString& pageId) { m_page = pageId; }
+    QString page() const { return m_page; }
+    bool isNavigatingHistory() const { return m_historyPageSwitch; }
     bool canGoBack() const;
     bool canGoForward() const;
     QString backText() const;    // "Fit to Window (12%)" - the view Previous View returns to
@@ -72,6 +80,8 @@ signals:
     void zoomAreaModeChanged(bool on);
     void textTyped(const QString& text); // a printable key on the canvas (start editing the selection)
     void viewHistoryChanged();
+    // Previous / Next View needs another page: show it now (synchronously), then call setPage.
+    void pageRequested(const QString& pageId);
 
 protected:
     void dragEnterEvent(QDragEnterEvent* event) override;
@@ -118,6 +128,10 @@ private:
     QTimer* m_settleTimer = nullptr;
     QPointer<QWidget> m_overlay;
     bool m_navigating = false; // own view changes (Back / Forward, resize): not a gesture
+    bool m_historyPageSwitch = false; // pageRequested in progress: the window must not record views
+    bool m_linkPress = false;   // a left press on a link badge: swallow the rest of that click
+    bool m_badgeCursor = false; // the pointing hand over a link badge is ours
+    QString m_page;
 };
 
 } // namespace visio

@@ -59,11 +59,13 @@ CanvasView::CanvasView(QGraphicsScene* scene, QWidget* parent)
 
 CanvasView::ViewState CanvasView::currentView(const QString& label) const
 {
-    return ViewState{zoom(), mapToScene(viewport()->rect().center()), label};
+    return ViewState{zoom(), mapToScene(viewport()->rect().center()), label, m_page};
 }
 
 bool CanvasView::sameView(const ViewState& a, const ViewState& b)
 {
+    if (a.page != b.page)
+        return false;
     if (std::abs(a.zoom - b.zoom) > 1e-6 * std::max(a.zoom, b.zoom))
         return false;
     return QLineF(a.center, b.center).length() * a.zoom <= 2.0; // within 2 screen pixels
@@ -171,6 +173,11 @@ void CanvasView::showView(int index)
         return;
     const ViewState s = m_history[index];
     m_navigating = true;
+    if (!s.page.isEmpty() && s.page != m_page) {
+        m_historyPageSwitch = true;
+        emit pageRequested(s.page); // the window switches pages and calls setPage
+        m_historyPageSwitch = false;
+    }
     setZoom(s.zoom);
     updatePanRange();
     centerOn(s.center);
@@ -189,6 +196,12 @@ void CanvasView::goBack()
 }
 
 void CanvasView::goForward() { showView(m_histIndex + 1); }
+
+void CanvasView::commitPendingView()
+{
+    if (m_settleTimer->isActive())
+        settleGesture();
+}
 
 void CanvasView::updatePanRange()
 {
@@ -340,11 +353,18 @@ bool CanvasView::viewportEvent(QEvent* event)
         auto* vs = qobject_cast<VisioScene*>(scene());
         QString tip;
         if (vs) {
-            QString id = vs->problemBadgeAt(mapToScene(help->pos()));
-            if (id.isEmpty())
-                id = objectIdAt(help->pos());
-            if (!id.isEmpty())
-                tip = vs->problemTip(id);
+            const QPointF at = mapToScene(help->pos());
+            if (const QString linked = vs->linkBadgeAt(at); !linked.isEmpty()) {
+                tip = vs->linkTip(linked); // the link badge: where it goes
+            } else {
+                QString id = vs->problemBadgeAt(at);
+                if (id.isEmpty())
+                    id = objectIdAt(help->pos());
+                if (!id.isEmpty())
+                    tip = vs->problemTip(id);
+                if (!id.isEmpty() && tip.isEmpty())
+                    tip = vs->linkTip(id); // a linked shape without problems
+            }
         }
         if (!tip.isEmpty()) {
             QToolTip::showText(help->globalPos(), tip, viewport());
@@ -391,6 +411,17 @@ void CanvasView::mousePressEvent(QMouseEvent* event)
         event->accept(); // items never see clicks in this mode
         return;
     }
+    if (event->button() == Qt::LeftButton && !(event->modifiers() & (Qt::ShiftModifier | Qt::ControlModifier))) {
+        // A shape's link badge: follow the link; the shape itself never sees the press.
+        if (auto* vs = qobject_cast<VisioScene*>(scene())) {
+            if (const QString id = vs->linkBadgeAt(mapToScene(event->position().toPoint())); !id.isEmpty()) {
+                m_linkPress = true;
+                vs->requestLinkActivation(id);
+                event->accept();
+                return;
+            }
+        }
+    }
     if (event->button() == Qt::RightButton && (event->modifiers() & Qt::ControlModifier)) {
         m_panning = true;
         m_panMoved = false;
@@ -422,7 +453,25 @@ void CanvasView::mouseMoveEvent(QMouseEvent* event)
         event->accept();
         return;
     }
+    if (m_linkPress) {
+        event->accept();
+        return;
+    }
     QGraphicsView::mouseMoveEvent(event);
+    // A hand over a link badge (set after the base class, which applies item cursors).
+    if (event->buttons() == Qt::NoButton) {
+        auto* vs = qobject_cast<VisioScene*>(scene());
+        const bool over = vs && !vs->linkBadgeAt(mapToScene(event->position().toPoint())).isEmpty();
+        if (over) {
+            viewport()->setCursor(Qt::PointingHandCursor);
+            m_badgeCursor = true;
+        } else if (m_badgeCursor) {
+            m_badgeCursor = false;
+            viewport()->unsetCursor();
+            if (dragMode() == QGraphicsView::ScrollHandDrag) // Move tool keeps its hand cursor
+                viewport()->setCursor(Qt::OpenHandCursor);
+        }
+    }
 }
 
 void CanvasView::mouseReleaseEvent(QMouseEvent* event)
@@ -451,6 +500,11 @@ void CanvasView::mouseReleaseEvent(QMouseEvent* event)
         event->accept();
         return;
     }
+    if (m_linkPress && event->button() == Qt::LeftButton) {
+        m_linkPress = false;
+        event->accept();
+        return;
+    }
     QGraphicsView::mouseReleaseEvent(event);
 }
 
@@ -476,6 +530,12 @@ void CanvasView::contextMenuEvent(QContextMenuEvent* event)
 
 void CanvasView::mouseDoubleClickEvent(QMouseEvent* event)
 {
+    if (auto* vs = qobject_cast<VisioScene*>(scene());
+        vs && event->button() == Qt::LeftButton && !vs->linkBadgeAt(mapToScene(event->position().toPoint())).isEmpty()) {
+        m_linkPress = true; // a quick second click on a badge: not "edit the text"
+        event->accept();
+        return;
+    }
     const QString id = objectIdAt(event->position().toPoint());
     if (!id.isEmpty() && event->button() == Qt::LeftButton) {
         event->accept();

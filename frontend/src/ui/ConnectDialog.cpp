@@ -3,6 +3,7 @@
 #include "canvas/VisioNodeItem.h"
 #include "canvas/VisioScene.h"
 #include "model/ObjectSearch.h"
+#include "model/Pages.h"
 #include "ui/Icons.h"
 
 #include <QCollator>
@@ -34,16 +35,23 @@ QString details(const VisioNodeItem* n)
 }
 } // namespace
 
-ConnectDialog::ConnectDialog(VisioScene* scene, const QString& sourceId, QWidget* parent)
+ConnectDialog::ConnectDialog(VisioScene* scene, const QString& sourceId, QWidget* parent, Purpose purpose,
+                             const QString& current)
     : QDialog(parent)
     , m_scene(scene)
     , m_source(sourceId)
+    , m_purpose(purpose)
+    , m_current(current)
     , m_filter(new QLineEdit(this))
     , m_list(new QListWidget(this))
     , m_count(new QLabel(this))
 {
     const VisioNodeItem* source = scene->node(sourceId);
-    setWindowTitle(tr("Connect \"%1\" to...").arg(source ? source->label() : QString()));
+    const bool link = purpose == Purpose::LinkTarget;
+    if (link)
+        setWindowTitle(tr("Link \"%1\" to...").arg(source ? source->label() : QString()));
+    else
+        setWindowTitle(tr("Connect \"%1\" to...").arg(source ? source->label() : QString()));
     resize(460, 520);
     m_filter->setPlaceholderText(tr("Type a name or a property value (vendor, IP, ...)"));
     m_filter->setClearButtonEnabled(true);
@@ -51,7 +59,7 @@ ConnectDialog::ConnectDialog(VisioScene* scene, const QString& sourceId, QWidget
     m_filter->installEventFilter(this);
     m_list->setUniformItemSizes(true);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
-    buttons->button(QDialogButtonBox::Ok)->setText(tr("Connect"));
+    buttons->button(QDialogButtonBox::Ok)->setText(link ? tr("Link") : tr("Connect"));
     connect(buttons, &QDialogButtonBox::accepted, this, &ConnectDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(m_filter, &QLineEdit::textChanged, this, &ConnectDialog::refill);
@@ -73,8 +81,11 @@ void ConnectDialog::refill()
     const QString q = m_filter->text().trimmed();
     SearchOptions opt;
     QVector<const VisioNodeItem*> matches;
+    const bool link = m_purpose == Purpose::LinkTarget;
     for (const VisioNodeItem* n : m_scene->allNodes()) {
-        if (n->id() == m_source || !n->isVisible()) // the page being shown (no cross-page links)
+        if (n->id() == m_source)
+            continue;
+        if (!link && !n->isVisible()) // connectors: the page being shown (no cross-page connectors)
             continue;
         if (q.isEmpty() || !searchObject(n->label(), n->properties(), q, opt).isEmpty())
             matches.append(n);
@@ -89,12 +100,17 @@ void ConnectDialog::refill()
     m_list->clear();
     for (int i = 0; i < matches.size() && i < kListLimit; ++i) {
         const VisioNodeItem* n = matches[i];
-        auto* item = new QListWidgetItem(QStringLiteral("%1    —  %2").arg(n->label(), details(n)), m_list);
+        QString text = details(n);
+        if (link && m_scene->pages()) // where the target is
+            text += QStringLiteral(" · ") + m_scene->pages()->nameOf(m_scene->pageOfObject(n->id()));
+        auto* item = new QListWidgetItem(QStringLiteral("%1    —  %2").arg(n->label(), text), m_list);
         item->setData(Qt::UserRole, n->id());
-        item->setIcon(visioIcon(QStringLiteral("item_add")));
+        item->setIcon(visioIcon(link ? QStringLiteral("link") : QStringLiteral("item_add")));
+        if (!m_current.isEmpty() && n->id() == m_current)
+            m_list->setCurrentItem(item);
     }
     m_list->setUpdatesEnabled(true);
-    if (m_list->count() > 0)
+    if (m_list->count() > 0 && !m_list->currentItem())
         m_list->setCurrentRow(0);
     m_count->setText(matches.size() > kListLimit
                          ? tr("%1 shapes match - first %2 listed; type more to narrow down").arg(matches.size()).arg(kListLimit)

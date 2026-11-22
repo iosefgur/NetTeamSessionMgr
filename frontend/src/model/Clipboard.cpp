@@ -152,6 +152,10 @@ QVector<ObjectRecord> instantiate(const QJsonObject& clip, const QPointF& offset
         }
         if (!newGroups.isEmpty())
             r.properties.insert(kGroupsKey, newGroups);
+        // Links are two-way pairs: a pair copied together links the two copies; a shape
+        // copied without its partner loses the link (the partner can't link back to both).
+        if (const QString t = r.properties.value(kLinkTargetKey).toString(); !t.isEmpty())
+            r.properties.insert(kLinkTargetKey, ids.value(t));
         if (r.isEdge()) {
             r.endpoints.sourceNodeId = ids.value(r.endpoints.sourceNodeId);
             r.endpoints.targetNodeId = ids.value(r.endpoints.targetNodeId);

@@ -236,6 +236,14 @@ Sample buildSample()
     link(s, "core", "sw2", "SOUTH", "NORTH", wire("Te0/0/3", "Te1/1/1", "10 Gbps", "20"));
     link(s, "core", "brtr", "EAST", "WEST", wire("Gi0/0/0", "ge-0/0/0", "1 Gbps", ""), "WAN");
     link(s, "brtr", "brsw", "SOUTH", "NORTH", wire("ge-0/0/1", "Gi1/0/1", "1 Gbps", "100"));
+    // A link (Home > Link), two-way: SW-Access-2's chain badge jumps to the branch
+    // router, and BR-RTR's back to the switch.
+    for (ObjectRecord& r : s.records) {
+        if (r.id == s.ids.value("sw2"))
+            r.properties.insert(kLinkTargetKey, s.ids.value("brtr"));
+        else if (r.id == s.ids.value("brtr"))
+            r.properties.insert(kLinkTargetKey, s.ids.value("sw2"));
+    }
     for (ObjectRecord& r : s.records)
         if (!r.isContainer())
             r.properties.insert(kLayersKey, QJsonArray{r.isEdge() ? kLinksLayer : kDevicesLayer});
@@ -424,6 +432,27 @@ int main(int argc, char* argv[])
     if (QAction* font = actionByText(&w, QStringLiteral("Font...")))
         shotDialog(&w, QStringLiteral("font_dialog"), [&] { font->trigger(); });
     shotDialog(&w, QStringLiteral("connect_to"), [&] { w.connectToDialog(id("ap")); });
+
+    // ---- 6b. Links: a linked shape with its badge, its menu, the target picker
+    {
+        const QString lnk = id("sw2");
+        scene->clearSelection();
+        view->zoomToRect(scene->node(lnk)->sceneBoundingRect().adjusted(-140, -50, 140, 50), 20.0, QString());
+        settle(500);
+        save(view->viewport(), QStringLiteral("link_shape"));
+        bool done = false;
+        QTimer::singleShot(500, &w, [&] {
+            QWidget* menu = QApplication::activePopupWidget();
+            save(menu, QStringLiteral("context_link"));
+            if (menu)
+                menu->close();
+            done = true;
+        });
+        contextMenu(lnk);
+        waitFor([&] { return done; }, 5000);
+        settle();
+        shotDialog(&w, QStringLiteral("link_picker"), [&] { w.changeLinkTarget(lnk); });
+    }
     view->zoomToFit();
     settle(400);
 
