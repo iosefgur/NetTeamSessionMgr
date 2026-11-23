@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 
 namespace visio {
@@ -244,6 +245,32 @@ VisioNodeItem* VisioScene::containerAt(const QPointF& scenePos) const
     return nullptr;
 }
 
+QString VisioScene::dropContainerFor(const VisioNodeItem* n, const QSet<const VisioNodeItem*>& moving) const
+{
+    const QPointF c = n->bodySceneRect().center();
+    for (QGraphicsItem* it : items(c)) { // topmost first
+        if (it->type() != VisioNodeItem::Type)
+            continue;
+        const auto* cand = static_cast<const VisioNodeItem*>(it);
+        if (!cand->isContainer() || cand->isCollapsed() || !cand->isVisible() || !cand->bodySceneRect().contains(c))
+            continue;
+        const bool movingToo = std::any_of(moving.cbegin(), moving.cend(), [cand](const VisioNodeItem* m) {
+            return m == cand || m->isAncestorOf(cand);
+        });
+        if (!movingToo)
+            return cand->id();
+    }
+    return {};
+}
+
+void VisioScene::revertToConfirmed(const QString& id)
+{
+    if (VisioNodeItem* n = node(id))
+        n->applyProperties(n->confirmedProperties());
+    else if (VisioEdgeItem* e = edge(id))
+        e->applyProperties(e->confirmedProperties());
+}
+
 // ---------------------------------------------------------------------------
 // Local application
 // ---------------------------------------------------------------------------
@@ -263,6 +290,35 @@ void VisioScene::attachToParent(VisioNodeItem* n, const QString& parentId)
     n->applyProperties(QJsonObject{{QStringLiteral("x"), props.value(QStringLiteral("x"))},
                                    {QStringLiteral("y"), props.value(QStringLiteral("y"))}});
     n->setVisible(nodeShown(n)); // collapsed container / hidden layer
+}
+
+void VisioScene::reparentLocal(VisioNodeItem* n, const QString& parentId)
+{
+    if (n->parentObjectId() == parentId && !m_pendingParent.contains(n->id()))
+        return;
+    nodeGeometryChanged(n); // the area it leaves
+    n->setParentObjectId(parentId);
+    if (!parentId.isEmpty()) {
+        attachToParent(n, parentId);
+    } else {
+        m_pendingParent.remove(n->id());
+        if (n->parentItem())
+            n->setParentItem(nullptr); // stays in the scene as a top-level item
+        const QJsonObject props = n->properties();
+        n->applyProperties(QJsonObject{{QStringLiteral("x"), props.value(QStringLiteral("x"))},
+                                       {QStringLiteral("y"), props.value(QStringLiteral("y"))}});
+    }
+    applyVisibility(n);
+    nodeGeometryChanged(n);
+    emit objectsChanged(); // panels that show the container tree
+}
+
+// v1.13: strips the client-only parent key; nullopt = the parent does not change.
+static std::optional<QString> takeParentKey(QJsonObject& props)
+{
+    if (!props.contains(kParentKey))
+        return std::nullopt;
+    return props.take(kParentKey).toString(); // null / "" = top level
 }
 
 void VisioScene::reparentPending()
@@ -447,12 +503,18 @@ void VisioScene::removeObjectsLocal(const QStringList& ids)
     }
 }
 
-void VisioScene::applyPropertiesLocal(const QString& id, const QJsonObject& props, int version)
+void VisioScene::applyPropertiesLocal(const QString& id, const QJsonObject& propsIn, int version)
 {
     ++m_deferReroutes; // an undo step applies many objects: route once afterwards
     const auto done = qScopeGuard([this] { --m_deferReroutes; });
+    QJsonObject props = propsIn;
+    const std::optional<QString> parent = takeParentKey(props);
     if (VisioNodeItem* n = node(id)) {
+        if (parent)
+            reparentLocal(n, *parent); // before x/y: they are in the new frame
         n->applyProperties(props);
+        if (parent)
+            applyVisibility(n); // a page key may have come with it
         n->setConfirmedProperties(n->properties());
         if (version > n->version())
             n->setVersion(version);
@@ -873,8 +935,10 @@ void VisioScene::onObjectCreated(const QJsonObject& object, const QJsonObject& e
 
 void VisioScene::onObjectsDeleted(const QStringList& ids, const QString&) { removeObjectsLocal(ids); }
 
-void VisioScene::onObjectUpdated(const QString& id, const QJsonObject& props, int version, const QString& updatedBy)
+void VisioScene::onObjectUpdated(const QString& id, const QJsonObject& propsIn, int version, const QString& updatedBy)
 {
+    QJsonObject props = propsIn;
+    const std::optional<QString> parent = takeParentKey(props);
     if (!containsObject(id))
         return;
     if (version <= knownVersion(id))
@@ -892,9 +956,14 @@ void VisioScene::onObjectUpdated(const QString& id, const QJsonObject& props, in
     const auto done = qScopeGuard([this] { --m_deferReroutes; });
     if (n) {
         n->setVersion(version);
+        const bool moves = parent && *parent != n->parentObjectId();
+        if (moves && !skipVisual)
+            reparentLocal(n, *parent); // before x/y: they are in the new frame
         n->setConfirmedProperties(props);
         if (!skipVisual)
             n->applyProperties(props);
+        if (moves && !skipVisual)
+            applyVisibility(n);
     } else if (VisioEdgeItem* e = edge(id)) {
         e->setVersion(version);
         e->setConfirmedProperties(props);
@@ -1121,6 +1190,9 @@ void VisioScene::commitNodeDrag(VisioNodeItem* n, const QPointF& fromPos, bool m
     if (m_dragLocks.isEmpty())
         m_heartbeat->stop();
 
+    if (moved && commitReparentDrop(n, fromPos, lockIds, followers))
+        return; // the UndoCoordinator finishes the drop and releases the locks
+
     if (moved && !followers.isEmpty()) {
         // Several shapes: one final UPDATE each; the confirmed ones become one undo step.
         QVector<NodeMove> moves{{id, fromPos, to, 0}};
@@ -1175,6 +1247,55 @@ void VisioScene::commitNodeDrag(VisioNodeItem* n, const QPointF& fromPos, bool m
     unlockObjects(lockIds); // server processes UPDATE before UNLOCK (in-order per socket)
     if (!m_dirtyAreas.isEmpty() || !m_occupiedAreas.isEmpty())
         m_rerouteTimer->start();
+}
+
+bool VisioScene::commitReparentDrop(VisioNodeItem* leader, const QPointF& fromPos, const QStringList& lockIds,
+                                    const QVector<QPair<QString, QPointF>>& followers)
+{
+    QVector<QPair<VisioNodeItem*, QPointF>> moved{{leader, fromPos}};
+    for (const auto& f : followers)
+        if (VisioNodeItem* fn = node(f.first))
+            moved.append({fn, f.second});
+    QSet<const VisioNodeItem*> moving;
+    for (const auto& m : std::as_const(moved))
+        moving.insert(m.first);
+
+    QVector<NodeReparent> changes;
+    bool reparents = false;
+    for (const auto& m : std::as_const(moved)) {
+        VisioNodeItem* mn = m.first;
+        const QPointF from = m.second;
+        const QString oldParent = mn->parentObjectId();
+        const QString target = dropContainerFor(mn, moving);
+        NodeReparent c;
+        c.id = mn->id();
+        c.before = QJsonObject{{QStringLiteral("x"), from.x()}, {QStringLiteral("y"), from.y()}};
+        if (target == oldParent) {
+            if (mn->pos() == from)
+                continue;
+            c.after = mn->geometryProperties();
+        } else {
+            reparents = true;
+            const VisioNodeItem* t = target.isEmpty() ? nullptr : node(target);
+            const QPointF p = t ? t->mapFromScene(mn->scenePos()) : mn->scenePos();
+            c.after = QJsonObject{{QStringLiteral("x"), p.x()}, {QStringLiteral("y"), p.y()}, {kParentKey, target}};
+            c.before.insert(kParentKey, oldParent);
+            if (target.isEmpty() && !currentPage().isEmpty()) {
+                // Contents show on their container's page; a top-level shape needs its own.
+                const QJsonObject props = mn->properties();
+                if (props.contains(kPageKey))
+                    c.before.insert(kPageKey, props.value(kPageKey));
+                c.after.insert(kPageKey, currentPage());
+            }
+        }
+        changes.append(c);
+    }
+    if (!reparents)
+        return false;
+    emit reparentRequested(changes, lockIds);
+    if (!m_dirtyAreas.isEmpty() || !m_occupiedAreas.isEmpty())
+        m_rerouteTimer->start();
+    return true;
 }
 
 void VisioScene::applyGroupSelection()

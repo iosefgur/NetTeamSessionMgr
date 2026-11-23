@@ -138,6 +138,85 @@ private slots:
             QSKIP("set VISIO_E2E_URL=ws://host:port of a backend on a throwaway database");
     }
 
+    // v1.13: a drop into / out of a container is one MultiPropertyCommand whose
+    // deltas carry the client-only "@parent" key (sent as UPDATE parent_id).
+    void reparentIntoAndOutOfContainer()
+    {
+        Client a(QStringLiteral("E2E_A_") + uid().left(6));
+        Client b(QStringLiteral("E2E_B_") + uid().left(6));
+        const QString box = uid(), n1 = uid();
+        ObjectRecord boxRec = nodeRec(box, 300, 300);
+        boxRec.objectType = kTypeContainer;
+        boxRec.properties.insert("width", 400);
+        boxRec.properties.insert("height", 300);
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {boxRec, nodeRec(n1, 350, 360)}, "Add")), QString());
+        QTRY_VERIFY_WITH_TIMEOUT(b.scene.node(n1) != nullptr, 5000);
+        const QPointF sceneBefore = a.scene.node(n1)->scenePos();
+
+        auto parentOf = [](Client& c, const QString& id) {
+            const VisioNodeItem* n = c.scene.node(id);
+            return n ? n->parentObjectId() : QStringLiteral("<missing>");
+        };
+        auto itemParentIs = [](Client& c, const QString& id, const QString& parent) {
+            const VisioNodeItem* n = c.scene.node(id);
+            const VisioNodeItem* p = parent.isEmpty() ? nullptr : c.scene.node(parent);
+            return n && n->parentItem() == p;
+        };
+
+        // Drop n1 into the box: same scene position, coordinates now relative to the box.
+        QCOMPARE(a.submit(new MultiPropertyCommand(
+                     &a.scene, {{n1, {{"x", 350}, {"y", 360}, {"@parent", ""}}, {{"x", 50}, {"y", 60}, {"@parent", box}}}},
+                     "Move into Container")),
+                 QString());
+        QCOMPARE(parentOf(a, n1), box);
+        QVERIFY(itemParentIs(a, n1, box));
+        QTRY_COMPARE_WITH_TIMEOUT(parentOf(b, n1), box, 5000);
+        QVERIFY(itemParentIs(b, n1, box));
+        QCOMPARE(b.scene.node(n1)->scenePos(), sceneBefore);
+        QVERIFY(!a.props(n1).contains("@parent")); // never stored as a property
+        AGREE(n1, "x", 50);
+
+        // Moving the box moves its new content along (its lock covers n1 now).
+        bool locked = false;
+        QStringList lockIds;
+        a.sync.lock({box}, &a.coord, [&](const SyncClient::LockResult& r) {
+            locked = r.success;
+            lockIds = r.ids;
+        });
+        QTRY_VERIFY_WITH_TIMEOUT(locked, 5000);
+        QVERIFY(lockIds.contains(n1));
+        a.sync.unlock({box});
+
+        // Undo: back to the top level on both clients; redo: inside again.
+        QVERIFY2(a.undo().isEmpty(), qPrintable(a.lastAbort));
+        QCOMPARE(parentOf(a, n1), QString());
+        QVERIFY(itemParentIs(a, n1, QString()));
+        QTRY_COMPARE_WITH_TIMEOUT(parentOf(b, n1), QString(), 5000);
+        QVERIFY(itemParentIs(b, n1, QString()));
+        AGREE(n1, "x", 350);
+        QVERIFY2(a.redo().isEmpty(), qPrintable(a.lastAbort));
+        QTRY_COMPARE_WITH_TIMEOUT(parentOf(b, n1), box, 5000);
+
+        // A foreign edit of n1 blocks A's undo (rule 3); nothing changes.
+        QCOMPARE(b.submit(new PropertyCommand(&b.scene, n1, {{"label", "n"}}, {{"label", "B"}}, "Rename")), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(a.props(n1).value("label"), QJsonValue("B"), 5000);
+        QVERIFY(!a.undo().isEmpty());
+        QCOMPARE(parentOf(a, n1), box);
+
+        // A container cannot go inside its own content: refused, nothing applied.
+        const QString inner = uid();
+        ObjectRecord innerRec = nodeRec(inner, 10, 10);
+        innerRec.objectType = kTypeContainer;
+        innerRec.parentId = box;
+        QCOMPARE(a.submit(new CreateObjectsCommand(&a.scene, {innerRec}, "Add")), QString());
+        const int depth = a.stack.count();
+        QVERIFY(!a.submit(new MultiPropertyCommand(&a.scene, {{box, {{"@parent", ""}}, {{"@parent", inner}}}},
+                                                   "Move into Container"))
+                     .isEmpty());
+        QCOMPARE(a.stack.count(), depth);
+        QCOMPARE(parentOf(a, box), QString());
+    }
+
     void everyCommandUndoesAndRedoes()
     {
         Client a(QStringLiteral("E2E_A_") + uid().left(6));
@@ -643,6 +722,97 @@ private slots:
     }
     // Copy / Paste / Duplicate / Cut, Group / Ungroup and a multi-shape mouse drag in
     // the real window; B checks what the server stored. Every step is one undo step.
+    // Dragging a shape into a container with the mouse, and out again (v1.13).
+    void mouseDropIntoAndOutOfContainer()
+    {
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_R_") + uid().left(6);
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        Client b(QStringLiteral("E2E_RB_") + uid().left(6));
+        Client maker(QStringLiteral("E2E_RM_") + uid().left(6));
+
+        const QString box = uid(), n1 = uid();
+        const int X = 60000 + QRandomGenerator::global()->bounded(1000) * 20;
+        ObjectRecord boxRec = nodeRec(box, X, 0);
+        boxRec.objectType = kTypeContainer;
+        boxRec.properties.insert("width", 400);
+        boxRec.properties.insert("height", 300);
+        QCOMPARE(maker.submit(new CreateObjectsCommand(&maker.scene, {boxRec, nodeRec(n1, X + 600, 100)}, "Add")),
+                 QString());
+
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.connectTo(server, user, login.token);
+        VisioScene* scene = w.scene();
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(n1) != nullptr && scene->node(box) != nullptr, 10000);
+        auto* coord = w.findChild<UndoCoordinator*>();
+        auto* stack = w.findChild<QUndoStack*>();
+        auto* view = w.findChild<CanvasView*>();
+        QVERIFY(coord && stack && view);
+        auto waitIdle = [&] { QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy(), 15000); QTest::qWait(100); };
+        view->zoomToRect(QRectF(X - 100, -200, 1000, 600));
+        QTest::qWait(100);
+        auto* vp = view->viewport();
+        auto send = [&](QEvent::Type type, const QPointF& scenePos, Qt::MouseButtons buttons) {
+            const QPoint pos = view->mapFromScene(scenePos);
+            QMouseEvent ev(type, QPointF(pos), QPointF(vp->mapToGlobal(pos)), Qt::LeftButton, buttons, Qt::NoModifier);
+            QApplication::sendEvent(vp, &ev);
+        };
+        auto drag = [&](const QString& id, const QPointF& delta) {
+            scene->clearSelection();
+            QTest::qWait(20);
+            const QPointF grab = scene->node(id)->bodySceneRect().center();
+            send(QEvent::MouseButtonPress, grab, Qt::LeftButton);
+            QTest::qWait(400); // LOCK_ACK
+            for (int i = 1; i <= 5; ++i) {
+                send(QEvent::MouseMove, grab + delta * (i / 5.0), Qt::LeftButton);
+                QTest::qWait(60);
+            }
+            send(QEvent::MouseButtonRelease, grab + delta, Qt::NoButton);
+        };
+        auto bParent = [&] { return b.scene.node(n1) ? b.scene.node(n1)->parentObjectId() : QString("<missing>"); };
+
+        // Into the box: one "Move into Container" step; the shape stays where it was dropped.
+        const int depth0 = stack->count();
+        drag(n1, QPointF(-500, 0)); // centre lands at x ~ X + 160, inside the box
+        QTRY_VERIFY_WITH_TIMEOUT(stack->count() == depth0 + 1, 10000);
+        waitIdle();
+        QCOMPARE(stack->text(stack->count() - 1), QStringLiteral("Move into Container"));
+        QCOMPARE(scene->node(n1)->parentObjectId(), box);
+        QTRY_COMPARE_WITH_TIMEOUT(bParent(), box, 5000);
+        const QPointF dropped = scene->node(n1)->scenePos();
+        QTRY_COMPARE_WITH_TIMEOUT(b.scene.node(n1)->scenePos(), dropped, 5000);
+        QVERIFY(qAbs(dropped.x() - (X + 100)) < 25); // snapping may shift it a little
+
+        // Moving inside the box keeps the parent: a plain move step.
+        drag(n1, QPointF(40, 40));
+        QTRY_VERIFY_WITH_TIMEOUT(stack->count() == depth0 + 2, 10000);
+        waitIdle();
+        QVERIFY(stack->text(stack->count() - 1) != QStringLiteral("Move into Container"));
+        QCOMPARE(scene->node(n1)->parentObjectId(), box);
+
+        // Out again onto the empty page: top level, with its own page.
+        drag(n1, QPointF(0, 500));
+        QTRY_VERIFY_WITH_TIMEOUT(stack->count() == depth0 + 3, 10000);
+        waitIdle();
+        QCOMPARE(scene->node(n1)->parentObjectId(), QString());
+        QTRY_COMPARE_WITH_TIMEOUT(bParent(), QString(), 5000);
+        QCOMPARE(scene->node(n1)->properties().value(kPageKey).toString(), scene->currentPage());
+
+        // Undo all three: back at the start, at the top level, everywhere.
+        for (int i = 0; i < 3; ++i) {
+            coord->requestUndo();
+            waitIdle();
+        }
+        QCOMPARE(stack->index(), depth0);
+        QTRY_COMPARE_WITH_TIMEOUT(bParent(), QString(), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(b.props(n1).value("x"), QJsonValue(X + 600), 5000);
+        QCOMPARE(scene->node(n1)->scenePos(), QPointF(X + 600, 100));
+    }
+
     void clipboardGroupsAndMultiDrag()
     {
         const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));

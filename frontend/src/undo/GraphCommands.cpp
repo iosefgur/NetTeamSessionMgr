@@ -217,6 +217,13 @@ void MultiPropertyCommand::recordVersions(NetDirection, const QHash<QString, int
             m_versions.insert(c.id, versions.value(c.id));
 }
 
+void MultiPropertyCommand::onFailed(NetDirection direction)
+{
+    if (m_scene && m_revertOnFailedDo && direction == NetDirection::Do)
+        for (const Change& c : m_changes)
+            m_scene->revertToConfirmed(c.id);
+}
+
 void MultiPropertyCommand::undo()
 {
     if (m_scene)

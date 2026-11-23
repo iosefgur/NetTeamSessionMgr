@@ -238,6 +238,16 @@ int SyncClient::createBatch(const QVector<ObjectRecord>& records, QObject* conte
     return reqId;
 }
 
+// v1.13: the client-only "@parent" key becomes the message's "parent_id" ("" -> null).
+static void putPropertiesAndParent(QJsonObject& msg, QJsonObject properties)
+{
+    if (properties.contains(kParentKey)) {
+        const QString parent = properties.take(kParentKey).toString();
+        msg.insert(QStringLiteral("parent_id"), parent.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(parent));
+    }
+    msg.insert(QStringLiteral("properties"), properties);
+}
+
 int SyncClient::update(const QString& id, const QJsonObject& properties, std::optional<int> expectedVersion,
                        QObject* context, OpCallback cb)
 {
@@ -246,8 +256,8 @@ int SyncClient::update(const QString& id, const QJsonObject& properties, std::op
 
     QJsonObject msg{{QStringLiteral("action"), QStringLiteral("UPDATE")},
                     {QStringLiteral("req_id"), reqId},
-                    {QStringLiteral("id"), id},
-                    {QStringLiteral("properties"), properties}};
+                    {QStringLiteral("id"), id}};
+    putPropertiesAndParent(msg, properties);
     if (expectedVersion)
         msg.insert(QStringLiteral("expected_version"), *expectedVersion);
     if (!send(msg)) {
@@ -270,7 +280,8 @@ int SyncClient::updateBatch(const QVector<BatchItem>& items, QObject* context, O
     PendingOp op{OpKind::Batch, context, context != nullptr, std::move(cb), QString()};
     QJsonArray arr;
     for (const BatchItem& item : items) {
-        QJsonObject o{{QStringLiteral("id"), item.id}, {QStringLiteral("properties"), item.properties}};
+        QJsonObject o{{QStringLiteral("id"), item.id}};
+        putPropertiesAndParent(o, item.properties);
         if (item.expectedVersion)
             o.insert(QStringLiteral("expected_version"), *item.expectedVersion);
         arr.append(o);
@@ -586,7 +597,9 @@ void SyncClient::handleLockAck(const QJsonObject& msg)
 void SyncClient::handleUpdated(const QJsonObject& msg)
 {
     const QString id = jsonString(msg.value(QStringLiteral("id")));
-    const QJsonObject props = msg.value(QStringLiteral("properties")).toObject();
+    QJsonObject props = msg.value(QStringLiteral("properties")).toObject();
+    if (msg.contains(QStringLiteral("parent_id"))) // v1.13: the scene re-parents on a change
+        props.insert(kParentKey, jsonString(msg.value(QStringLiteral("parent_id"))));
     const int version = msg.value(QStringLiteral("version")).toInt();
     const QString by = jsonString(msg.value(QStringLiteral("updated_by")));
 

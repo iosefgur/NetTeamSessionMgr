@@ -67,6 +67,11 @@ public:
     std::optional<ObjectRecord> snapshotObject(const QString& id) const;
     QJsonObject currentProperties(const QString& id) const;
     VisioNodeItem* containerAt(const QPointF& scenePos) const;
+    // Container a dragged shape lands in (topmost expanded, visible container under its
+    // centre, not one of the moving shapes or their contents); "" = the top level.
+    QString dropContainerFor(const VisioNodeItem* n, const QSet<const VisioNodeItem*>& moving) const;
+    // Shows the last server-confirmed properties again (a rejected local change).
+    void revertToConfirmed(const QString& id);
 
     // ---- local application (idempotent; used by server events and undo commands) ----
     void ensureObject(const ObjectRecord& record);
@@ -119,6 +124,10 @@ public:
     void setCopyGhost(VisioNodeItem* pressed, const QPointF& delta);
     void clearCopyGhost();
     void requestCopyDrag(VisioNodeItem* pressed, const QPointF& delta);
+    // A drag that dropped shapes into / out of containers: emits reparentRequested()
+    // and returns true (the receiver commits it); false = a plain move.
+    bool commitReparentDrop(VisioNodeItem* leader, const QPointF& fromPos, const QStringList& lockIds,
+                            const QVector<QPair<QString, QPointF>>& followers);
     void commitNodeDrag(VisioNodeItem* node, const QPointF& fromPos, bool moved, const QStringList& lockIds,
                         const QVector<QPair<QString, QPointF>>& followers = {});
 
@@ -248,6 +257,9 @@ signals:
     void moveCommitted(const QString& id, const QPointF& from, const QPointF& to, int version);
     // A multi-shape drag finished: the moves the server confirmed (one undo step).
     void movesCommitted(const QVector<visio::NodeMove>& moves);
+    // A drag dropped shapes into / out of containers (v1.13). Nothing was committed
+    // yet: the receiver runs it as one undo step, adopting `lockIds` (the drag's locks).
+    void reparentRequested(const QVector<visio::NodeReparent>& changes, const QStringList& lockIds);
     // An interaction (resize) already wrote these properties at `version`.
     void propertiesCommitted(const QString& id, const QJsonObject& before, const QJsonObject& after, int version);
     // Ctrl+drag: copy these objects (the selection + the pressed shape), moved by delta.
@@ -276,6 +288,9 @@ private:
     void clearGraph();
     void reparentPending();
     void attachToParent(VisioNodeItem* node, const QString& parentId);
+    // Moves `node` under another container ("" = top level), keeping its x/y values
+    // (they are interpreted in the new frame; the caller applies the new ones).
+    void reparentLocal(VisioNodeItem* node, const QString& parentId);
     void setLockState(const QString& id, const QString& lockedBy, bool local);
     void heartbeatLocks();
     QVector<VisioNodeItem*> nodesDeepestFirst(const QStringList& ids) const;

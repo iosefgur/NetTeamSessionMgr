@@ -24,3 +24,6 @@ A real-time, collaborative desktop network diagramming application featuring Vis
 3. **Undo/Redo Safety**: Never implement global state rollbacks. Undo/Redo must use `QUndoCommand` deltas, acquire a pessimistic lock on the target object(s) first, and verify `expected_version` on the server so User A never silently overwrites User B's newer edits.
 4. **Drag Throttling**: Throttle `mouseMoveEvent` WebSocket `UPDATE` emissions on the C++ client to **50ms intervals** (`QElapsedTimer`) to prevent flooding PostgreSQL.
 5. **Memory & Ownership in Qt**: Use Qt parent-child ownership for `QGraphicsItem` and `QObject` subclasses; avoid raw `new` without a parent or smart pointer.
+
+## Status
+See `progress.md` for completed work, decisions, open issues and next steps.

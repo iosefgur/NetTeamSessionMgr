@@ -15,6 +15,11 @@ inline const QString kTypeContainer = QStringLiteral("CONTAINER");
 inline const QString kTypeEdge = QStringLiteral("EDGE");
 // Link of any shape / container: id of the shape it points at, on any page ("" = none).
 inline const QString kLinkTargetKey = QStringLiteral("link_target");
+// Client-only pseudo-property (protocol v1.13): a property patch carrying it moves the
+// object to another container ("" = top level). SyncClient sends it as the message's
+// "parent_id" field (never inside "properties") and adds it to OBJECT_UPDATED
+// properties; VisioScene strips it before storing properties.
+inline const QString kParentKey = QStringLiteral("@parent");
 
 struct EdgeEndpoints {
     QString sourceNodeId;
@@ -35,6 +40,14 @@ struct ObjectRecord {
 
     bool isEdge() const { return objectType == kTypeEdge; }
     bool isContainer() const { return objectType == kTypeContainer; }
+};
+
+// One shape dropped into / out of a container by a drag: the full step (position
+// in the old frame + old parent -> position in the new frame + new parent).
+struct NodeReparent {
+    QString id;
+    QJsonObject before; // x, y, @parent (+ page)
+    QJsonObject after;
 };
 
 // One shape moved by a (multi-shape) drag, confirmed by the server at `version`.

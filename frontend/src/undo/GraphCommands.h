@@ -58,6 +58,8 @@ public:
     virtual NetPlan plan(NetDirection direction) const = 0;
     // Called with the server-assigned versions after a successful plan.
     virtual void recordVersions(NetDirection direction, const QHash<QString, int>& versions) = 0;
+    // The plan was refused or aborted (nothing was applied locally by the command).
+    virtual void onFailed(NetDirection) {}
 
 protected:
     QPointer<VisioScene> m_scene;
@@ -125,13 +127,18 @@ public:
     MultiPropertyCommand(VisioScene* scene, QVector<Change> changes, const QString& text);
     NetPlan plan(NetDirection direction) const override;
     void recordVersions(NetDirection direction, const QHash<QString, int>& versions) override;
+    void onFailed(NetDirection direction) override;
     void undo() override;
     void redo() override;
     bool isEmpty() const { return m_changes.isEmpty(); }
+    // The objects already show the Do state (a drop into a container): a refused Do
+    // shows the server-confirmed properties again.
+    void setRevertOnFailedDo(bool on) { m_revertOnFailedDo = on; }
 
 private:
     QVector<Change> m_changes;
     QHash<QString, int> m_versions;
+    bool m_revertOnFailedDo = false;
 };
 
 // Creation of one or more objects (stencil drop, new connector).

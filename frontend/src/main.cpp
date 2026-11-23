@@ -34,6 +34,15 @@ int main(int argc, char* argv[])
         "QStatusBar QLabel { padding: 0 8px; }"
         "QTabBar::tab:bottom { background: #FFFFFF; border: 1px solid #D4D4D4; border-top: none;"
         "  padding: 3px 14px; color: #2A4385; }"
+        // Page tabs: the current page is white with a blue bar on its outer edge; the
+        // others are grey with muted text. Every tab keeps the same 3px bottom border
+        // (transparent when not current), so switching pages does not resize the tabs.
+        "QTabBar#pageTabs::tab:bottom { background: #E1E1E1; color: #5A5A5A;"
+        "  border: 1px solid #C8C8C8; border-top: none; border-bottom: 3px solid transparent;"
+        "  padding: 3px 14px 1px 14px; margin-right: -1px; }"
+        "QTabBar#pageTabs::tab:bottom:hover:!selected { background: #EDF1F9; color: #2A4385; }"
+        "QTabBar#pageTabs::tab:bottom:selected { background: #FFFFFF; color: #1F3A7A;"
+        "  border-color: #9AA9CC; border-bottom: 3px solid #2A4385; }"
         "QMenu::item:selected { background: #C5D3EE; color: black; }"));
 
     QCommandLineParser parser;

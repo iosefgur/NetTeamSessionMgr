@@ -112,18 +112,44 @@ class CreateBatchMsg(_Msg):
     items: Annotated[list[CreateItem], Field(min_length=1, max_length=MAX_IDS_PER_MESSAGE)]
 
 
-class UpdateMsg(_Msg):
+class _Reparent:
+    """v1.13: an UPDATE (or UPDATE_BATCH item) may move the object into another
+    container: ``"parent_id": "<container uuid>"``, or to the top level with
+    ``"parent_id": null``. Leaving the key out keeps the current parent."""
+
+    def reparent(self) -> tuple[bool, str | None]:
+        if "parent_id" not in self.model_fields_set:  # type: ignore[attr-defined]
+            return False, None
+        pid = self.parent_id  # type: ignore[attr-defined]
+        return True, (str(pid) if pid is not None else None)
+
+
+class UpdateMsg(_Msg, _Reparent):
     action: Literal["UPDATE"]
     id: uuid.UUID
     properties: dict[str, Any]
     expected_version: int | None = None
+    parent_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def _not_own_parent(self) -> "UpdateMsg":
+        if self.parent_id == self.id:
+            raise ValueError("object cannot be its own parent")
+        return self
 
 
-class UpdateItem(BaseModel):
+class UpdateItem(BaseModel, _Reparent):
     model_config = ConfigDict(extra="ignore")
     id: uuid.UUID
     properties: dict[str, Any]
     expected_version: int | None = None
+    parent_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def _not_own_parent(self) -> "UpdateItem":
+        if self.parent_id == self.id:
+            raise ValueError("object cannot be its own parent")
+        return self
 
 
 class UpdateBatchMsg(_Msg):
@@ -529,24 +555,94 @@ async def handle_lock(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client
     fail("BUSY", None, "graph changed repeatedly while locking; retry")
 
 
+# Serialises every re-parenting transaction (v1.13). Two concurrent moves (X into
+# Y, Y into X) could otherwise both pass the cycle check. Taken before any row
+# lock, so the lock order stays: advisory lock, then rows sorted by id.
+REPARENT_ADVISORY_KEY = 0x7EA2E7
+
+
+async def _check_reparents(conn: asyncpg.Connection, found: dict[str, asyncpg.Record],
+                           moves: dict[str, str | None]) -> tuple[str, str, list[str]] | None:
+    """Validate ``moves`` (object id -> new parent id or None). ``found`` holds the
+    rows of the moved objects AND of their new parents, already locked FOR UPDATE.
+    Returns (code, message, ids) on failure, None when every move is valid."""
+    bad_type = sorted(i for i in moves if found[i]["object_type"] == "EDGE")
+    if bad_type:
+        return "INVALID_REFERENCE", "connectors cannot be placed in a container", bad_type
+    targets = {p for p in moves.values() if p is not None}
+    missing = sorted(p for p in targets if p not in found)
+    if missing:
+        return "INVALID_REFERENCE", "parent_id must reference an existing CONTAINER", missing
+    not_container = sorted(p for p in targets if found[p]["object_type"] != "CONTAINER")
+    if not_container:
+        return "INVALID_REFERENCE", "parent_id must reference a CONTAINER", not_container
+    # Cycle check on the tree as it will be after the moves: walk up from every new
+    # parent; reaching the moved object means it would contain itself.
+    parent_of: dict[str, str | None] = {}
+
+    async def parent(oid: str) -> str | None:
+        if oid in moves:
+            return moves[oid]
+        if oid not in parent_of:
+            if oid in found:
+                p = found[oid]["parent_id"]
+            else:
+                p = await conn.fetchval("SELECT parent_id FROM graph_objects WHERE id = $1", oid)
+            parent_of[oid] = str(p) if p is not None else None
+        return parent_of[oid]
+
+    cyclic: set[str] = set()
+    for oid, target in moves.items():
+        seen: set[str] = set()
+        node = target
+        while node is not None:
+            if node == oid or node in seen:  # contains itself (or an existing loop)
+                cyclic.add(oid)
+                break
+            seen.add(node)
+            node = await parent(node)
+    if cyclic:
+        return ("INVALID_REFERENCE", "a container cannot be placed inside itself or its contents",
+                sorted(cyclic))
+    return None
+
+
+UPDATE_ROWS_SQL = (
+    "SELECT id, object_type, parent_id, version, properties, locked_by, "
+    "(lock_expires_at IS NOT NULL AND lock_expires_at > clock_timestamp()) AS lock_active "
+    "FROM graph_objects WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE"
+)
+
+
+def _updated_event(row: asyncpg.Record, user_id: str) -> dict[str, Any]:
+    return {
+        "event": "OBJECT_UPDATED", "id": str(row["id"]),
+        "properties": row["properties"], "version": row["version"],
+        "parent_id": str(row["parent_id"]) if row["parent_id"] is not None else None,
+        "updated_by": user_id,
+    }
+
+
 async def handle_update(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client, msg: UpdateMsg) -> None:
     oid = str(msg.id)
+    reparent, new_parent = msg.reparent()
+
+    def err(code: str, message: str, ids: Sequence[str]) -> None:
+        mgr.unicast(client, error_event(code, message, action="UPDATE", req_id=msg.req_id, ids=list(ids)))
+
     async with pool.acquire() as conn:
         async with conn.transaction():
-            row = await conn.fetchrow(
-                "SELECT version, properties, locked_by, "
-                "(lock_expires_at IS NOT NULL AND lock_expires_at > clock_timestamp()) AS lock_active "
-                "FROM graph_objects WHERE id = $1 FOR UPDATE",
-                oid,
-            )
+            if reparent:
+                await conn.execute("SELECT pg_advisory_xact_lock($1)", REPARENT_ADVISORY_KEY)
+            # The object and its new container, sorted (CLAUDE.md rule 1).
+            lock_ids = sorted_ids([oid] + ([new_parent] if new_parent else []))
+            found = {str(r["id"]): r for r in await conn.fetch(UPDATE_ROWS_SQL, lock_ids)}
+            row = found.get(oid)
             if row is None:
-                mgr.unicast(client, error_event("NOT_FOUND", f"{oid} does not exist",
-                                                action="UPDATE", req_id=msg.req_id, ids=[oid]))
+                err("NOT_FOUND", f"{oid} does not exist", [oid])
                 return
             if not _held_by(row, client.user_id):
-                mgr.unicast(client, error_event(
-                    "LOCK_REQUIRED", f"you must hold an active lock on {oid} to update it",
-                    action="UPDATE", req_id=msg.req_id, ids=[oid]))
+                err("LOCK_REQUIRED", f"you must hold an active lock on {oid} to update it", [oid])
                 return
             if msg.expected_version is not None and msg.expected_version != row["version"]:
                 mgr.unicast(client, {
@@ -556,18 +652,20 @@ async def handle_update(pool: asyncpg.Pool, mgr: ConnectionManager, client: Clie
                     "current_properties": row["properties"],
                 })
                 return
+            if reparent:
+                problem = await _check_reparents(conn, found, {oid: new_parent})
+                if problem:
+                    err(*problem)
+                    return
             updated = await conn.fetchrow(
                 "UPDATE graph_objects SET properties = properties || $2::jsonb, "
+                "parent_id = CASE WHEN $4 THEN $5::uuid ELSE parent_id END, "
                 "version = version + 1, updated_at = now(), "
                 "lock_expires_at = clock_timestamp() + make_interval(secs => $3) "
-                "WHERE id = $1 RETURNING properties, version",
-                oid, msg.properties, float(LOCK_TTL_SECONDS),
+                "WHERE id = $1 RETURNING id, parent_id, properties, version",
+                oid, msg.properties, float(LOCK_TTL_SECONDS), reparent, new_parent,
             )
-    mgr.broadcast({
-        "event": "OBJECT_UPDATED", "id": oid,
-        "properties": updated["properties"], "version": updated["version"],
-        "updated_by": client.user_id,
-    })
+    mgr.broadcast(_updated_event(updated, client.user_id))
 
 
 async def handle_update_batch(pool: asyncpg.Pool, mgr: ConnectionManager, client: Client,
@@ -585,15 +683,18 @@ async def handle_update_batch(pool: asyncpg.Pool, mgr: ConnectionManager, client
         err("INVALID_MESSAGE", "an object may appear only once per batch", [])
         return
     ids = sorted_ids(items)
+    moves: dict[str, str | None] = {}
+    for i in ids:
+        changes, new_parent = items[i].reparent()
+        if changes:
+            moves[i] = new_parent
     async with pool.acquire() as conn:
         async with conn.transaction():
-            rows = await conn.fetch(
-                "SELECT id, version, locked_by, "
-                "(lock_expires_at IS NOT NULL AND lock_expires_at > clock_timestamp()) AS lock_active "
-                "FROM graph_objects WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
-                ids,
-            )
-            found = {str(r["id"]): r for r in rows}
+            if moves:
+                await conn.execute("SELECT pg_advisory_xact_lock($1)", REPARENT_ADVISORY_KEY)
+            # Objects and their new containers in one sorted pass (CLAUDE.md rule 1).
+            lock_ids = sorted_ids(set(ids) | {p for p in moves.values() if p})
+            found = {str(r["id"]): r for r in await conn.fetch(UPDATE_ROWS_SQL, lock_ids)}
             missing = [i for i in ids if i not in found]
             if missing:
                 err("NOT_FOUND", "some objects do not exist", missing)
@@ -607,23 +708,26 @@ async def handle_update_batch(pool: asyncpg.Pool, mgr: ConnectionManager, client
             if stale:
                 err("CONFLICT", "objects were changed by someone else", stale)
                 return
+            if moves:
+                problem = await _check_reparents(conn, found, moves)
+                if problem:
+                    err(*problem)
+                    return
             updated = await conn.fetch(
                 "UPDATE graph_objects AS g SET properties = g.properties || u.patch, "
+                "parent_id = CASE WHEN u.reparent THEN u.parent ELSE g.parent_id END, "
                 "version = g.version + 1, updated_at = now(), "
                 "lock_expires_at = clock_timestamp() + make_interval(secs => $3) "
-                "FROM unnest($1::uuid[], $2::jsonb[]) AS u(id, patch) WHERE g.id = u.id "
-                "RETURNING g.id, g.properties, g.version",
+                "FROM unnest($1::uuid[], $2::jsonb[], $4::bool[], $5::uuid[]) "
+                "AS u(id, patch, reparent, parent) WHERE g.id = u.id "
+                "RETURNING g.id, g.parent_id, g.properties, g.version",
                 ids, [items[i].properties for i in ids], float(LOCK_TTL_SECONDS),
+                [i in moves for i in ids], [moves.get(i) for i in ids],
             )
     versions: dict[str, int] = {}
     for r in updated:
-        oid = str(r["id"])
-        versions[oid] = r["version"]
-        mgr.broadcast({
-            "event": "OBJECT_UPDATED", "id": oid,
-            "properties": r["properties"], "version": r["version"],
-            "updated_by": client.user_id,
-        })
+        versions[str(r["id"])] = r["version"]
+        mgr.broadcast(_updated_event(r, client.user_id))
     mgr.unicast(client, {"event": "UPDATE_BATCH_ACK", "req_id": msg.req_id, "versions": versions})
 
 

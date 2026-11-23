@@ -276,7 +276,8 @@ A new device shape comes with default **Shape Data** (vendor, type, ports, port_
 
 **Containers** (*Containers > Container*) group a site, rack or zone:
 
-- Drag a shape from the Shapes pane *into* a container to make it a member. Moving the container moves its members. (Moving an existing shape into or out of a container is not supported yet: delete it and drop a new one from the Shapes pane.)
+- Drag a shape from the Shapes pane *into* a container to make it a member. Moving the container moves its members.
+- Drag a shape that is already on the page into a container to make it a member, or drag a member out onto the page to take it out. This works for several selected shapes and for containers inside containers too. The shape stays where you drop it. Its connectors stay attached, and one **Undo** puts it back where it was. A container cannot be dropped inside itself or inside its own contents.
 - Right-click a container and choose **Collapse** or **Expand** to hide or show its contents.
 
 ### 5.2 Connecting shapes
@@ -358,7 +359,7 @@ When you copy both shapes of a link together, the two copies are linked to each 
 
 | Action | How |
 |---|---|
-| Move | Drag the selection; containers bring their contents |
+| Move | Drag the selection; containers bring their contents. Dropping a shape on a container puts it inside; dropping it on the empty page takes it out. |
 | Move one grid step / one pixel | Arrow keys / Shift + arrow keys |
 | Resize | Drag one of the four corner handles of a single selected shape. **Shift** keeps the proportions; the size snaps to the grid. |
 | Copy by dragging | **Ctrl+drag**: dashed outlines show where the copies will land |

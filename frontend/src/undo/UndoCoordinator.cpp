@@ -465,6 +465,8 @@ void UndoCoordinator::fail(const QString& reason)
 {
     const QString message = tr("%1 aborted: %2").arg(verb(), reason);
     qWarning().noquote() << "[undo]" << message;
+    if (m_active && m_active->cmd)
+        m_active->cmd->onFailed(m_active->direction);
     releaseLocks();
     emit statusMessage(message, 7000);
     finish();

@@ -524,7 +524,8 @@ visio_designer.exe --user alice --server ws://netsrv01:8000
 <p>A new device shape comes with default <strong>Shape Data</strong> (vendor, type, ports, port_count, speed, sfp) plus the item's own properties. It is placed on the page you are viewing and on its active layer.</p>
 <p><strong>Containers</strong> (<em>Containers &gt; Container</em>) group a site, rack or zone:</p>
 <ul>
-<li>Drag a shape from the Shapes pane <em>into</em> a container to make it a member. Moving the container moves its members. (Moving an existing shape into or out of a container is not supported yet: delete it and drop a new one from the Shapes pane.)</li>
+<li>Drag a shape from the Shapes pane <em>into</em> a container to make it a member. Moving the container moves its members.</li>
+<li>Drag a shape that is already on the page into a container to make it a member, or drag a member out onto the page to take it out. This works for several selected shapes and for containers inside containers too. The shape stays where you drop it. Its connectors stay attached, and one <strong>Undo</strong> puts it back where it was. A container cannot be dropped inside itself or inside its own contents.</li>
 <li>Right-click a container and choose <strong>Collapse</strong> or <strong>Expand</strong> to hide or show its contents.</li>
 </ul>
 <h3 id="52-connecting-shapes">5.2 Connecting shapes</h3>
@@ -657,7 +658,7 @@ visio_designer.exe --user alice --server ws://netsrv01:8000
 <tbody>
 <tr>
 <td>Move</td>
-<td>Drag the selection; containers bring their contents</td>
+<td>Drag the selection; containers bring their contents. Dropping a shape on a container puts it inside; dropping it on the empty page takes it out.</td>
 </tr>
 <tr>
 <td>Move one grid step / one pixel</td>

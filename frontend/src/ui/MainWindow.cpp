@@ -349,6 +349,17 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_scene, &VisioScene::movesCommitted, this, [this](const QVector<NodeMove>& moves) {
         m_coordinator->submit(std::make_unique<MoveNodesCommand>(m_scene, moves));
     });
+    // Drop into / out of a container (v1.13): position + parent of every dragged shape
+    // in one undo step, under the drag's locks.
+    connect(m_scene, &VisioScene::reparentRequested, this,
+            [this](const QVector<NodeReparent>& changes, const QStringList& lockIds) {
+        QVector<MultiPropertyCommand::Change> c;
+        for (const NodeReparent& r : changes)
+            c.append({r.id, r.before, r.after});
+        auto cmd = std::make_unique<MultiPropertyCommand>(m_scene, std::move(c), tr("Move into Container"));
+        cmd->setRevertOnFailedDo(true);
+        m_coordinator->submit(std::move(cmd), lockIds);
+    });
     // Resize by handles: already written; one undo step.
     connect(m_scene, &VisioScene::propertiesCommitted, this,
             [this](const QString& id, const QJsonObject& before, const QJsonObject& after, int version) {
