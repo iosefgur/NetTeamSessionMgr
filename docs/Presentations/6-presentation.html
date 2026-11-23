@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Network Designer: how a team draws one network together</title>
+<style>
+:root { --bg:#fbfaf8; --fg:#1d1d1f; --muted:#6b6b70; --line:#e3e1dc; --accent:#3b5bdb; --card:#ffffff; --box:#f1efea; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg:#16171a; --fg:#ececef; --muted:#9a9aa3; --line:#2e3036; --accent:#8da2fb; --card:#1e2024; --box:#25272c; }
+}
+:root[data-theme="dark"] { --bg:#16171a; --fg:#ececef; --muted:#9a9aa3; --line:#2e3036; --accent:#8da2fb; --card:#1e2024; --box:#25272c; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.6 system-ui, sans-serif; }
+main { max-width:960px; margin:0 auto; padding:32px 16px 64px; }
+h1 { font-size:2rem; margin:0 0 4px; } h2 { margin-top:48px; border-top:1px solid var(--line); padding-top:24px; }
+.meta { color:var(--muted); font-size:.9rem; }
+a { color:var(--accent); }
+.diagram { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:16px; overflow-x:auto; margin:16px 0; }
+.diagram-title { font-weight:600; margin-bottom:8px; }
+.code-link { font-family:ui-monospace, monospace; font-size:.85rem; }
+pre { overflow-x:auto; }
+/* structure graph */
+.graph-wrap { max-width:1400px; margin:0 auto; padding:0 16px; }
+.graph-wrap h2 { max-width:928px; margin:16px auto 0; border-top:0; padding-top:0; }
+.toolbar { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:8px 0; }
+.toolbar input[type=search] { flex:1 1 220px; min-width:0; padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); font:inherit; font-size:.9rem; }
+.toolbar button { padding:6px 12px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); font:inherit; font-size:.9rem; cursor:pointer; }
+.toolbar button:hover { border-color:var(--accent); }
+.legend { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:.8rem; color:var(--muted); margin-bottom:8px; }
+.legend label { display:inline-flex; align-items:center; gap:6px; cursor:pointer; user-select:none; }
+.swatch { display:inline-block; width:18px; height:4px; border-radius:2px; }
+.node-swatch { width:12px; height:12px; border-radius:3px; }
+.graph-grid { display:grid; grid-template-columns:minmax(0,1fr) 320px; gap:12px; }
+@media (max-width: 900px) { .graph-grid { grid-template-columns:minmax(0,1fr); } }
+#graph { height:75vh; min-height:420px; background:var(--card); border:1px solid var(--line); border-radius:8px; }
+#details { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px 16px; font-size:.9rem; overflow-y:auto; max-height:75vh; }
+#details h3 { margin:0 0 4px; font-size:1.05rem; overflow-wrap:anywhere; }
+#details .kind { display:inline-block; font-size:.75rem; padding:1px 8px; border-radius:10px; color:#fff; margin-bottom:8px; }
+#details ul { padding-left:18px; margin:4px 0; }
+#details li a { cursor:pointer; }
+#details .rel-kind { color:var(--muted); font-size:.8rem; }
+#details .actions { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; }
+#details .actions button, #details .actions a { padding:4px 10px; border:1px solid var(--line); border-radius:6px; background:var(--card); color:var(--fg); font:inherit; font-size:.85rem; cursor:pointer; text-decoration:none; }
+.hint { color:var(--muted); }
+</style>
+</head>
+<body>
+<main style="padding-bottom:8px">
+<h1>Network Designer: how a team draws one network together</h1>
+<p class="meta">Level: presentation · Analysis 3 of D:/proj/NetTeamSessionMgr/backend · Generated 2026-11-22T18:53:54+00:00</p>
+</main>
+
+<main>
+<div id="sections"></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cytoscape@3.28.1/dist/cytoscape.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/layout-base@2.0.1/layout-base.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cose-base@2.2.0/cose-base.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/cytoscape-fcose@2.2.0/cytoscape-fcose.js"></script>
+<script>
+const DATA = {"sections": [{"title": "What the server is for", "body": "Network Designer is a drawing tool, a bit like Visio, that teams use to draw computer networks together. This project is the shared brain behind it. When you move a router on your screen, the server checks that nobody else is editing it, saves the change and tells every colleague's app straight away.\n\nIt works like a library desk. You check out a drawing element before you change it and give it back when you are done, so two people never overwrite each other.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "The big picture", "body": "The server is built from a few cooperating parts. A front door signs people in. A strict message language keeps requests tidy. A switchboard delivers news to everyone. An editing rulebook decides who may change what. Supporting parts handle accounts, shape palettes, validation checklists and pages. Behind them sit the database and tools for administrators and testers.", "diagram_tool": "mermaid", "diagram_title": "The big picture", "diagram_source": "flowchart TD\n  you[Your Network Designer app] <-->|live connection| door[The front door]\n  door --> lang[A strict shared language]\n  door --> acc[Accounts and sign-in]\n  lang --> rules[The editing rulebook]\n  lang --> lists[Shapes palette, validation checklist, pages and layers]\n  rules --> board[The switchboard]\n  lists --> board\n  board -->|tells every colleague| you\n  rules --> store[(Where the drawing is stored)]\n  lists --> store\n  acc --> store", "code": null}, {"title": "The front door", "body": "The front door of the server. It checks who you are when you sign in, makes sure you are connected from only one app at a time, gives your app a full copy of the current drawing, and then listens for your changes.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "A strict shared language", "body": "The server and the apps speak a strict, written-down language. Every message is checked against its expected shape before anything happens, and anything malformed gets a clear error back instead of corrupting the drawing.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "The switchboard", "body": "A switchboard. When anything changes, the server puts the news into every connected person's mailbox at once, and each mailbox is delivered in order, so everyone sees the same sequence of changes.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "The editing rulebook", "body": "The rulebook for editing. You must 'check out' a shape before changing it; checking out a group box also checks out everything in it; deleting a device also removes its cables; and if someone changed a shape after you last saw it, your undo is refused instead of silently erasing their work. Check-outs expire by themselves if an app crashes.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Accounts and sign-in", "body": "Sign-up and sign-in. Passwords are never stored, only a scrambled fingerprint that is slow to guess. After signing in your app receives a temporary pass (valid for a week) that it shows each time it connects. Too many wrong passwords in a row pause further attempts for a few minutes.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Shapes palette", "body": "Your personal Shapes palette and the team's shared one. You can add your own device types with pre-filled fields (for example a switch that always has a 'VLAN' field). Your personal palette follows you to any computer; the shared one is the same for everyone.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Validation checklist", "body": "The team's checklist for a healthy network: duplicate IP addresses, invalid addresses, devices with no cable, ports overloaded. Everyone shares the same checklist, and when one person changes it, everyone's warnings update.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Pages and layers", "body": "A drawing can have several sheets (pages), like tabs in a spreadsheet, and each sheet has layers you can hide, lock or exclude from printing. Everyone sees the same pages; a page can be removed only when it is empty, and the last page always stays.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "How the drawing is stored", "body": "How the drawing is stored: a table of shapes, a table of cables between shapes, and tables for accounts, palettes, checklists and pages. Upgrades are written so they can safely run again and again.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Administration tools", "body": "Tools for whoever runs the team server: start a new project drawing, take a backup, restore yesterday's state, or add and disable user accounts.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Test bench and automatic checks", "body": "A test bench: it builds a fake company network with thousands of devices and measures how quickly the server reacts when people open the drawing, grab devices and drag them around.\n\nAn automatic checklist the developers run to prove that two people grabbing the same shape, crashes, and big pastes all behave correctly.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: borrow with a timer", "body": "Like borrowing a book: while you have it, nobody else can write in it, and if you forget to return it, it returns itself after half a minute.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: everyone queues in the same order", "body": "Everyone queues for things in the same agreed order, so two people can never block each other forever.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: check you have the latest version", "body": "Before saving, the server checks that you are changing the latest version. If a colleague changed it in the meantime, your change (or undo) is refused instead of erasing theirs.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: grab the whole group", "body": "Grabbing a group box automatically grabs everything inside it, and deleting a device also deletes its cables.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: announce every saved change", "body": "Like a group chat for the drawing: every saved change is announced to everyone.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: one delivery line per person", "body": "Each person has their own delivery line, so a slow connection does not hold up everyone else.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: full copy first, then only changes", "body": "When you open the drawing you get a full copy, and from then on only the changes.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: resend short lists whole", "body": "For short lists like the checklist or page tabs, everyone simply gets a fresh full copy after each change.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: one clerk per request type", "body": "Each kind of request has its own form and its own clerk; the server reads the form's title and passes it to the right clerk.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: always explain a refusal", "body": "When something is not allowed, the server always explains why with a clear code and message.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Design principle: safe, repeatable upgrades", "body": "The server upgrades its own storage when it starts, and doing it twice does no harm.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Signing in and opening the drawing", "body": "You sign in, the server checks your password and your app receives a pass. The app connects, shows the pass, and the server sends back a full copy of the drawing. From then on only changes travel.", "diagram_tool": "mermaid", "diagram_title": "Signing in and opening the drawing", "diagram_source": "sequenceDiagram\n  participant You as Your app\n  participant S as Server\n  participant DB as Database\n  You->>S: Sign in with password\n  S->>DB: Check fingerprint\n  S-->>You: Temporary pass\n  You->>S: Connect with pass\n  S->>DB: Read the whole drawing\n  S-->>You: Full copy of the drawing", "code": null}, {"title": "Check out, edit, give back", "body": "You grab a shape, drag it, and release it. Colleagues see each move live. The shape is locked for them until you let go.", "diagram_tool": "mermaid", "diagram_title": "Check out, edit, give back", "diagram_source": "sequenceDiagram\n  participant You\n  participant S as Server\n  participant Team as Colleagues\n  You->>S: Check out shape\n  S-->>Team: Shape is taken by you\n  You->>S: Move shape\n  S-->>Team: Shape moved\n  You->>S: Give shape back\n  S-->>Team: Shape is free", "code": null}, {"title": "Deleting a group and importing in bulk", "body": "Deleting a building box first checks out everything inside it and its cables. If a colleague is editing any of them, the delete is refused and nothing changes. Otherwise it all disappears in one step. Imports and pastes work the same way: all shapes are added in one go, and a single Undo removes them again.", "diagram_tool": "mermaid", "diagram_title": "Deleting a group", "diagram_source": "flowchart TD\n  A[Request delete of a box] --> B[Find everything inside and all cables]\n  B --> C{Can all be checked out?}\n  C -- No, a colleague is editing --> D[Refuse and say who]\n  C -- Yes --> E[Remove everything in one step]\n  E --> F[Tell everyone]", "code": null}, {"title": "Crash cleanup and shared lists", "body": "If a laptop crashes, its check-outs expire within about half a minute and the shapes become free. For shared lists such as the checklist or page tabs, every change is followed by a fresh full copy sent to everyone.", "diagram_tool": "mermaid", "diagram_title": "Crash cleanup", "diagram_source": "flowchart TD\n  A[App crashes mid-edit] --> B[Connection drops]\n  B --> C[Server frees its check-outs]\n  A --> D[Or the timer runs out in about 30 seconds]\n  C --> E[Shapes are free for colleagues]\n  D --> E", "code": null}, {"title": "User story: a new team member joins", "body": "You create an account, and the shared drawing opens with a ready-made palette of network devices.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: dragging a device while colleagues watch", "body": "You drag a switch; your colleagues see it move live and cannot grab it until you let go.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: two people reach for the same shape", "body": "If you and a colleague reach for the same device, one of you gets it and the other sees who is editing it.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: undo after a colleague's change", "body": "Your Undo only undoes your own work and never wipes out a colleague's newer change.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: deleting a whole site", "body": "Deleting a building box removes everything inside it and all its cables in one step, unless a colleague is still editing one of them.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: importing thousands of shapes", "body": "Importing a Visio file adds all of its shapes in one go, and one Undo removes them again.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: a laptop crashes", "body": "If someone's computer crashes, the shapes they were editing are freed automatically within about half a minute.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: the team lead changes the rules", "body": "The team lead turns on 'devices in different subnets'; everyone's problem list updates at once.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: curating the shared palette", "body": "Someone adds the company's standard firewall model to the shared palette, and it appears for everyone.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: pages and layers", "body": "You add a page for the second floor and hide the 'cabling' layer; colleagues see the new page tab.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "User story: the administrator", "body": "The administrator starts a fresh drawing for a new project, takes a nightly backup, and adds or blocks accounts.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "What the user sees", "body": "- You drag a switch. Colleagues see it slide across their screens, and the switch is locked for them while you hold it.\n- A colleague tries to grab the same switch. They get a message naming you as the editor.\n- You press Undo after a colleague moved the shape. The undo is refused and your colleague's work stays.\n- You paste a large Visio import. It arrives as one step and one Undo removes it.\n- The team lead enables a rule. Everyone's problem list refreshes at once.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "Speed and known limits", "body": "The design aims to stay responsive with thousands of shapes. Bulk operations work on many objects in a single database step, and each person has their own delivery line so a slow connection does not hold others back. A test bench measures opening the drawing, grabbing and dragging with a fake company network.\n\nKnown limits:\n- A very large bulk edit, above roughly five thousand shapes, can flood the delivery lines and disconnect everyone.\n- Opening the drawing sends the whole drawing.\n- Checking whether a page is empty gets slower as the drawing grows.\n- Login throttling and the connection room live in one server's memory only.\n- Disabling an account does not close that person's open session.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}, {"title": "How it all fits together", "body": "A front door identifies people, a strict language keeps requests clean, and a switchboard tells everyone what happened. The editing rulebook uses check-outs with timers, a shared queuing order and version checks, so teams can work on one drawing without overwriting each other. Palettes, checklists and pages are shared the same way. Administrators and a test bench keep the system maintainable. Together these parts deliver a shared drawing that stays consistent for everyone.", "diagram_tool": null, "diagram_title": null, "diagram_source": null, "code": null}], "graph": null};
+const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'default', securityLevel: 'loose' });
+const host = document.getElementById('sections');
+for (const s of DATA.sections) {
+  const el = document.createElement('section');
+  const h = document.createElement('h2'); h.textContent = s.title; el.appendChild(h);
+  const body = document.createElement('div'); body.innerHTML = marked.parse(s.body || ''); el.appendChild(body);
+  if (s.diagram_source) {
+    const box = document.createElement('div'); box.className = 'diagram';
+    if (s.diagram_title) { const t = document.createElement('div'); t.className = 'diagram-title'; t.textContent = s.diagram_title; box.appendChild(t); }
+    if (s.diagram_tool === 'mermaid') { const m = document.createElement('pre'); m.className = 'mermaid'; m.textContent = s.diagram_source; box.appendChild(m); }
+    else { const pre = document.createElement('pre'); pre.textContent = s.diagram_source; box.appendChild(pre); }
+    el.appendChild(box);
+  }
+  if (s.code) { const p = document.createElement('p'); p.className = 'code-link'; p.textContent = 'Code: '; const a = document.createElement('a'); a.href = s.code[1]; a.textContent = s.code[0]; p.appendChild(a); el.appendChild(p); }
+  host.appendChild(el);
+}
+mermaid.run();
+
+/* ---------------- structure graph ---------------- */
+const NODE_COLORS = {
+  part: '#2f9e44', module: '#2f9e44', group: '#868e96', pattern: '#7048e8',
+  workflow: '#e8590c', scenario: '#e8590c', class: '#3b5bdb', struct: '#3b5bdb',
+  interface: '#1098ad', function: '#5c7cfa', method: '#5c7cfa', data: '#d6336c', external: '#868e96'
+};
+const EDGE_GROUPS = [
+  { name: 'Inheritance', kinds: ['inherits', 'implements'], color: '#7048e8' },
+  { name: 'Composition', kinds: ['composes', 'aggregates', 'creates'], color: '#1098ad' },
+  { name: 'Calls & uses', kinds: ['uses', 'calls', 'depends_on'], color: '#868e96' },
+  { name: 'Patterns', kinds: ['participates_in', 'implements_pattern'], color: '#2f9e44' },
+  { name: 'Flow', kinds: ['flows_to'], color: '#e8590c' }
+];
+const KIND_GROUP = {}; EDGE_GROUPS.forEach((g, i) => g.kinds.forEach(k => KIND_GROUP[k] = i));
+
+function initGraph(G) {
+  const container = document.getElementById('graph');
+  if (!G || !container) return;
+  const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const ents = new Map(G.entities.map(e => [e.id, e]));
+  const goal = G.entities.find(e => e.kind === 'goal');
+  const GROUPS = { 'grp.parts': 'Parts', 'grp.patterns': 'Design patterns', 'grp.flows': 'Workflows & scenarios' };
+  const groupFor = { part: 'grp.parts', module: 'grp.parts', pattern: 'grp.patterns', workflow: 'grp.flows', scenario: 'grp.flows' };
+
+  // Graph tree: goal is the page itself, its direct children become top-level boxes.
+  const gparent = new Map();
+  for (const e of G.entities) {
+    if (e.kind === 'goal') continue;
+    let p = e.parent;
+    if (!p || (goal && p === goal.id) || !ents.has(p)) p = groupFor[e.kind] || null;
+    gparent.set(e.id, p);
+  }
+  for (const g in GROUPS) {
+    if ([...gparent.values()].includes(g)) { gparent.set(g, null); ents.set(g, { id: g, name: GROUPS[g], kind: 'group' }); }
+  }
+  const children = new Map();
+  for (const [id, p] of gparent) if (p) { if (!children.has(p)) children.set(p, []); children.get(p).push(id); }
+  const descCount = id => (children.get(id) || []).reduce((n, c) => n + 1 + descCount(c), 0);
+  const ancestors = id => { const out = []; let p = gparent.get(id); while (p) { out.push(p); p = gparent.get(p); } return out; };
+
+  const expanded = new Set(Object.keys(GROUPS));
+  // Pattern and flow edges link almost everything; show them only for the selected item unless switched on.
+  const enabled = new Set([0, 1, 2]);
+  const visible = id => ancestors(id).every(a => expanded.has(a));
+  const rep = id => { if (!gparent.has(id)) return null; let cur = id; while (!visible(cur)) cur = gparent.get(cur); return cur; };
+
+  // Relations touching a pattern or a workflow/scenario are shown with those groups, whatever their kind.
+  const edgeGroup = r => {
+    const ks = [ents.get(r.source).kind, ents.get(r.target).kind];
+    if (ks.includes('pattern')) return 3;
+    if (ks.includes('workflow') || ks.includes('scenario')) return 4;
+    return KIND_GROUP[r.kind] ?? 2;
+  };
+  const relations = G.relations.filter(r => gparent.has(r.source) && gparent.has(r.target));
+  const relsOf = id => ({
+    out: relations.filter(r => r.source === id), inc: relations.filter(r => r.target === id)
+  });
+
+  const style = [
+    { selector: 'node', style: {
+      'label': 'data(label)', 'font-size': 13, 'color': '#fff', 'text-valign': 'center', 'text-halign': 'center',
+      'text-wrap': 'wrap', 'text-max-width': 170, 'shape': 'round-rectangle', 'width': 'label', 'height': 'label',
+      'padding': 8, 'background-color': 'data(color)', 'border-width': 0 } },
+    { selector: 'node[collapsed = 1]', style: { 'border-width': 3, 'border-color': css('--fg'), 'border-opacity': 0.35, 'font-weight': 'bold' } },
+    { selector: ':parent', style: {
+      'background-color': css('--box'), 'background-opacity': 1, 'border-width': 2, 'border-color': 'data(color)',
+      'border-style': 'dashed', 'text-valign': 'top', 'text-halign': 'center', 'color': css('--fg'),
+      'font-weight': 'bold', 'font-size': 15, 'padding': 20, 'text-margin-y': -4 } },
+    { selector: 'edge', style: {
+      'width': 'mapData(count, 1, 12, 1.2, 4.5)', 'line-color': 'data(color)', 'target-arrow-color': 'data(color)',
+      'target-arrow-shape': 'triangle', 'arrow-scale': 0.8, 'curve-style': 'bezier', 'opacity': 0.5,
+      'font-size': 10, 'color': css('--fg'), 'text-background-color': css('--card'), 'text-background-opacity': 0.9,
+      'text-background-padding': 2 } },
+    { selector: 'edge.ctx', style: { 'display': 'none' } },
+    { selector: 'edge.ctx.show-label', style: { 'display': 'element' } },
+    { selector: 'edge.show-label, edge:selected', style: { 'label': 'data(label)', 'opacity': 1, 'z-index': 10 } },
+    { selector: '.faded', style: { 'opacity': 0.12 } },
+    { selector: 'node:selected', style: { 'overlay-color': css('--accent'), 'overlay-opacity': 0.25, 'overlay-padding': 6 } }
+  ];
+  const cy = cytoscape({ container, style, minZoom: 0.15, maxZoom: 3, wheelSensitivity: 0.3 });
+  const positions = new Map();
+  let first = true;
+
+  function build(fit) {
+    cy.nodes().forEach(n => positions.set(n.id(), { ...n.position() }));
+    const els = [];
+    for (const [id, p] of gparent) {
+      if (!visible(id)) continue;
+      const e = ents.get(id), kids = children.get(id) || [], open = expanded.has(id) && kids.length > 0;
+      const collapsed = kids.length > 0 && !open;
+      let pos = positions.get(id);
+      if (!pos) { const a = ancestors(id).find(x => positions.has(x)); const b = a ? positions.get(a) : { x: 0, y: 0 };
+                  pos = { x: b.x + (Math.random() - 0.5) * 60, y: b.y + (Math.random() - 0.5) * 60 }; }
+      els.push({ group: 'nodes', position: pos, data: {
+        id, parent: p || undefined, kind: e.kind, color: NODE_COLORS[e.kind] || '#868e96',
+        label: collapsed ? e.name + '  (+' + descCount(id) + ')' : e.name, collapsed: collapsed ? 1 : 0 } });
+    }
+    const agg = new Map();
+    for (const r of relations) {
+      const gi = edgeGroup(r);
+      const a = rep(r.source), b = rep(r.target);
+      if (!a || !b || a === b) continue;
+      if (ancestors(a).includes(b) || ancestors(b).includes(a)) continue;
+      const key = a + '|' + b + '|' + gi;
+      if (!agg.has(key)) agg.set(key, { source: a, target: b, gi, kinds: {}, count: 0 });
+      const x = agg.get(key); x.count++; x.kinds[r.kind] = (x.kinds[r.kind] || 0) + 1;
+    }
+    let i = 0;
+    for (const x of agg.values()) {
+      const label = Object.entries(x.kinds).map(([k, n]) => n > 1 ? k + ' ×' + n : k).join(', ');
+      els.push({ group: 'edges', classes: enabled.has(x.gi) ? '' : 'ctx', data: { id: 'e' + (i++), source: x.source, target: x.target, count: x.count,
+        color: EDGE_GROUPS[x.gi].color, label } });
+    }
+    cy.batch(() => { cy.elements().remove(); cy.add(els); });
+    const fitNow = first || fit;
+    const layout = cy.elements().not('edge.ctx').layout({ name: 'fcose', quality: 'proof', randomize: first, animate: false,
+      nodeDimensionsIncludeLabels: true, nodeRepulsion: 20000, idealEdgeLength: 170, edgeElasticity: 0.2, nodeSeparation: 90,
+      nestingFactor: 0.15, gravity: 0.4, gravityCompound: 1.2, tile: true, packComponents: true, fit: false, padding: 30 });
+    layout.one('layoutstop', () => { arrangeGroups(); if (fitNow) cy.fit(undefined, 30); });
+    layout.run();
+    first = false;
+  }
+
+  // Fixed arrangement of the top-level boxes: parts on the left, patterns and workflows stacked on the right.
+  function arrangeGroups() {
+    const gap = 70;
+    const moveTo = (id, x1, y1) => {
+      const n = cy.getElementById(id); if (!n.length) return null;
+      const bb = n.boundingBox(), dx = x1 - bb.x1, dy = y1 - bb.y1;
+      n.descendants().forEach(d => { if (!d.isParent()) { const q = d.position(); d.position({ x: q.x + dx, y: q.y + dy }); } });
+      return n.boundingBox();
+    };
+    const others = cy.nodes().orphans().filter(n => !GROUPS[n.id()]);
+    const parts = cy.getElementById('grp.parts');
+    let anchor = parts.length ? parts.boundingBox() : (others.length ? others.boundingBox() : { x2: 0, y1: 0 });
+    const pat = moveTo('grp.patterns', anchor.x2 + gap, anchor.y1);
+    moveTo('grp.flows', anchor.x2 + gap, pat ? pat.y2 + gap : anchor.y1);
+  }
+
+  const details = document.getElementById('details');
+  function showDetails(id) {
+    const e = ents.get(id);
+    details.innerHTML = '';
+    if (!e) { details.innerHTML = '<p class="hint">Click an item to see its details. Double-click a box with (+n) to open it.</p>'; return; }
+    const h = document.createElement('h3'); h.textContent = e.name; details.appendChild(h);
+    const k = document.createElement('span'); k.className = 'kind'; k.textContent = e.kind;
+    k.style.background = NODE_COLORS[e.kind] || '#868e96'; details.appendChild(k);
+    const actions = document.createElement('div'); actions.className = 'actions';
+    if ((children.get(id) || []).length) {
+      const b = document.createElement('button'); b.textContent = expanded.has(id) ? 'Collapse' : 'Open (' + descCount(id) + ')';
+      b.onclick = () => toggle(id); actions.appendChild(b);
+    }
+    if (e.uri) { const a = document.createElement('a'); a.href = e.uri; a.textContent = 'Open code'; actions.appendChild(a); }
+    details.appendChild(actions);
+    if (e.loc) { const p = document.createElement('div'); p.className = 'code-link'; p.textContent = e.loc; details.appendChild(p); }
+    if (e.desc) { const d = document.createElement('div'); d.innerHTML = marked.parse(e.desc); details.appendChild(d); }
+    const { out, inc } = relsOf(id);
+    const list = (title, rels, other) => {
+      if (!rels.length) return;
+      const t = document.createElement('strong'); t.textContent = title; details.appendChild(t);
+      const ul = document.createElement('ul');
+      for (const r of rels.slice(0, 40)) {
+        const li = document.createElement('li');
+        const kind = document.createElement('span'); kind.className = 'rel-kind'; kind.textContent = r.kind + ' ';
+        const a = document.createElement('a'); a.textContent = (ents.get(r[other]) || {}).name || r[other];
+        a.onclick = () => reveal(r[other]);
+        li.append(kind, a); if (r.note) li.title = r.note; ul.appendChild(li);
+      }
+      details.appendChild(ul);
+    };
+    list('Outgoing', out, 'target'); list('Incoming', inc, 'source');
+  }
+
+  function highlight(id) {
+    cy.elements().removeClass('faded show-label');
+    const n = cy.getElementById(id);
+    if (!n.length) return;
+    let keep = n.closedNeighborhood().union(n.descendants()).union(n.descendants().connectedEdges());
+    keep = keep.union(keep.nodes().ancestors());
+    cy.elements().not(keep).addClass('faded');
+    n.connectedEdges().addClass('show-label');
+  }
+  function select(id) { cy.elements().unselect(); const n = cy.getElementById(id); n.select(); highlight(id); showDetails(id); }
+  function toggle(id) {
+    if (expanded.has(id)) { expanded.delete(id); (children.get(id) || []).forEach(function c(x) { expanded.delete(x); (children.get(x) || []).forEach(c); }); }
+    else expanded.add(id);
+    build(); select(id);
+  }
+  function reveal(id) {
+    if (!gparent.has(id)) return;
+    ancestors(id).forEach(a => expanded.add(a));
+    build();
+    select(id); cy.animate({ center: { eles: cy.getElementById(id) }, zoom: Math.max(cy.zoom(), 0.9) }, { duration: 300 });
+  }
+
+  cy.on('tap', 'node', ev => select(ev.target.id()));
+  cy.on('dbltap', 'node', ev => { const id = ev.target.id(); if ((children.get(id) || []).length) toggle(id); });
+  cy.on('tap', ev => { if (ev.target === cy) { cy.elements().removeClass('faded show-label').unselect(); showDetails(null); } });
+  cy.on('mouseover', 'edge', ev => ev.target.addClass('show-label'));
+  cy.on('mouseout', 'edge', ev => { if (!ev.target.selected()) ev.target.removeClass('show-label'); });
+
+  // toolbar
+  document.getElementById('g-overview').onclick = () => { expanded.clear(); Object.keys(GROUPS).forEach(g => expanded.add(g)); first = true; positions.clear(); build(); showDetails(null); };
+  document.getElementById('g-expand').onclick = () => { children.forEach((_, id) => expanded.add(id)); build(true); };
+  document.getElementById('g-fit').onclick = () => cy.animate({ fit: { padding: 30 } }, { duration: 300 });
+  const search = document.getElementById('g-search'), dl = document.getElementById('g-names');
+  const byName = new Map();
+  for (const [id] of gparent) { const e = ents.get(id); const key = e.name + ' — ' + e.kind; byName.set(key, id);
+    const o = document.createElement('option'); o.value = key; dl.appendChild(o); }
+  search.addEventListener('change', () => { const id = byName.get(search.value); if (id) reveal(id); });
+
+  const legend = document.getElementById('g-legend');
+  EDGE_GROUPS.forEach((g, i) => {
+    if (!relations.some(r => edgeGroup(r) === i)) return;
+    const l = document.createElement('label');
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = enabled.has(i);
+    cb.onchange = () => { cb.checked ? enabled.add(i) : enabled.delete(i); build(); };
+    const sw = document.createElement('span'); sw.className = 'swatch'; sw.style.background = g.color;
+    l.append(cb, sw, document.createTextNode(g.name)); legend.appendChild(l);
+  });
+  const nodeKinds = [['part', 'Part'], ['pattern', 'Pattern'], ['workflow', 'Workflow'], ['class', 'Class / struct'], ['interface', 'Interface'], ['function', 'Function'], ['data', 'Data']];
+  const present = new Set(G.entities.map(e => e.kind));
+  nodeKinds.forEach(([k, name]) => {
+    if (!present.has(k) && !(k === 'class' && present.has('struct')) && !(k === 'function' && present.has('method'))) return;
+    const s = document.createElement('span'); s.style.display = 'inline-flex'; s.style.alignItems = 'center'; s.style.gap = '6px';
+    const sw = document.createElement('span'); sw.className = 'swatch node-swatch'; sw.style.background = NODE_COLORS[k];
+    s.append(sw, document.createTextNode(name)); legend.appendChild(s);
+  });
+
+  build();
+  showDetails(null);
+}
+initGraph(DATA.graph);
+</script>
+</body>
+</html>

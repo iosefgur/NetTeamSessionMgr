@@ -7,6 +7,7 @@
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QFont>
+#include <QIcon>
 #include <QStyleFactory>
 #include <QUrl>
 
@@ -16,6 +17,10 @@ int main(int argc, char* argv[])
     QApplication::setOrganizationName(QStringLiteral("NetTeamSessionMgr")); // QSettings location
     QApplication::setApplicationName(QStringLiteral("NetTeamSessionMgr"));
     QApplication::setApplicationVersion(QStringLiteral("0.1.0"));
+    QIcon appIcon; // every window (login, main, dialogs) and the taskbar
+    for (int size : {16, 24, 32, 48, 64, 128, 256})
+        appIcon.addFile(QStringLiteral(":/icons/app_%1.png").arg(size), QSize(size, size));
+    QApplication::setWindowIcon(appIcon);
 
     // Office / Visio look: flat Fusion widgets, Segoe UI, light chrome around the page.
     QApplication::setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
@@ -40,9 +45,16 @@ int main(int argc, char* argv[])
                                        QStringLiteral("url"));
     const QCommandLineOption userOpt(QStringList{QStringLiteral("u"), QStringLiteral("user")},
                                      QStringLiteral("User name (pre-fills the login dialog)."), QStringLiteral("id"));
+    // --self-test: the QApplication (and so the Qt platform plugin) loaded; exit 0.
+    // Used by install.ps1 to check the deployed runtime without opening a window.
+    const QCommandLineOption selfTestOpt(QStringLiteral("self-test"),
+                                         QStringLiteral("Check that the application and its Qt runtime load, then exit."));
     parser.addOption(serverOpt);
     parser.addOption(userOpt);
+    parser.addOption(selfTestOpt);
     parser.process(app);
+    if (parser.isSet(selfTestOpt))
+        return QGuiApplication::platformName().isEmpty() ? 1 : 0;
 
     visio::MainWindow window; // stack object; owns everything else via Qt parenting
     window.show();

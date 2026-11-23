@@ -500,7 +500,20 @@ int main(int argc, char* argv[])
     view->zoomToFit();
     settle(800);
     save(&w, QStringLiteral("data_graphics_window"));
-    shotDialog(&w, QStringLiteral("layers"), [&] { w.showLayersDialog(); });
+    // Layers: the Devices layer expanded, two of its shapes picked (highlighted behind).
+    shotDialog(&w, QStringLiteral("layers"), [&] { w.showLayersDialog(); }, [&](QWidget* d) {
+        if (auto* tree = d->findChild<QTreeWidget*>()) {
+            if (QTreeWidgetItem* devices = tree->topLevelItem(0)) {
+                devices->setExpanded(true);
+                QApplication::processEvents();
+                tree->clearSelection();
+                for (int i = 0; i < devices->childCount() && i < 2; ++i)
+                    devices->child(i)->setSelected(true);
+            }
+        }
+        settle(400);
+        save(&w, QStringLiteral("layers_highlight"));
+    });
     w.selectObjects({id("core"), id("fw")}, false);
     settle();
     shotDialog(&w, QStringLiteral("assign_layer"), [&] { w.assignLayers(); });

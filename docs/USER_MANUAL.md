@@ -71,11 +71,12 @@ A team member who only *uses* the diagram needs just the client part. Only the m
 
 The repository contains **`install.ps1`** (and `install.cmd`, which runs it without changing PowerShell's execution policy). It:
 
-1. checks every prerequisite and tells you exactly what is missing;
-2. clones the repository from GitHub, or updates an existing clone;
-3. **server part:** installs the Python packages, starts PostgreSQL in Docker and brings the database schema up to date;
-4. **client part:** builds the application (Release) with the Qt runtime next to it;
-5. creates the desktop shortcuts **Network Designer** and **Network Designer Server**.
+1. asks for the install folder and the part you need (client, server or both);
+2. checks every prerequisite. For each missing one it asks you to **[I]nstall** it (and into which folder), **[L]ocate** an existing installation in another folder, or **[S]kip** it;
+3. gets the latest version from GitHub: clones the repository or updates an existing clone (without Git it downloads a ZIP snapshot);
+4. **server part:** creates a Python environment `backend\.venv` with the backend packages, starts PostgreSQL in Docker and creates or updates the database;
+5. **client part:** builds the application (Release) with the Qt runtime next to it;
+6. checks that the server answers and the client starts, saves the tool folders in `netteam.config.cmd` (read by the start scripts), offers a Windows Firewall rule for port 8000 so other PCs can connect, and creates the desktop shortcuts **Network Designer** (blue icon: a small network diagram) and **Network Designer Server** (teal icon: a database).
 
 **First installation.** Open PowerShell and run:
 
@@ -84,32 +85,35 @@ Invoke-WebRequest https://raw.githubusercontent.com/iosefgur/NetTeamSessionMgr/m
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-**If you have already cloned the repository**, run `install.cmd` from it.
+**If you have already cloned the repository**, run `install.cmd` from it; it offers that folder as the install folder.
 
 **Options:**
 
 | Option | Meaning |
 |---|---|
-| `-InstallDir D:\Tools\NetTeam` | where to clone (default: `%USERPROFILE%\NetTeamSessionMgr`) |
+| `-InstallDir D:\Tools\NetTeam` | where to install (asked if omitted; default `%USERPROFILE%\NetTeamSessionMgr`) |
 | `-Branch main` | which branch to install |
-| `-Component Client` / `Server` / `All` | client only (team members), server only (the host), or both (default) |
-| `-InstallPrerequisites` | also install what is missing: Git, Python, Docker Desktop and the VS Build Tools with winget, and Qt (with Qt WebSockets) with `aqtinstall` into `C:\Qt` |
+| `-Component Client` / `Server` / `All` | client only (team members), server only (the host), or both (asked if omitted) |
+| `-InstallPrerequisites` | install what is missing without asking, into the default folders: Git, Python, Docker Desktop and the VS Build Tools with winget, and Qt (with Qt WebSockets) with `aqtinstall` into `C:\Qt` |
+| `-Unattended` | ask nothing (defaults everywhere); missing prerequisites are an error unless `-InstallPrerequisites` is given |
+| `-NoGit` | download a ZIP snapshot from GitHub even if Git is installed |
+| `-NoUpdate` | keep the files as they are (only set up and build) |
 | `-QtDir C:\Qt\6.8.3\msvc2022_64` | use this Qt (otherwise the newest `C:\Qt\6.x\msvc2022_64` is found) |
-| `-NoShortcuts` | do not create desktop shortcuts |
+| `-NoShortcuts` / `-NoSelfTest` | do not create desktop shortcuts / skip the start-up checks |
 
 **Examples:**
 
 ```powershell
 .\install.cmd -Component Client                      # a team member's PC
 .\install.cmd -Component Server -InstallDir D:\NetTeam  # the server machine
-.\install.cmd -InstallPrerequisites                  # a fresh PC: install everything
+.\install.cmd -Unattended -InstallPrerequisites      # a fresh PC: install everything, no questions
 ```
 
 > After Docker Desktop is installed for the first time, sign out and back in (or reboot), start Docker Desktop once, then run the script again.
 
 ### 2.3 Updating
 
-Run the script again with the same `-InstallDir`. It pulls the latest version, updates the Python packages, applies new database migrations (your data is kept) and rebuilds the client. If the clone has local changes, it stops rather than overwrite them.
+Run the script again with the same `-InstallDir`. It pulls the latest version, updates the Python packages, applies new database migrations (your data is kept) and rebuilds the client. If the clone has local changes, it asks whether to stash them and update, keep the current files, or stop.
 
 ### 2.4 Manual installation (what the script does)
 
@@ -178,6 +182,8 @@ visio_designer.exe --user alice --server ws://netsrv01:8000
 ```
 
 After logging in, the title bar shows the server and your name, and the status bar says **Connected as \<name\>**.
+
+The whole diagram is loaded when you connect and the view fits it to the window. A large diagram opens in a few seconds: about 3 seconds for 7,000 shapes and 7,000 connectors.
 
 **Rules to know:**
 
@@ -314,7 +320,7 @@ Any shape (a router, a switch, a server, a container) can have a **link** to ano
 
 Hover over the badge to see where the link goes: the other shape's name and **on this page** or **on *page name***. If the other shape is deleted, the badge turns red. Undoing the delete brings it back, and the link works again.
 
-**Adding a link:** select one shape and use **Home > Links > Link**, or right-click it and choose **Link to...**. Pick the other shape in the list (every shape on every page, with its page name; type to filter). A shape has one link at a time: if either shape was already linked to something else, that old link is removed on both of its sides.
+**Adding a link:** select one shape and use **Home > Links > Link**, or right-click it and choose **Link to...**. Pick the other shape in the list (every shape on every page, with its page name; type to filter). The **Page** box limits the list to one page; it starts on **All pages**, or, when you change a link, on the page of the present partner. A shape has one link at a time: if either shape was already linked to something else, that old link is removed on both of its sides.
 
 ![Choosing a link's target](images/link_picker.png)
 
@@ -477,10 +483,23 @@ Pages are shared: a page one person adds appears for everyone.
 - **Lock:** its shapes can't be selected or changed.
 - **Color:** draws the layer's shapes in that colour.
 - **Active:** new shapes go onto this layer.
+- **Objects:** how many shapes and connectors are on the layer.
 
-![Layer Properties](images/layers.png)
+Changes show on the drawing **as soon as you make them**: untick **Visible** and the layer's shapes and connectors disappear at once, while the dialog is still open (the same for Lock and Color). Only you see this preview. **OK** keeps the changes and shares them with everyone, as one step you can undo. **Cancel** puts the drawing back as it was.
 
-**View > Assign to Layer** puts the selected shapes and connectors on one or more layers:
+**Seeing what is on a layer.** Click the arrow in front of a layer to expand it: it lists the layer's shapes (by name) and then its connectors (by their text, or "*from* - *to*").
+
+- Select a **layer row** and all of its objects are highlighted (selected) on the drawing.
+- Select **some of its members** and only those are highlighted. Ctrl+click and Shift+click pick several, also from different layers.
+- The drawing follows while the dialog is open, and the highlight stays when you close it. You can then move, style, delete or re-assign exactly those objects.
+
+![Layer Properties: the Devices layer expanded, two devices picked](images/layers.png)
+
+![The two picked devices highlighted on the drawing](images/layers_highlight.png)
+
+**View > Assign to Layer** puts the selected shapes and connectors on one or more layers. A tick adds them to the layer, an empty box takes them off it, and a partly filled box (only some of them are on it) leaves them as they are.
+
+**New Layer...** in this dialog creates a layer on the current page and ticks it, so you can make a layer and fill it in one go. Click **OK** to create it. **Cancel** creates nothing. Undo takes the objects off the layer first; a second Undo removes the new layer.
 
 ![Assign to Layer](images/assign_layer.png)
 
@@ -890,5 +909,6 @@ Do not edit these tables while a server is running on the database: connected cl
 | `db_tool.py`: *"cannot reach PostgreSQL"* | Start the database: `dbserver_start.bat`, or `docker compose up -d db`. |
 | `db_tool.py copy`: *"is in use"* | Stop the server of the source database first, or use backup and restore. |
 | Import: *"DWG is a closed AutoCAD format"* | Save the drawing as DXF in your CAD tool and import that. |
+| Opening a large diagram takes many seconds, or the client reconnects right after logging in | The client is out of date: update it as in [2.3 Updating](#23-updating). |
 | A shape can't be selected | Its layer is locked (View > Layers). |
 | Shapes are missing | Their layer is hidden, or they are on another page (use Find: it searches all pages). |

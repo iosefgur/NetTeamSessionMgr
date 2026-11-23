@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Network Designer (client): a small network diagram on a blue tile; the orange
+       dot is a colleague editing live. Source of app.ico / app_*.png (make_icons.py). -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#2563EB"/>
+  <path d="M8 60 A52 52 0 0 1 60 8 H196 A52 52 0 0 1 248 60 V112 H8 Z" fill="#3B82F6"/>
+  <!-- orthogonal connectors -->
+  <path d="M128 98 V138 M70 138 H186 M70 138 V170 M186 138 V170" fill="none" stroke="#FFFFFF"
+        stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- devices -->
+  <rect x="84" y="42" width="88" height="58" rx="14" fill="#FFFFFF"/>
+  <rect x="28" y="166" width="84" height="56" rx="14" fill="#FFFFFF"/>
+  <rect x="144" y="166" width="84" height="56" rx="14" fill="#FFFFFF"/>
+  <!-- device details -->
+  <rect x="102" y="64" width="52" height="14" rx="7" fill="#93C5FD"/>
+  <rect x="46" y="187" width="48" height="14" rx="7" fill="#93C5FD"/>
+  <rect x="162" y="187" width="48" height="14" rx="7" fill="#5EEAD4"/>
+  <!-- live collaborator -->
+  <circle cx="176" cy="46" r="20" fill="#F97316" stroke="#FFFFFF" stroke-width="8"/>
+</svg>

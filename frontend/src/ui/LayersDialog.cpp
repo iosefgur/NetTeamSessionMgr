@@ -1,5 +1,7 @@
 #include "ui/LayersDialog.h"
 
+#include "ui/Icons.h"
+
 #include <QColorDialog>
 #include <QDialogButtonBox>
 #include <QHBoxLayout>
@@ -9,46 +11,46 @@
 #include <QListWidget>
 #include <QPushButton>
 #include <QRadioButton>
-#include <QTableWidget>
+#include <QSet>
 #include <QToolButton>
+#include <QTreeWidget>
 #include <QUuid>
 #include <QVBoxLayout>
 
 namespace visio {
 
 namespace {
-enum Col { kName, kVisible, kPrint, kLock, kColor, kActive, kCount, kColumns };
-constexpr int kIdRole = Qt::UserRole;
+constexpr int kIdRole = Qt::UserRole;          // layer id (layer rows) / object id (member rows)
+constexpr int kMemberRole = Qt::UserRole + 1;  // true on member rows
 
-QTableWidgetItem* checkItem(bool on)
-{
-    auto* it = new QTableWidgetItem;
-    it->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-    it->setCheckState(on ? Qt::Checked : Qt::Unchecked);
-    return it;
-}
+bool isMemberRow(const QTreeWidgetItem* it) { return it && it->data(LayersDialog::kName, kMemberRole).toBool(); }
 } // namespace
 
-LayersDialog::LayersDialog(const Page& page, const QString& activeLayer, const QHash<QString, int>& counts,
-                           QWidget* parent)
+QString newLayerId() { return QUuid::createUuid().toString(QUuid::WithoutBraces).left(8); }
+
+LayersDialog::LayersDialog(const Page& page, const QString& activeLayer,
+                           const QHash<QString, QVector<LayerMember>>& members, QWidget* parent)
     : QDialog(parent)
-    , m_table(new QTableWidget(0, kColumns, this))
+    , m_tree(new QTreeWidget(this))
+    , m_members(members)
 {
     setWindowTitle(tr("Layers - %1").arg(page.name));
-    m_table->setHorizontalHeaderLabels(
+    m_tree->setColumnCount(kColumns);
+    m_tree->setHeaderLabels(
         {tr("Name"), tr("Visible"), tr("Print"), tr("Lock"), tr("Color"), tr("Active"), tr("Objects")});
-    m_table->horizontalHeader()->setSectionResizeMode(kName, QHeaderView::Stretch);
+    m_tree->header()->setSectionResizeMode(kName, QHeaderView::Stretch);
     for (int c = kVisible; c < kColumns; ++c)
-        m_table->horizontalHeader()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
-    m_table->verticalHeader()->setVisible(false);
-    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_table->setSelectionMode(QAbstractItemView::SingleSelection);
-    m_table->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
+        m_tree->header()->setSectionResizeMode(c, QHeaderView::ResizeToContents);
+    m_tree->header()->setStretchLastSection(false);
+    m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection); // Ctrl / Shift: several
+    m_tree->setEditTriggers(QAbstractItemView::NoEditTriggers);    // names: double-click / Rename
+    m_tree->setUniformRowHeights(true);
+    m_tree->setRootIsDecorated(true);
     for (const Layer& l : page.layers)
-        addRow(l, counts.value(l.id));
-    for (int r = 0; r < m_table->rowCount(); ++r)
-        if (m_table->item(r, kName)->data(kIdRole).toString() == activeLayer)
-            if (auto* radio = qobject_cast<QRadioButton*>(m_table->cellWidget(r, kActive)))
+        addRow(l);
+    for (int r = 0; r < m_tree->topLevelItemCount(); ++r)
+        if (layerItem(r)->data(kName, kIdRole).toString() == activeLayer)
+            if (auto* radio = qobject_cast<QRadioButton*>(m_tree->itemWidget(layerItem(r), kActive)))
                 radio->setChecked(true);
 
     auto* add = new QPushButton(tr("New..."), this);
@@ -58,17 +60,27 @@ LayersDialog::LayersDialog(const Page& page, const QString& activeLayer, const Q
     connect(add, &QPushButton::clicked, this, [this] {
         bool ok = false;
         const QString name = QInputDialog::getText(this, tr("New Layer"), tr("Layer name:"), QLineEdit::Normal,
-                                                   tr("Layer %1").arg(m_table->rowCount() + 1), &ok).trimmed();
+                                                   tr("Layer %1").arg(m_tree->topLevelItemCount() + 1), &ok)
+                                 .trimmed();
         if (ok && !name.isEmpty())
             addLayer(name.left(64));
     });
     connect(m_rename, &QPushButton::clicked, this, [this] {
-        const int row = m_table->currentRow();
-        if (row >= 0)
-            m_table->editItem(m_table->item(row, kName));
+        if (QTreeWidgetItem* row = currentLayerRow())
+            m_tree->editItem(row, kName);
     });
-    connect(m_remove, &QPushButton::clicked, this, [this] { removeRow(m_table->currentRow()); });
-    connect(m_table, &QTableWidget::itemSelectionChanged, this, &LayersDialog::updateButtons);
+    connect(m_remove, &QPushButton::clicked, this,
+            [this] { removeRow(m_tree->indexOfTopLevelItem(currentLayerRow())); });
+    connect(m_tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem* it, int column) {
+        if (!isMemberRow(it) && column == kName)
+            m_tree->editItem(it, kName);
+    });
+    connect(m_tree, &QTreeWidget::itemExpanded, this, &LayersDialog::fillMembers);
+    connect(m_tree, &QTreeWidget::itemChanged, this, [this](QTreeWidgetItem* it, int) {
+        if (!isMemberRow(it))
+            emit layersEdited(); // a check box or a name (members never change)
+    });
+    connect(m_tree, &QTreeWidget::itemSelectionChanged, this, &LayersDialog::onSelectionChanged);
 
     auto* side = new QVBoxLayout;
     side->addWidget(add);
@@ -76,10 +88,13 @@ LayersDialog::LayersDialog(const Page& page, const QString& activeLayer, const Q
     side->addWidget(m_remove);
     side->addStretch(1);
     auto* body = new QHBoxLayout;
-    body->addWidget(m_table, 1);
+    body->addWidget(m_tree, 1);
     body->addLayout(side);
-    auto* hint = new QLabel(tr("A shape on several layers is hidden only when all of them are hidden, and "
-                               "locked when any of them is locked. New shapes go to the active layer."),
+    auto* hint = new QLabel(tr("Expand a layer to see its shapes and connectors. Selecting a layer highlights all "
+                               "of its objects on the drawing; selecting some of them highlights just those "
+                               "(Ctrl / Shift for several).\nA shape on several layers is hidden only when all of "
+                               "them are hidden, and locked when any of them is locked. New shapes go to the "
+                               "active layer."),
                             this);
     hint->setWordWrap(true);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
@@ -89,81 +104,143 @@ LayersDialog::LayersDialog(const Page& page, const QString& activeLayer, const Q
     layout->addLayout(body, 1);
     layout->addWidget(hint);
     layout->addWidget(buttons);
-    resize(620, 340);
+    resize(680, 440);
     updateButtons();
 }
 
-void LayersDialog::addRow(const Layer& layer, int count)
-{
-    const int row = m_table->rowCount();
-    m_table->insertRow(row);
-    auto* name = new QTableWidgetItem(layer.name);
-    name->setData(kIdRole, layer.id);
-    m_table->setItem(row, kName, name);
-    m_table->setItem(row, kVisible, checkItem(layer.visible));
-    m_table->setItem(row, kPrint, checkItem(layer.print));
-    m_table->setItem(row, kLock, checkItem(layer.locked));
-    auto* count_ = new QTableWidgetItem(QString::number(count));
-    count_->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
-    m_table->setItem(row, kCount, count_);
+QTreeWidgetItem* LayersDialog::layerItem(int row) const { return m_tree->topLevelItem(row); }
 
-    auto* color = new QToolButton(m_table);
+QTreeWidgetItem* LayersDialog::addRow(const Layer& layer)
+{
+    auto* row = new QTreeWidgetItem(m_tree);
+    row->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled | Qt::ItemIsEditable | Qt::ItemIsUserCheckable);
+    row->setText(kName, layer.name);
+    row->setData(kName, kIdRole, layer.id);
+    row->setIcon(kName, visioIcon(QStringLiteral("layers")));
+    row->setCheckState(kVisible, layer.visible ? Qt::Checked : Qt::Unchecked);
+    row->setCheckState(kPrint, layer.print ? Qt::Checked : Qt::Unchecked);
+    row->setCheckState(kLock, layer.locked ? Qt::Checked : Qt::Unchecked);
+    const int count = int(m_members.value(layer.id).size());
+    row->setText(kCount, QString::number(count));
+    row->setTextAlignment(kCount, Qt::AlignRight | Qt::AlignVCenter);
+    row->setChildIndicatorPolicy(count > 0 ? QTreeWidgetItem::ShowIndicator
+                                           : QTreeWidgetItem::DontShowIndicatorWhenChildless);
+
+    auto* color = new QToolButton(m_tree);
     color->setAutoRaise(true);
+    color->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     auto paint = [color](const QString& c) {
         QPixmap pm(16, 16);
         pm.fill(c.isEmpty() ? QColor(Qt::transparent) : QColor::fromString(c));
         color->setIcon(QIcon(pm));
         color->setText(c.isEmpty() ? tr("None") : c);
-        color->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     };
     m_colors.insert(row, layer.color);
     paint(layer.color);
-    connect(color, &QToolButton::clicked, this, [this, color, paint] {
-        const int r = m_table->indexAt(color->pos()).row();
-        const QColor c = QColorDialog::getColor(QColor::fromString(m_colors.value(r)), this, tr("Layer Color"));
+    connect(color, &QToolButton::clicked, this, [this, row, paint] {
+        const QColor c = QColorDialog::getColor(QColor::fromString(m_colors.value(row)), this, tr("Layer Color"));
         if (!c.isValid())
             return;
-        m_colors.insert(r, c.name().toUpper());
+        m_colors.insert(row, c.name().toUpper());
         paint(c.name().toUpper());
+        emit layersEdited();
     });
-    m_table->setCellWidget(row, kColor, color);
+    m_tree->setItemWidget(row, kColor, color);
 
-    auto* active = new QRadioButton(m_table);
-    active->setAutoExclusive(false); // exclusivity across cell widgets handled here
+    auto* active = new QRadioButton(m_tree);
+    active->setAutoExclusive(false); // exclusivity across rows handled here
     connect(active, &QRadioButton::toggled, this, [this, active](bool on) {
         if (!on)
             return;
-        for (int r = 0; r < m_table->rowCount(); ++r)
-            if (auto* other = qobject_cast<QRadioButton*>(m_table->cellWidget(r, kActive)); other && other != active)
+        for (int r = 0; r < m_tree->topLevelItemCount(); ++r)
+            if (auto* other = qobject_cast<QRadioButton*>(m_tree->itemWidget(layerItem(r), kActive));
+                other && other != active)
                 other->setChecked(false);
     });
-    m_table->setCellWidget(row, kActive, active);
+    m_tree->setItemWidget(row, kActive, active);
+    return row;
+}
+
+void LayersDialog::fillMembers(QTreeWidgetItem* layerRow)
+{
+    if (!layerRow || isMemberRow(layerRow) || layerRow->childCount() > 0)
+        return; // filled on first expand: layers can hold thousands of objects
+    const QVector<LayerMember> list = m_members.value(layerRow->data(kName, kIdRole).toString());
+    QList<QTreeWidgetItem*> children;
+    children.reserve(list.size());
+    const QIcon shapeIcon = visioIcon(QStringLiteral("item_add"));
+    const QIcon connectorIcon = visioIcon(QStringLiteral("connector"));
+    for (const LayerMember& m : list) {
+        auto* child = new QTreeWidgetItem;
+        child->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+        child->setText(kName, m.name);
+        child->setToolTip(kName, m.connector ? tr("Connector: %1").arg(m.name) : m.name);
+        child->setIcon(kName, m.connector ? connectorIcon : shapeIcon);
+        child->setData(kName, kIdRole, m.id);
+        child->setData(kName, kMemberRole, true);
+        children.append(child);
+    }
+    layerRow->addChildren(children);
+}
+
+QTreeWidgetItem* LayersDialog::currentLayerRow() const
+{
+    QTreeWidgetItem* it = m_tree->currentItem();
+    if (!it || m_tree->selectedItems().isEmpty())
+        return nullptr;
+    return isMemberRow(it) ? it->parent() : it; // a member row: its layer
+}
+
+QStringList LayersDialog::highlighted() const
+{
+    QStringList ids;
+    QSet<QString> seen;
+    auto add = [&](const QString& id) {
+        if (!seen.contains(id)) {
+            seen.insert(id);
+            ids.append(id);
+        }
+    };
+    for (const QTreeWidgetItem* it : m_tree->selectedItems()) {
+        if (isMemberRow(it))
+            add(it->data(kName, kIdRole).toString());
+        else // a whole layer
+            for (const LayerMember& m : m_members.value(it->data(kName, kIdRole).toString()))
+                add(m.id);
+    }
+    return ids;
+}
+
+void LayersDialog::onSelectionChanged()
+{
+    updateButtons();
+    emit highlightRequested(highlighted());
 }
 
 void LayersDialog::addLayer(const QString& name)
 {
     Layer l;
-    l.id = QUuid::createUuid().toString(QUuid::WithoutBraces).left(8);
+    l.id = newLayerId();
     l.name = name;
-    addRow(l, 0);
-    m_table->setCurrentCell(m_table->rowCount() - 1, kName);
+    QTreeWidgetItem* row = addRow(l);
+    m_tree->setCurrentItem(row, kName);
+    emit layersEdited();
 }
 
 void LayersDialog::removeRow(int row)
 {
-    if (row < 0 || row >= m_table->rowCount())
+    QTreeWidgetItem* it = layerItem(row);
+    if (!it)
         return;
-    // Colours are keyed by row: shift the ones below.
-    for (int r = row; r < m_table->rowCount() - 1; ++r)
-        m_colors.insert(r, m_colors.value(r + 1));
-    m_colors.remove(m_table->rowCount() - 1);
-    m_table->removeRow(row);
+    m_colors.remove(it);
+    delete m_tree->takeTopLevelItem(row); // its member rows go with it
     updateButtons();
+    emit layersEdited();
 }
 
 void LayersDialog::updateButtons()
 {
-    const bool any = m_table->currentRow() >= 0 && !m_table->selectedItems().isEmpty();
+    const bool any = currentLayerRow() != nullptr;
     m_rename->setEnabled(any);
     m_remove->setEnabled(any);
 }
@@ -171,16 +248,17 @@ void LayersDialog::updateButtons()
 QVector<Layer> LayersDialog::layers() const
 {
     QVector<Layer> out;
-    for (int r = 0; r < m_table->rowCount(); ++r) {
+    for (int r = 0; r < m_tree->topLevelItemCount(); ++r) {
+        const QTreeWidgetItem* it = layerItem(r);
         Layer l;
-        l.id = m_table->item(r, kName)->data(kIdRole).toString();
-        l.name = m_table->item(r, kName)->text().trimmed().left(64);
+        l.id = it->data(kName, kIdRole).toString();
+        l.name = it->text(kName).trimmed().left(64);
         if (l.name.isEmpty())
             l.name = tr("Layer %1").arg(r + 1);
-        l.visible = m_table->item(r, kVisible)->checkState() == Qt::Checked;
-        l.print = m_table->item(r, kPrint)->checkState() == Qt::Checked;
-        l.locked = m_table->item(r, kLock)->checkState() == Qt::Checked;
-        l.color = m_colors.value(r);
+        l.visible = it->checkState(kVisible) == Qt::Checked;
+        l.print = it->checkState(kPrint) == Qt::Checked;
+        l.locked = it->checkState(kLock) == Qt::Checked;
+        l.color = m_colors.value(const_cast<QTreeWidgetItem*>(it));
         out.append(l);
     }
     return out;
@@ -188,9 +266,9 @@ QVector<Layer> LayersDialog::layers() const
 
 QString LayersDialog::activeLayer() const
 {
-    for (int r = 0; r < m_table->rowCount(); ++r)
-        if (auto* radio = qobject_cast<QRadioButton*>(m_table->cellWidget(r, kActive)); radio && radio->isChecked())
-            return m_table->item(r, kName)->data(kIdRole).toString();
+    for (int r = 0; r < m_tree->topLevelItemCount(); ++r)
+        if (auto* radio = qobject_cast<QRadioButton*>(m_tree->itemWidget(layerItem(r), kActive)); radio && radio->isChecked())
+            return layerItem(r)->data(kName, kIdRole).toString();
     return {};
 }
 
@@ -207,18 +285,50 @@ AssignLayerDialog::AssignLayerDialog(const Page& page, const QHash<QString, Qt::
         it->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled |
                      (state.value(l.id) == Qt::PartiallyChecked ? Qt::ItemIsUserTristate : Qt::NoItemFlags));
         it->setCheckState(state.value(l.id, Qt::Unchecked));
+        m_names.append(l.name);
     }
-    auto* label = new QLabel(page.layers.isEmpty() ? tr("This page has no layers yet: create them in Layers...")
+    auto* label = new QLabel(page.layers.isEmpty() ? tr("This page has no layers yet: create one with New Layer...")
                                                    : tr("Put the selected objects on these layers:"),
                              this);
+    auto* newLayer = new QPushButton(visioIcon(QStringLiteral("layers")), tr("New Layer..."), this);
+    newLayer->setToolTip(tr("Add a layer to this page and put the selected objects on it"));
+    connect(newLayer, &QPushButton::clicked, this, [this, label] {
+        int n = int(m_names.size()) + 1;
+        while (m_names.contains(tr("Layer %1").arg(n)))
+            ++n;
+        bool ok = false;
+        const QString name = QInputDialog::getText(this, tr("New Layer"), tr("Layer name:"), QLineEdit::Normal,
+                                                   tr("Layer %1").arg(n), &ok)
+                                 .trimmed();
+        if (!ok || name.isEmpty())
+            return;
+        addNewLayer(name.left(64));
+        label->setText(tr("Put the selected objects on these layers:"));
+    });
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+    buttons->addButton(newLayer, QDialogButtonBox::ActionRole);
     connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
     auto* layout = new QVBoxLayout(this);
     layout->addWidget(label);
     layout->addWidget(m_list, 1);
     layout->addWidget(buttons);
-    resize(320, 300);
+    resize(360, 320);
+}
+
+void AssignLayerDialog::addNewLayer(const QString& name)
+{
+    Layer l;
+    l.id = newLayerId();
+    l.name = name;
+    m_new.append(l);
+    m_names.append(name);
+    auto* it = new QListWidgetItem(tr("%1 (new)").arg(name), m_list);
+    it->setData(Qt::UserRole, l.id);
+    it->setFlags(Qt::ItemIsUserCheckable | Qt::ItemIsEnabled);
+    it->setCheckState(Qt::Checked); // made for the selection: put it there
+    m_list->setCurrentItem(it);
+    m_list->scrollToItem(it);
 }
 
 QHash<QString, Qt::CheckState> AssignLayerDialog::state() const

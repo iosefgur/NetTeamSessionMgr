@@ -218,7 +218,7 @@ public:
     void applyVisibility(VisioNodeItem* n);         // after page / layers / collapse changes
     void refreshVisibility();                       // every object (page switch, layer change)
     bool isLayerLocked(const QString& id) const;    // on a locked layer: not selectable / editable
-    QString layerColor(const QJsonObject& properties) const;
+    QString layerColor(const QString& objectId) const; // its layers' colour on its page, "" = none
     // Layer that new objects on the current page go to ("" = none). Per user, local.
     QString activeLayer() const { return m_activeLayer.value(m_currentPage); }
     void setActiveLayer(const QString& layerId) { m_activeLayer.insert(m_currentPage, layerId); }

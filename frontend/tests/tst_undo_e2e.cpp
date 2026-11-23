@@ -22,6 +22,7 @@
 #include "model/DataGraphics.h"
 #include "model/Pages.h"
 #include "undo/UndoCoordinator.h"
+#include "ui/LayersDialog.h"
 #include "ui/MainWindow.h"
 #include "ui/CanvasView.h"
 #include "model/Clipboard.h"
@@ -34,6 +35,8 @@
 #include <QUndoStack>
 #include <QUuid>
 #include <QElapsedTimer>
+#include <QTimer>
+#include <QTreeWidget>
 #include <QtTest>
 
 #include <memory>
@@ -1271,6 +1274,200 @@ private slots:
         // Clean up: the routers on the home page, then the extra page (with Far-RTR).
         QCOMPARE(b.submit(new DeleteObjectsCommand(&b.scene, {here, spare}, "Delete")), QString());
         QCOMPARE(b.submit(new DeletePageCommand(&b.scene, &pb, page.id, "Delete Page")), QString());
+    }
+
+    // Assign to Layer with New Layer...: the layer is added to the page, then the
+    // selection put on it; two undo steps, both seen by another user.
+    void assignToNewLayer()
+    {
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_Y_") + uid().left(6);
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        Client b(QStringLiteral("E2E_YB_") + uid().left(6));
+        PageSet pb;
+        b.scene.setPages(&pb);
+        QObject::connect(&b.sync, &SyncClient::pagesReceived, &pb, &PageSet::setFromJson);
+        b.sync.requestPages();
+        QTRY_VERIFY_WITH_TIMEOUT(pb.loaded(), 5000);
+        Page page;
+        page.id = uid();
+        page.name = QStringLiteral("Layers ") + page.id.left(4);
+        page.sortOrder = pb.nextSortOrder();
+        QCOMPARE(b.submit(new PageCommand(&b.scene, &pb, {{page.id, {}, page.toJson()}}, "New Page")), QString());
+        const QString n1 = uid(), n2 = uid();
+        ObjectRecord r1 = nodeRec(n1, 0, 0), r2 = nodeRec(n2, 300, 0);
+        r1.properties.insert("page", page.id);
+        r2.properties.insert("page", page.id);
+        QCOMPARE(b.submit(new CreateObjectsCommand(&b.scene, {r1, r2}, "Add")), QString());
+
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.connectTo(server, user, login.token);
+        VisioScene* scene = w.scene();
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(n1) && scene->node(n2), 10000);
+        auto* pages = w.findChild<PageSet*>();
+        QTRY_VERIFY_WITH_TIMEOUT(pages->page(page.id) != nullptr, 5000);
+        auto* coord = w.findChild<UndoCoordinator*>();
+        auto* stack = w.findChild<QUndoStack*>();
+        w.selectObjects({n1, n2}, false); // shows that page
+        QCOMPARE(scene->currentPage(), page.id);
+
+        QString layerId;
+        QTimer::singleShot(300, &w, [&] {
+            auto* dlg = qobject_cast<AssignLayerDialog*>(QApplication::activeModalWidget());
+            if (!dlg)
+                return;
+            dlg->addNewLayer(QStringLiteral("Racks"));
+            layerId = dlg->newLayers().first().id;
+            dlg->accept();
+        });
+        w.assignLayers();
+        QVERIFY(!layerId.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->index() == 2, 10000);
+        QCOMPARE(stack->text(0), QString("New Layer Racks"));
+        QCOMPARE(stack->text(1), QString("Assign to Layer"));
+        auto bLayers = [&](const QString& id) { return b.props(id).value("layers").toArray(); };
+        QTRY_VERIFY_WITH_TIMEOUT(pb.page(page.id) && pb.page(page.id)->layers.size() == 1, 5000);
+        QCOMPARE(pb.page(page.id)->layers.first().name, QString("Racks"));
+        QTRY_COMPARE_WITH_TIMEOUT(bLayers(n1), QJsonArray{layerId}, 5000);
+        QCOMPARE(bLayers(n2), QJsonArray{layerId});
+
+        coord->requestUndo(); // off the layer
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->index() == 1, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(bLayers(n1), QJsonArray(), 5000);
+        QCOMPARE(pb.page(page.id)->layers.size(), 1);
+        coord->requestUndo(); // the layer itself
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->index() == 0, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(pb.page(page.id)->layers.isEmpty(), 5000);
+        coord->requestRedo();
+        coord->requestRedo();
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->index() == 2, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(bLayers(n2), QJsonArray{layerId}, 5000);
+
+        QCOMPARE(b.submit(new DeletePageCommand(&b.scene, &pb, page.id, "Delete Page")), QString());
+    }
+
+    // Layer visibility in a freshly connected window on the FIRST page (as after a
+    // normal start): unticking Visible in View > Layers hides the layer's shapes,
+    // container contents and connectors; ticking it shows them again; Undo too.
+    void layerVisibilityInTheWindow()
+    {
+        const QUrl server(qEnvironmentVariable("VISIO_E2E_URL"));
+        const QString user = QStringLiteral("E2E_V_") + uid().left(6);
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("e2e-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        Client b(QStringLiteral("E2E_VB_") + uid().left(6));
+        PageSet pb;
+        b.scene.setPages(&pb);
+        QObject::connect(&b.sync, &SyncClient::pagesReceived, &pb, &PageSet::setFromJson);
+        b.sync.requestPages();
+        QTRY_VERIFY_WITH_TIMEOUT(pb.loaded(), 5000);
+        const Page* firstPage = pb.page(pb.firstPageId());
+        QVERIFY(firstPage);
+        const Page firstCopy = *firstPage; // pb's pages are replaced on every change
+        const Page* first = &firstCopy;
+        // A new layer on the first page, plus a shape, a container member and a connector on it.
+        Page withLayer = *first;
+        Layer layer;
+        layer.id = uid().left(8);
+        layer.name = QStringLiteral("Vis ") + layer.id;
+        withLayer.layers.append(layer);
+        QCOMPARE(b.submit(new PageCommand(&b.scene, &pb, {{first->id, first->toJson(), withLayer.toJson()}}, "Layers")),
+                 QString());
+        const QString box = uid(), inBox = uid(), n2 = uid(), e = uid();
+        const int X = 80000 + QRandomGenerator::global()->bounded(1000) * 20;
+        ObjectRecord rb;
+        rb.id = box;
+        rb.objectType = kTypeContainer;
+        rb.properties = QJsonObject{{"x", X}, {"y", 0}, {"width", 400}, {"height", 300}, {"label", "Box"}, {"shape", "container"}};
+        ObjectRecord r1 = nodeRec(inBox, 40, 60);
+        r1.parentId = box;
+        ObjectRecord r2 = nodeRec(n2, X + 600, 0);
+        ObjectRecord re = edgeRec(e, inBox, n2);
+        for (ObjectRecord* r : {&r1, &r2, &re})
+            r->properties.insert("layers", QJsonArray{layer.id});
+        QCOMPARE(b.submit(new CreateObjectsCommand(&b.scene, {rb, r1, r2, re}, "Add")), QString());
+
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.connectTo(server, user, login.token);
+        VisioScene* scene = w.scene();
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(inBox) && scene->node(n2) && scene->edge(e), 10000);
+        auto* pages = w.findChild<PageSet*>();
+        QTRY_VERIFY_WITH_TIMEOUT(pages->page(first->id) && pages->page(first->id)->layer(layer.id), 5000);
+        QTest::qWait(300);
+        QVERIFY(scene->node(inBox)->isVisible() && scene->node(n2)->isVisible() && scene->edge(e)->isVisible());
+        auto* coord = w.findChild<UndoCoordinator*>();
+        auto* stack = w.findChild<QUndoStack*>();
+
+        // Untick Visible of that layer in View > Layers, OK.
+        // Ticking / unticking shows at once (before OK); OK commits; Cancel restores.
+        auto setVisible = [&](bool on, bool ok = true) {
+            bool done = false, previewed = false, keptAfterOk = false;
+            QTimer::singleShot(300, &w, [&] {
+                auto* dlg = qobject_cast<LayersDialog*>(QApplication::activeModalWidget());
+                if (dlg) {
+                    for (int r = 0; r < dlg->tree()->topLevelItemCount(); ++r)
+                        if (dlg->layerItem(r)->text(0) == layer.name)
+                            dlg->layerItem(r)->setCheckState(LayersDialog::kVisible, on ? Qt::Checked : Qt::Unchecked);
+                    previewed = scene->node(n2)->isVisible() == on && scene->edge(e)->isVisible() == on;
+                    if (ok)
+                        dlg->accept();
+                    else
+                        dlg->reject();
+                    done = true;
+                }
+            });
+            const int before = stack->index();
+            w.showLayersDialog();
+            keptAfterOk = scene->node(n2)->isVisible() == on; // no flicker back while the server answers
+            QVERIFY(done);
+            QVERIFY2(previewed, "the drawing did not follow the check box while the dialog was open");
+            if (!ok) {
+                QCOMPARE(stack->index(), before); // Cancel: nothing to undo
+                return;
+            }
+            QVERIFY(keptAfterOk);
+            QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy() && stack->index() == before + 1, 10000);
+            QTest::qWait(200);
+        };
+        // Cancel: the preview hides them, Cancel shows them again, nothing is stored.
+        setVisible(false, false);
+        QVERIFY(scene->node(n2)->isVisible() && scene->edge(e)->isVisible());
+        QVERIFY(pages->page(first->id)->layer(layer.id)->visible);
+        setVisible(false);
+        QTRY_VERIFY_WITH_TIMEOUT(!scene->node(n2)->isVisible(), 5000);
+        QVERIFY(!scene->node(inBox)->isVisible());
+        QVERIFY(!scene->edge(e)->isVisible());
+        QVERIFY(scene->node(box)->isVisible()); // not on the layer
+        // The other user sees the layer hidden too.
+        QTRY_VERIFY_WITH_TIMEOUT(pb.page(first->id)->layer(layer.id) && !pb.page(first->id)->layer(layer.id)->visible, 5000);
+
+        setVisible(true);
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(n2)->isVisible(), 5000);
+        QVERIFY(scene->node(inBox)->isVisible() && scene->edge(e)->isVisible());
+
+        coord->requestUndo(); // back to hidden
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!scene->node(n2)->isVisible(), 5000);
+        coord->requestUndo(); // visible again
+        QTRY_VERIFY_WITH_TIMEOUT(!coord->isBusy(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(scene->node(n2)->isVisible(), 5000);
+
+        // Tidy up: the objects and the layer.
+        QCOMPARE(b.submit(new DeleteObjectsCommand(&b.scene, {box, n2}, "Delete")), QString());
+        const Page* now = pb.page(first->id);
+        Page without = *now;
+        without.layers.erase(std::remove_if(without.layers.begin(), without.layers.end(),
+                                            [&](const Layer& l) { return l.id == layer.id; }),
+                             without.layers.end());
+        QCOMPARE(b.submit(new PageCommand(&b.scene, &pb, {{now->id, now->toJson(), without.toJson()}}, "Layers")),
+                 QString());
     }
 
     // every shape moved without overlaps, and undo puts them all back.

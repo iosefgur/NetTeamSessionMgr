@@ -1,47 +1,57 @@
 @echo off
-rem Starts PostgreSQL (Docker) and the FastAPI backend on port 8000.
-rem Works from any folder: everything is resolved relative to this script.
+rem Starts PostgreSQL (Docker) and the FastAPI backend. Works from any folder.
 rem Usage: dbserver_start.bat [database] [port]
-rem   database  which drawing database to serve (default visio_graph); create or
-rem             restore others with: python backend\db_tool.py create/restore ...
-rem   port      default 8000; clients log in to ws://<host>:<port>
+rem   database  drawing database to serve (default visio_graph). It is created if it
+rem             does not exist and brought up to date (migrations) on every start.
+rem   port      default 8000; clients log in to ws://<this PC's name or IP>:<port>
+rem Options (environment variables):
+rem   NETTEAM_HOST=127.0.0.1  accept only local clients (default 0.0.0.0 = the whole network)
+rem   NETTEAM_RELOAD=1        restart the server when a backend .py file changes (development)
 setlocal
-set "ROOT=%~dp0"
+call "%~dp0scripts\netteam_env.cmd"
 set "DBNAME=%~1"
 if "%DBNAME%"=="" set "DBNAME=visio_graph"
 set "PORT=%~2"
 if "%PORT%"=="" set "PORT=8000"
+if not defined NETTEAM_HOST set "NETTEAM_HOST=0.0.0.0"
 
-rem 1. Docker Desktop must be running (the database is a Docker container).
-docker info >nul 2>&1
-if errorlevel 1 (
-    echo Starting Docker Desktop...
-    start "" "%ProgramFiles%\Docker\Docker\Docker Desktop.exe"
-    for /l %%i in (1,1,60) do (
-        docker info >nul 2>&1 && goto docker_ready
-        timeout /t 3 /nobreak >nul
-    )
-    echo ERROR: Docker Desktop did not start. Start it manually and run this script again.
+rem 1. Python with the backend packages.
+if not defined NETTEAM_PYTHON (
+    echo ERROR: Python 3.11 or newer was not found. Run install.cmd ^(it can install it^).
     exit /b 1
 )
-:docker_ready
-
-rem 2. PostgreSQL container (docker-compose service "db"), wait until healthy.
-docker compose -f "%ROOT%docker-compose.yml" up -d db || exit /b 1
-echo Waiting for the database...
-for /l %%i in (1,1,60) do (
-    for /f %%s in ('docker inspect -f "{{.State.Health.Status}}" visio_graph_db 2^>nul') do (
-        if "%%s"=="healthy" goto db_ready
-    )
-    timeout /t 2 /nobreak >nul
+"%NETTEAM_PYTHON%" -c "import fastapi, uvicorn, asyncpg, websockets" >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: the backend packages are missing for "%NETTEAM_PYTHON%".
+    echo        Install them with:
+    echo        "%NETTEAM_PYTHON%" -m pip install -r "%NETTEAM_ROOT%backend\requirements.txt"
+    exit /b 1
 )
-echo ERROR: the database did not become healthy. See: docker compose logs db
-exit /b 1
-:db_ready
-echo Database is ready.
 
-rem 3. Backend (must run inside backend\ so "server" can be imported).
-cd /d "%ROOT%backend"
+rem 2. The port must be free (another server may still be running).
+netstat -ano | findstr /r /c:":%PORT% .*LISTENING" >nul
+if not errorlevel 1 (
+    echo ERROR: port %PORT% is already in use. Stop the other server or pass another port:
+    echo        dbserver_start.bat %DBNAME% 8002
+    exit /b 1
+)
+
+rem 3. Docker Desktop + PostgreSQL container.
+call "%NETTEAM_ROOT%scripts\start_db.cmd" || exit /b 1
+
+rem 4. Database: create if missing, apply new migrations (after an update).
+cd /d "%NETTEAM_ROOT%backend"
 set "DATABASE_URL=postgresql://visio_user:visio_password@localhost:5432/%DBNAME%"
-echo Serving database %DBNAME% on ws://localhost:%PORT%  (Ctrl+C to stop)
-python -m uvicorn server:app --reload --port %PORT%
+"%NETTEAM_PYTHON%" db_tool.py ensure %DBNAME% >nul
+if errorlevel 1 (
+    "%NETTEAM_PYTHON%" db_tool.py ensure %DBNAME%
+    exit /b 1
+)
+
+rem 5. Backend (runs inside backend\ so "server" can be imported).
+set "RELOAD="
+if "%NETTEAM_RELOAD%"=="1" set "RELOAD=--reload"
+echo.
+echo Serving database %DBNAME% on ws://%COMPUTERNAME%:%PORT%  (this PC: ws://localhost:%PORT%)
+echo Press Ctrl+C to stop.
+"%NETTEAM_PYTHON%" -m uvicorn server:app --host %NETTEAM_HOST% --port %PORT% %RELOAD%

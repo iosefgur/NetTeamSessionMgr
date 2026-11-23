@@ -93,6 +93,8 @@ void PageSet::setFromJson(const QJsonArray& pages)
     }
     m_pages = next;
     m_loaded = true;
+    m_previewPage.clear(); // the stored state replaces any preview
+    m_previewOriginal.clear();
     emit changed();
 }
 
@@ -100,7 +102,52 @@ void PageSet::clear()
 {
     m_pages.clear();
     m_loaded = false;
+    m_previewPage.clear();
+    m_previewOriginal.clear();
     emit changed();
+}
+
+void PageSet::previewLayers(const QString& pageId, const QVector<Layer>& layers)
+{
+    const int i = indexOf(pageId);
+    if (i < 0)
+        return;
+    if (m_previewPage != pageId) {
+        endPreview();
+        m_previewPage = pageId;
+        m_previewOriginal = m_pages[i].layers;
+    }
+    if (m_pages[i].layers == layers)
+        return;
+    m_pages[i].layers = layers;
+    emit changed();
+}
+
+bool PageSet::endPreview()
+{
+    if (m_previewPage.isEmpty())
+        return false;
+    const int i = indexOf(m_previewPage);
+    const bool restore = i >= 0 && m_pages[i].layers != m_previewOriginal;
+    if (restore)
+        m_pages[i].layers = m_previewOriginal;
+    m_previewPage.clear();
+    m_previewOriginal.clear();
+    if (restore)
+        emit changed();
+    return restore;
+}
+
+QJsonObject PageSet::storedPageJson(const QString& pageId) const
+{
+    const Page* p = page(pageId);
+    if (!p)
+        return {};
+    if (pageId != m_previewPage)
+        return p->toJson();
+    Page stored = *p;
+    stored.layers = m_previewOriginal;
+    return stored.toJson();
 }
 
 const Page* PageSet::page(const QString& id) const
@@ -163,13 +210,13 @@ int PageSet::nextSortOrder() const
     return m_pages.isEmpty() ? 0 : max + 1;
 }
 
-QVector<const Layer*> PageSet::layersOf(const QJsonObject& properties) const
+QVector<const Layer*> PageSet::layersOf(const QJsonObject& properties, const QString& pageId) const
 {
     QVector<const Layer*> out;
     const QJsonArray ids = properties.value(kLayersKey).toArray();
     if (ids.isEmpty())
         return out;
-    const Page* p = page(pageOf(properties));
+    const Page* p = page(pageId.isEmpty() ? pageOf(properties) : pageId);
     if (!p)
         return out;
     for (const QJsonValue& v : ids)
@@ -178,31 +225,31 @@ QVector<const Layer*> PageSet::layersOf(const QJsonObject& properties) const
     return out;
 }
 
-bool PageSet::hiddenByLayers(const QJsonObject& properties) const
+bool PageSet::hiddenByLayers(const QJsonObject& properties, const QString& pageId) const
 {
-    const QVector<const Layer*> layers = layersOf(properties);
+    const QVector<const Layer*> layers = layersOf(properties, pageId);
     if (layers.isEmpty())
         return false;
     return std::none_of(layers.begin(), layers.end(), [](const Layer* l) { return l->visible; });
 }
 
-bool PageSet::lockedByLayers(const QJsonObject& properties) const
+bool PageSet::lockedByLayers(const QJsonObject& properties, const QString& pageId) const
 {
-    const QVector<const Layer*> layers = layersOf(properties);
+    const QVector<const Layer*> layers = layersOf(properties, pageId);
     return std::any_of(layers.begin(), layers.end(), [](const Layer* l) { return l->locked; });
 }
 
-bool PageSet::printable(const QJsonObject& properties) const
+bool PageSet::printable(const QJsonObject& properties, const QString& pageId) const
 {
-    const QVector<const Layer*> layers = layersOf(properties);
+    const QVector<const Layer*> layers = layersOf(properties, pageId);
     if (layers.isEmpty())
         return true;
     return std::any_of(layers.begin(), layers.end(), [](const Layer* l) { return l->print; });
 }
 
-QString PageSet::layerColor(const QJsonObject& properties) const
+QString PageSet::layerColor(const QJsonObject& properties, const QString& pageId) const
 {
-    for (const Layer* l : layersOf(properties))
+    for (const Layer* l : layersOf(properties, pageId))
         if (!l->color.isEmpty())
             return l->color;
     return {};

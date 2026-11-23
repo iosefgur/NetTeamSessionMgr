@@ -7,7 +7,9 @@
 #include "ui/Icons.h"
 
 #include <QCollator>
+#include <QComboBox>
 #include <QDialogButtonBox>
+#include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -68,6 +70,23 @@ ConnectDialog::ConnectDialog(VisioScene* scene, const QString& sourceId, QWidget
     connect(m_filter, &QLineEdit::returnPressed, this, &ConnectDialog::accept);
 
     auto* layout = new QVBoxLayout(this);
+    if (link && scene->pages()) {
+        // Page box: "All pages" + every page in display order. Changing a link opens on
+        // the present target's page, so the shapes around it are listed.
+        m_page = new QComboBox(this);
+        m_page->addItem(tr("All pages"), QString());
+        for (const Page& p : scene->pages()->pages())
+            m_page->addItem(p.name, p.id);
+        if (!current.isEmpty())
+            setPageFilter(scene->pageOfObject(current));
+        auto* pageRow = new QHBoxLayout;
+        auto* pageLabel = new QLabel(tr("&Page:"), this);
+        pageLabel->setBuddy(m_page);
+        pageRow->addWidget(pageLabel);
+        pageRow->addWidget(m_page, 1);
+        layout->addLayout(pageRow);
+        connect(m_page, &QComboBox::currentIndexChanged, this, &ConnectDialog::refill);
+    }
     layout->addWidget(m_filter);
     layout->addWidget(m_list, 1);
     layout->addWidget(m_count);
@@ -82,8 +101,11 @@ void ConnectDialog::refill()
     SearchOptions opt;
     QVector<const VisioNodeItem*> matches;
     const bool link = m_purpose == Purpose::LinkTarget;
+    const QString page = pageFilter();
     for (const VisioNodeItem* n : m_scene->allNodes()) {
         if (n->id() == m_source)
+            continue;
+        if (!page.isEmpty() && m_scene->pageOfObject(n->id()) != page)
             continue;
         if (!link && !n->isVisible()) // connectors: the page being shown (no cross-page connectors)
             continue;
@@ -115,6 +137,16 @@ void ConnectDialog::refill()
     m_count->setText(matches.size() > kListLimit
                          ? tr("%1 shapes match - first %2 listed; type more to narrow down").arg(matches.size()).arg(kListLimit)
                          : tr("%n shape(s)", nullptr, int(matches.size())));
+}
+
+QString ConnectDialog::pageFilter() const { return m_page ? m_page->currentData().toString() : QString(); }
+
+void ConnectDialog::setPageFilter(const QString& pageId)
+{
+    if (!m_page)
+        return;
+    const int index = m_page->findData(pageId);
+    m_page->setCurrentIndex(index < 0 ? 0 : index); // unknown page: All pages
 }
 
 bool ConnectDialog::eventFilter(QObject* watched, QEvent* event)

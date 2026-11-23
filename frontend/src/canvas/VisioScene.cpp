@@ -521,6 +521,9 @@ void VisioScene::loadSnapshot(const QJsonArray& objects, const QJsonArray& edges
             nodes.append(r);
         }
     }
+    // One batch: listeners of objectsChanged (link index, validation, Find...) run
+    // once at the end, not once per object - per object is O(n^2) on a large diagram.
+    ++m_batchApply;
     m_bulkLoading = true;
     for (const ObjectRecord& r : containers)
         ensureObject(r);
@@ -530,12 +533,15 @@ void VisioScene::loadSnapshot(const QJsonArray& objects, const QJsonArray& edges
     for (const ObjectRecord& r : edgeRecords)
         ensureObject(r);
     m_bulkLoading = false;
+    --m_batchApply;
     for (VisioNodeItem* n : std::as_const(m_nodes)) // only the current page (and visible layers)
         n->setVisible(nodeShown(n));
     rebuildIndexAndRoutes();
     growSceneRect(itemsBoundingRect());
     updateDataGraphics();
     emit graphReset();
+    if (m_batchApply == 0)
+        emit objectsChanged();
     showStatus(tr("Loaded %1 objects").arg(m_nodes.size() + m_edges.size()), 3000);
 }
 
@@ -758,7 +764,7 @@ bool VisioScene::nodeShown(const VisioNodeItem* n) const
     // Top level decides the page (children follow their container through Qt).
     if (!parent && m_pages->pageOf(n->properties()) != (m_currentPage.isEmpty() ? m_pages->firstPageId() : m_currentPage))
         return false;
-    return !m_pages->hiddenByLayers(n->properties());
+    return !m_pages->hiddenByLayers(n->properties(), pageOfObject(n->id())); // contents: their container's page
 }
 
 void VisioScene::applyVisibility(VisioNodeItem* n)
@@ -816,12 +822,12 @@ bool VisioScene::isLayerLocked(const QString& id) const
 {
     if (!m_pages)
         return false;
-    return m_pages->lockedByLayers(currentProperties(id));
+    return m_pages->lockedByLayers(currentProperties(id), pageOfObject(id));
 }
 
-QString VisioScene::layerColor(const QJsonObject& properties) const
+QString VisioScene::layerColor(const QString& objectId) const
 {
-    return m_pages ? m_pages->layerColor(properties) : QString();
+    return m_pages ? m_pages->layerColor(currentProperties(objectId), pageOfObject(objectId)) : QString();
 }
 
 QRectF VisioScene::visibleItemsBoundingRect() const
@@ -1418,10 +1424,11 @@ bool VisioScene::prepareRoute(VisioEdgeItem* e, core::RouteRequest* request)
         m_rerouteSoon.remove(e->id()); // routed now: not again on the next flush
     VisioNodeItem* s = effectiveEndpoint(e->endpoints().sourceNodeId);
     VisioNodeItem* t = effectiveEndpoint(e->endpoints().targetNodeId);
-    const bool layerLocked = m_pages && m_pages->lockedByLayers(e->properties());
+    const QString edgePage = m_pages ? pageOfObject(e->id()) : QString(); // its shapes' page
+    const bool layerLocked = m_pages && m_pages->lockedByLayers(e->properties(), edgePage);
     if (e->flags().testFlag(QGraphicsItem::ItemIsSelectable) == layerLocked)
         e->setFlag(QGraphicsItem::ItemIsSelectable, !layerLocked);
-    if (!s || !t || s == t || (m_pages && m_pages->hiddenByLayers(e->properties()))) {
+    if (!s || !t || s == t || (m_pages && m_pages->hiddenByLayers(e->properties(), edgePage))) {
         e->setVisible(false);
         return false;
     }

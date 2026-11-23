@@ -9,6 +9,7 @@ Usage (from the backend folder; PostgreSQL running, e.g. dbserver_start.bat):
     python db_tool.py list
     python db_tool.py create  <name> [--sample]      # empty database with all tables
     python db_tool.py migrate <name>                 # bring an older database up to date
+    python db_tool.py ensure  <name>                 # create if missing, else migrate (used by dbserver_start.bat)
     python db_tool.py backup  <name> [file.dump]     # snapshot to a file (default: backups/<name>-<time>.dump)
     python db_tool.py restore <file.dump> <name> [--replace]
     python db_tool.py copy    <source> <target>      # quick snapshot inside the server
@@ -165,6 +166,21 @@ async def cmd_migrate(args: argparse.Namespace) -> None:
     print(f"database {name} is up to date")
 
 
+async def cmd_ensure(args: argparse.Namespace) -> None:
+    name = check_name(args.name)
+    conn = await admin()
+    try:
+        missing = not await exists(conn, name)
+        if missing:
+            await conn.execute(f'CREATE DATABASE "{name}"')
+    finally:
+        await conn.close()
+    if missing:
+        print(f"created database {name}")
+    await apply_migrations(name, False)
+    print(f"database {name} is ready")
+
+
 def docker_available() -> bool:
     if not shutil.which("docker"):
         return False
@@ -283,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sample", action="store_true", help="add two sample shapes and a connector")
     p = sub.add_parser("migrate", help="apply all migrations to an existing database")
     p.add_argument("name")
+    p = sub.add_parser("ensure", help="create the database if it is missing, otherwise migrate it")
+    p.add_argument("name")
     p = sub.add_parser("backup", help="save a database to a file (pg_dump custom format)")
     p.add_argument("name")
     p.add_argument("file", nargs="?")
@@ -299,12 +317,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("name")
     p.add_argument("--yes", action="store_true", help="do not ask")
     args = parser.parse_args(argv)
-    handler = {"list": cmd_list, "create": cmd_create, "migrate": cmd_migrate, "backup": cmd_backup,
+    handler = {"list": cmd_list, "create": cmd_create, "migrate": cmd_migrate, "ensure": cmd_ensure,
+               "backup": cmd_backup,
                "restore": cmd_restore, "copy": cmd_copy, "drop": cmd_drop}[args.command]
     try:
         asyncio.run(handler(args))
     except ToolError as exc:
         print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except (OSError, asyncio.TimeoutError) as exc:  # PostgreSQL not running / not reachable
+        print(f"error: cannot connect to PostgreSQL ({exc}); is the database container running?",
+              file=sys.stderr)
         return 1
     return 0
 

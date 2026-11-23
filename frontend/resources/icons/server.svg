@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Network Designer Server: the shared database (one session) on a teal tile.
+       Source of server.ico / server_*.png (make_icons.py). -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#0D9488"/>
+  <path d="M8 60 A52 52 0 0 1 60 8 H196 A52 52 0 0 1 248 60 V112 H8 Z" fill="#14B8A6"/>
+  <!-- database cylinder -->
+  <path d="M58 70 V186 A70 24 0 0 0 198 186 V70 Z" fill="#FFFFFF"/>
+  <ellipse cx="128" cy="70" rx="70" ry="24" fill="#CCFBF1" stroke="#FFFFFF" stroke-width="8"/>
+  <path d="M58 110 A70 24 0 0 0 198 110 M58 148 A70 24 0 0 0 198 148" fill="none" stroke="#5EEAD4"
+        stroke-width="10" stroke-linecap="round"/>
+  <!-- live: the server is running -->
+  <circle cx="190" cy="196" r="22" fill="#F97316" stroke="#FFFFFF" stroke-width="8"/>
+</svg>

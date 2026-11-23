@@ -50,6 +50,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QCollator>
 #include <QCursor>
 #include <QJsonDocument>
 #include <QMimeData>
@@ -1393,7 +1394,7 @@ bool MainWindow::exportFile(const QString& path, const QStringList& ids)
     if (ids.isEmpty()) {
         // The page being shown, without objects that are only on non-printing layers.
         for (const QString& id : m_scene->objectsOnPage(m_scene->currentPage()))
-            if (m_pages->printable(m_scene->currentProperties(id)))
+            if (m_pages->printable(m_scene->currentProperties(id), m_scene->pageOfObject(id)))
                 all.append(id);
     } else {
         QSet<QString> nodeIds;
@@ -2774,23 +2775,89 @@ void MainWindow::showLayersDialog()
         showStatus(tr("Connect to the server first: pages and layers are shared by the team"), 5000);
         return;
     }
-    QHash<QString, int> counts;
-    for (const QString& id : m_scene->objectsOnPage(p->id))
-        for (const QJsonValue& v : m_scene->currentProperties(id).value(kLayersKey).toArray())
-            ++counts[v.toString()];
-    LayersDialog dlg(*p, m_scene->activeLayer(), counts, this);
+    // Each layer's members (shapes first, then connectors; by name) for the expandable rows.
+    QHash<QString, QVector<LayerMember>> members;
+    for (const QString& id : m_scene->objectsOnPage(p->id)) {
+        const QJsonArray layers = m_scene->currentProperties(id).value(kLayersKey).toArray();
+        if (layers.isEmpty())
+            continue;
+        LayerMember m{id, QString(), false};
+        if (const VisioNodeItem* n = m_scene->node(id)) {
+            m.name = n->label().isEmpty() ? displayName(n->shapeName()) : n->label();
+        } else if (const VisioEdgeItem* e = m_scene->edge(id)) {
+            m.connector = true;
+            const VisioNodeItem* s = m_scene->node(e->endpoints().sourceNodeId);
+            const VisioNodeItem* t = m_scene->node(e->endpoints().targetNodeId);
+            const QString ends = tr("%1 - %2").arg(s ? s->label() : QStringLiteral("?"), t ? t->label() : QStringLiteral("?"));
+            const QString label = e->properties().value(QStringLiteral("label")).toString();
+            m.name = label.isEmpty() ? ends : tr("%1 (%2)").arg(label, ends);
+        } else {
+            continue;
+        }
+        for (const QJsonValue& v : layers)
+            members[v.toString()].append(m);
+    }
+    QCollator natural; // "SW-2" before "SW-10"
+    natural.setNumericMode(true);
+    natural.setCaseSensitivity(Qt::CaseInsensitive);
+    for (QVector<LayerMember>& list : members)
+        std::sort(list.begin(), list.end(), [&natural](const LayerMember& a, const LayerMember& b) {
+            return a.connector != b.connector ? !a.connector : natural.compare(a.name, b.name) < 0;
+        });
+    LayersDialog dlg(*p, m_scene->activeLayer(), members, this);
+    // Picking a layer (all its objects) or some members selects them on the drawing.
+    connect(&dlg, &LayersDialog::highlightRequested, this, [this](const QStringList& ids) {
+        QStringList present;
+        for (const QString& id : ids)
+            if (m_scene->containsObject(id))
+                present.append(id);
+        if (present.isEmpty())
+            m_scene->clearSelection();
+        else
+            selectObjects(present, true);
+        showStatus(present.isEmpty() ? QString() : tr("%n object(s) highlighted", nullptr, int(present.size())), 4000);
+    });
+    // Every change shows on the drawing at once (only here, not sent); Cancel restores.
+    const QString pageId = p->id;
+    connect(&dlg, &LayersDialog::layersEdited, this,
+            [this, pageId, &dlg] { m_pages->previewLayers(pageId, dlg.layers()); });
+    auto endPreview = qScopeGuard([this] { m_pages->endPreview(); });
     if (dlg.exec() != QDialog::Accepted)
-        return;
+        return; // the guard restores the stored layers
     m_scene->setActiveLayer(dlg.activeLayer()); // local, per user
-    p = m_pages->page(m_scene->currentPage());   // re-resolve after the dialog
-    if (!p)
+    const QJsonObject stored = m_pages->storedPageJson(pageId); // re-resolved, without the preview
+    if (stored.isEmpty())
         return;
-    Page changed = *p;
+    Page changed = Page::fromJson(stored);
     changed.layers = dlg.layers();
-    if (changed.layers == p->layers)
+    if (changed.layers == Page::fromJson(stored).layers)
         return;
+    // Keep the preview on screen until the server's echo replaces it (no flicker);
+    // if the change is refused, the preview is taken back when the command ends.
+    endPreview.dismiss();
     m_coordinator->submit(std::make_unique<PageCommand>(
-        m_scene, m_pages, QVector<PageCommand::Change>{{p->id, p->toJson(), changed.toJson()}}, tr("Layers")));
+        m_scene, m_pages, QVector<PageCommand::Change>{{pageId, stored, changed.toJson()}}, tr("Layers")));
+    // The job starts from the event loop (it may queue behind another): the preview ends
+    // when OUR job goes idle (busy -> idle), a no-op once the echo arrived. A job that is
+    // dropped without ever running ends it after a while instead.
+    if (m_pages->inPreview()) {
+        auto* once = new QObject(this);
+        auto sawBusy = std::make_shared<bool>(false);
+        connect(m_coordinator, &UndoCoordinator::busyChanged, once, [this, once, sawBusy](bool busy) {
+            if (busy) {
+                *sawBusy = true;
+                return;
+            }
+            if (!*sawBusy)
+                return; // the end of an earlier job
+            m_pages->endPreview(); // no-op after the echo; restores after a refusal
+            once->deleteLater();
+        });
+        QTimer::singleShot(15000, once, [this, once] {
+            m_pages->endPreview();
+            once->deleteLater();
+        });
+    }
 }
 
 void MainWindow::assignLayers()
@@ -2807,11 +2874,22 @@ void MainWindow::assignLayers()
         state.insert(l.id, on == 0 ? Qt::Unchecked : on == ids.size() ? Qt::Checked : Qt::PartiallyChecked);
     }
     AssignLayerDialog dlg(*p, state, this);
-    if (dlg.exec() != QDialog::Accepted || p->layers.isEmpty())
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    p = m_pages->page(m_scene->currentPage()); // re-resolve after the dialog
+    if (!p)
         return;
     auto lock = beginEdit(ids, tr("the selection"));
     if (!lock)
         return;
+    // New Layer... in the dialog: add those layers to the page first (its own undo step).
+    if (!dlg.newLayers().isEmpty()) {
+        Page changed = *p;
+        changed.layers += dlg.newLayers();
+        m_coordinator->submit(std::make_unique<PageCommand>(
+            m_scene, m_pages, QVector<PageCommand::Change>{{p->id, p->toJson(), changed.toJson()}},
+            dlg.newLayers().size() == 1 ? tr("New Layer %1").arg(dlg.newLayers().first().name) : tr("New Layers")));
+    }
     QVector<MultiPropertyCommand::Change> changes;
     for (const QString& id : ids) {
         if (!m_scene->containsObject(id))

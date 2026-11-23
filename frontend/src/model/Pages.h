@@ -73,10 +73,14 @@ public:
     int nextSortOrder() const;
 
     // Layer rules for an object's properties on its page.
-    bool hiddenByLayers(const QJsonObject& properties) const;
-    bool lockedByLayers(const QJsonObject& properties) const;
-    bool printable(const QJsonObject& properties) const;
-    QString layerColor(const QJsonObject& properties) const; // first coloured layer, "" = none
+    // `pageId`: the page the object is on. Shapes inside containers and connectors have no
+    // "page" property of their own (they are on their container's / shapes' page), so
+    // callers that know the object pass VisioScene::pageOfObject(); "" = from properties.
+    bool hiddenByLayers(const QJsonObject& properties, const QString& pageId = QString()) const;
+    bool lockedByLayers(const QJsonObject& properties, const QString& pageId = QString()) const;
+    bool printable(const QJsonObject& properties, const QString& pageId = QString()) const;
+    // first coloured layer, "" = none
+    QString layerColor(const QJsonObject& properties, const QString& pageId = QString()) const;
 
     // Rule 3 for pages: a local counter that advances only when a page list arrives
     // in which ANOTHER user created / changed a page. A command remembers seq()
@@ -86,6 +90,17 @@ public:
     quint64 seq() const { return m_seq; }
     quint64 foreignChange(const QString& pageId) const { return m_foreignChange.value(pageId); }
 
+    // ---- Layers dialog preview: local only, never sent ----
+    // Shows `layers` on page pageId at once (visibility, lock, colour) while the dialog is
+    // open. endPreview() puts the page's real layers back (Cancel, or a refused change).
+    // A page list from the server (e.g. the echo of the committed change) ends the
+    // preview by itself: it then shows the real, stored state.
+    void previewLayers(const QString& pageId, const QVector<Layer>& layers);
+    bool endPreview(); // true when it restored something
+    bool inPreview() const { return !m_previewPage.isEmpty(); }
+    // The page as stored (without the preview), for building the real change.
+    QJsonObject storedPageJson(const QString& pageId) const;
+
 public slots:
     void setFromJson(const QJsonArray& pages);
     void clear();
@@ -94,12 +109,14 @@ signals:
     void changed();
 
 private:
-    QVector<const Layer*> layersOf(const QJsonObject& properties) const;
+    QVector<const Layer*> layersOf(const QJsonObject& properties, const QString& pageId) const;
     QVector<Page> m_pages;
     bool m_loaded = false;
     QString m_localUser;
     quint64 m_seq = 0;
     QHash<QString, quint64> m_foreignChange;
+    QString m_previewPage;          // "" = no preview
+    QVector<Layer> m_previewOriginal; // that page's stored layers
 };
 
 } // namespace visio

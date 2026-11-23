@@ -12,7 +12,12 @@
 #include "ui/MainWindow.h"
 #include "undo/GraphCommands.h"
 
+#include <QApplication>
 #include <QElapsedTimer>
+#include <QPushButton>
+#include <QSignalSpy>
+#include <QTimer>
+#include <QTreeWidget>
 #include <QJsonArray>
 #include <QListWidget>
 #include <QTabBar>
@@ -211,11 +216,35 @@ private slots:
         PageSet pages;
         pages.setFromJson(pagesJson());
         const Page core = *pages.page(kDefaultPageId);
-        LayersDialog dlg(core, "plain", {{"hidden", 2}}, nullptr);
+        const QHash<QString, QVector<LayerMember>> members{
+            {"hidden", {{"id-a", "Alpha", false}, {"id-b", "Beta", false}, {"id-e", "Alpha - Beta", true}}},
+            {"plain", {{"id-b", "Beta", false}}}};
+        LayersDialog dlg(core, "plain", members, nullptr);
         QCOMPARE(dlg.layers(), core.layers); // unchanged round trip
         QCOMPARE(dlg.activeLayer(), QString("plain"));
-        QCOMPARE(dlg.table()->item(0, 6)->text(), QString("2")); // object count
-        dlg.table()->item(0, 1)->setCheckState(Qt::Checked);     // make "Hidden" visible
+        QCOMPARE(dlg.layerItem(0)->text(LayersDialog::kCount), QString("3")); // object count
+        QCOMPARE(dlg.layerItem(1)->text(LayersDialog::kCount), QString("0"));
+
+        // A layer expands to its members (filled on first expand).
+        QCOMPARE(dlg.layerItem(0)->childCount(), 0);
+        dlg.layerItem(0)->setExpanded(true);
+        QCOMPARE(dlg.layerItem(0)->childCount(), 3);
+        QCOMPARE(dlg.layerItem(0)->child(2)->text(0), QString("Alpha - Beta"));
+        // Selecting the layer highlights all of its objects; members just themselves.
+        QSignalSpy spy(&dlg, &LayersDialog::highlightRequested);
+        dlg.layerItem(0)->setSelected(true);
+        QCOMPARE(spy.last().first().toStringList(), (QStringList{"id-a", "id-b", "id-e"}));
+        dlg.tree()->clearSelection();
+        QCOMPARE(spy.last().first().toStringList(), QStringList());
+        dlg.layerItem(0)->child(1)->setSelected(true);
+        dlg.layerItem(0)->child(2)->setSelected(true);
+        QCOMPARE(dlg.highlighted(), (QStringList{"id-b", "id-e"}));
+        // A layer plus a member of it (or of another layer): each object once.
+        dlg.layerItem(2)->setSelected(true); // "plain": id-b again
+        QCOMPARE(int(dlg.highlighted().size()), 2);
+        dlg.tree()->clearSelection();
+
+        dlg.layerItem(0)->setCheckState(LayersDialog::kVisible, Qt::Checked); // make "Hidden" visible
         dlg.addLayer("Servers");
         dlg.removeRow(1); // "Locked"
         const QVector<Layer> out = dlg.layers();
@@ -233,6 +262,217 @@ private slots:
         AssignLayerDialog assign(core, state, nullptr);
         QCOMPARE(assign.list()->count(), 3);
         QCOMPARE(assign.state(), state);
+        // New Layer...: added to the list, ticked, and reported for the page.
+        assign.addNewLayer("Servers");
+        QCOMPARE(assign.list()->count(), 4);
+        QCOMPARE(assign.newLayers().size(), 1);
+        const Layer created = assign.newLayers().first();
+        QCOMPARE(created.name, QString("Servers"));
+        QVERIFY(!created.id.isEmpty() && created.visible && !created.locked);
+        QCOMPARE(assign.state().value(created.id), Qt::Checked);
+        QCOMPARE(AssignLayerDialog::apply({"plain"}, assign.state()).contains(created.id), true);
+    }
+
+    // Layers dialog in the window: members listed per layer, picking selects on the drawing.
+    void layersDialogHighlightsInTheWindow()
+    {
+        MainWindow w;
+        w.resize(1200, 800);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        auto* pages = w.findChild<PageSet*>();
+        pages->setFromJson(pagesJson(true));
+        load(*w.scene());
+        VisioScene* scene = w.scene();
+        bool checked = false;
+        QTimer::singleShot(300, &w, [&] {
+            auto* dlg = qobject_cast<LayersDialog*>(QApplication::activeModalWidget());
+            QVERIFY(dlg);
+            // "Locked" (row 1) holds N3; "Plain" (row 2) holds N3 too; "Hidden": N2 and connector E3.
+            QCOMPARE(dlg->layerItem(0)->text(LayersDialog::kCount), QString("2"));
+            dlg->layerItem(0)->setExpanded(true);
+            QCOMPARE(dlg->layerItem(0)->childCount(), 2);
+            QCOMPARE(dlg->layerItem(0)->child(1)->text(0), QString("n - n")); // the connector, after shapes
+            dlg->layerItem(0)->setSelected(true); // the whole layer
+            QVERIFY(scene->node(kN2)->isSelected());
+            QVERIFY(scene->edge(kE3)->isSelected());
+            QVERIFY(!scene->node(kN1)->isSelected());
+            dlg->tree()->clearSelection();
+            QVERIFY(scene->selectedItems().isEmpty());
+            dlg->layerItem(0)->child(0)->setSelected(true); // one member
+            QCOMPARE(int(scene->selectedItems().size()), 1);
+            QVERIFY(scene->node(kN2)->isSelected());
+            checked = true;
+            dlg->reject();
+        });
+        w.showLayersDialog();
+        QVERIFY(checked);
+        QVERIFY(scene->node(kN2)->isSelected()); // the highlight stays after closing
+    }
+
+    // Layers of the page an object is really on: shapes inside a container and connectors
+    // have no "page" property of their own, so their layers must be looked up on their
+    // container's / shapes' page (not the first page).
+    void layersWorkForContainerContentsAndConnectorsOnAnyPage()
+    {
+        SyncClient sync;
+        PageSet pages;
+        VisioScene scene(&sync);
+        scene.setPages(&pages);
+        auto withP2Layer = [](bool visible, bool locked, const QString& color) {
+            QJsonArray json = pagesJson(true);
+            QJsonObject p2 = json[1].toObject();
+            p2["layers"] = QJsonArray{QJsonObject{{"id", "racks"}, {"name", "Racks"}, {"visible", visible},
+                                                  {"locked", locked}, {"color", color}}};
+            p2["version"] = p2["version"].toInt() + (visible ? 0 : 1) + (locked ? 2 : 0);
+            json[1] = p2;
+            return json;
+        };
+        pages.setFromJson(withP2Layer(true, false, QString()));
+        QJsonArray objects{
+            obj(kBox, "CONTAINER", {}, {{"x", 0}, {"y", 300}, {"width", 400}, {"height", 300}, {"label", "Box"},
+                                        {"shape", "container"}, {"page", kP2}}),
+            obj(kN4, "NODE", kBox, node(40, {{"layers", QJsonArray{"racks"}}})), // inside the box: no "page"
+            obj(kN5, "NODE", {}, node(700, {{"page", kP2}})),
+            obj(kE2, "EDGE", {}, {{"waypoints", QJsonArray()}, {"layers", QJsonArray{"racks"}}}),
+        };
+        scene.loadSnapshot(objects, QJsonArray{edgeRow(kE2, kN4, kN5)});
+        scene.setCurrentPage(kP2);
+        QCOMPARE(scene.pageOfObject(kN4), kP2);
+        QVERIFY(scene.node(kN4)->isVisible());
+        QVERIFY(scene.edge(kE2)->isVisible());
+
+        // Hide "Racks": the box's member and the connector disappear, the rest stays.
+        pages.setFromJson(withP2Layer(false, false, QString()));
+        QTRY_VERIFY_WITH_TIMEOUT(!scene.node(kN4)->isVisible(), 2000);
+        QVERIFY(!scene.edge(kE2)->isVisible());
+        QVERIFY(scene.node(kBox)->isVisible() && scene.node(kN5)->isVisible());
+
+        // Show it again, locked and coloured.
+        pages.setFromJson(withP2Layer(true, true, "#FF0000"));
+        QTRY_VERIFY_WITH_TIMEOUT(scene.node(kN4)->isVisible(), 2000);
+        QVERIFY(scene.edge(kE2)->isVisible());
+        QVERIFY(scene.isLayerLocked(kN4));
+        QVERIFY(!(scene.node(kN4)->flags() & QGraphicsItem::ItemIsSelectable));
+        QVERIFY(!(scene.edge(kE2)->flags() & QGraphicsItem::ItemIsSelectable));
+        QCOMPARE(scene.layerColor(kN4), QString("#FF0000"));
+    }
+
+    // The Visible check box of the Layers dialog reacts to a real mouse click.
+    void layersDialogVisibleCheckBoxClicks()
+    {
+        PageSet pages;
+        pages.setFromJson(pagesJson(true));
+        LayersDialog dlg(*pages.page(kDefaultPageId), QString(), {}, nullptr);
+        dlg.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+        QTreeWidget* tree = dlg.tree();
+        const QModelIndex cell = tree->model()->index(0, LayersDialog::kVisible);
+        const QRect r = tree->visualRect(cell);
+        QVERIFY(r.isValid());
+        QCOMPARE(dlg.layers().at(0).visible, true);
+        QStyleOptionViewItem opt;
+        opt.rect = r;
+        opt.features = QStyleOptionViewItem::HasCheckIndicator;
+        const QRect box = tree->style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &opt, tree);
+        QTest::mouseClick(tree->viewport(), Qt::LeftButton, {}, box.center());
+        QCOMPARE(dlg.layers().at(0).visible, false);
+        QTest::mouseClick(tree->viewport(), Qt::LeftButton, {}, box.center());
+        QCOMPARE(dlg.layers().at(0).visible, true);
+    }
+
+    // Layers dialog: ticking / unticking shows on the drawing at once (local preview);
+    // Cancel puts everything back; a page list from the server ends the preview.
+    void layersDialogPreviewsAndCancelRestores()
+    {
+        PageSet pages;
+        pages.setFromJson(pagesJson(true));
+        const QVector<Layer> stored = pages.page(kDefaultPageId)->layers;
+        QVector<Layer> preview = stored;
+        preview[0].visible = false;
+        QSignalSpy changed(&pages, &PageSet::changed);
+        pages.previewLayers(kDefaultPageId, preview);
+        QVERIFY(pages.inPreview());
+        QCOMPARE(changed.count(), 1);
+        QVERIFY(!pages.page(kDefaultPageId)->layers[0].visible);
+        QVERIFY(Page::fromJson(pages.storedPageJson(kDefaultPageId)).layers == stored); // what the server has
+        QCOMPARE(pages.version(kDefaultPageId), 1); // a preview is not a change
+        QVERIFY(pages.endPreview());
+        QVERIFY(pages.page(kDefaultPageId)->layers == stored);
+        QVERIFY(!pages.inPreview());
+        pages.previewLayers(kDefaultPageId, preview);
+        pages.setFromJson(pagesJson(true)); // the server's state wins
+        QVERIFY(!pages.inPreview());
+        QVERIFY(!pages.endPreview());
+
+        // In the window: the shape hides while the box is unticked, and comes back on Cancel.
+        MainWindow w;
+        w.resize(1200, 800);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.findChild<PageSet*>()->setFromJson(pagesJson(true));
+        load(*w.scene());
+        VisioScene* scene = w.scene();
+        QVERIFY(scene->node(kN2)->isVisible()); // on "hidden" (visible in this page list)
+        bool checked = false;
+        QTimer::singleShot(300, &w, [&] {
+            auto* dlg = qobject_cast<LayersDialog*>(QApplication::activeModalWidget());
+            if (!dlg)
+                return;
+            dlg->layerItem(0)->setCheckState(LayersDialog::kVisible, Qt::Unchecked);
+            const bool hidNow = !scene->node(kN2)->isVisible();
+            dlg->layerItem(0)->setCheckState(LayersDialog::kVisible, Qt::Checked);
+            const bool backNow = scene->node(kN2)->isVisible();
+            dlg->layerItem(0)->setCheckState(LayersDialog::kVisible, Qt::Unchecked);
+            dlg->layerItem(1)->setCheckState(LayersDialog::kLock, Qt::Unchecked); // "Locked" unlocked
+            const bool unlockedNow = !scene->isLayerLocked(kN3);
+            checked = hidNow && backNow && unlockedNow && !scene->node(kN2)->isVisible();
+            dlg->reject();
+        });
+        w.showLayersDialog();
+        QVERIFY(checked);
+        QVERIFY(scene->node(kN2)->isVisible()); // Cancel: back as stored
+        QVERIFY(scene->isLayerLocked(kN3));
+        QVERIFY(!w.findChild<PageSet*>()->inPreview());
+    }
+
+    // As a user does it, with the mouse only: View > Layers, click Visible -> the shape
+    // disappears at once; click Cancel -> back. (OK through the server: tst_undo_e2e.)
+    void layersDialogMouseOnlyPreviewAndCancel()
+    {
+        MainWindow w;
+        w.resize(1200, 800);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.findChild<PageSet*>()->setFromJson(pagesJson(true));
+        load(*w.scene());
+        VisioScene* scene = w.scene();
+        QVERIFY(scene->node(kN2)->isVisible());
+        bool hidAtOnce = false, clickedCancel = false;
+        QTimer::singleShot(400, &w, [&] {
+            auto* dlg = qobject_cast<LayersDialog*>(QApplication::activeModalWidget());
+            if (!dlg)
+                return;
+            QTreeWidget* tree = dlg->tree();
+            const QRect cell = tree->visualRect(tree->model()->index(0, LayersDialog::kVisible));
+            QStyleOptionViewItem opt;
+            opt.rect = cell;
+            opt.features = QStyleOptionViewItem::HasCheckIndicator;
+            const QRect box = tree->style()->subElementRect(QStyle::SE_ItemViewItemCheckIndicator, &opt, tree);
+            QTest::mouseClick(tree->viewport(), Qt::LeftButton, {}, box.center());
+            QApplication::processEvents();
+            hidAtOnce = !scene->node(kN2)->isVisible();
+            for (QPushButton* b : dlg->findChildren<QPushButton*>())
+                if (b->text().remove('&') == QStringLiteral("Cancel")) {
+                    QTest::mouseClick(b, Qt::LeftButton);
+                    clickedCancel = true;
+                    break;
+                }
+        });
+        w.showLayersDialog();
+        QVERIFY2(hidAtOnce, "clicking Visible did not hide the layer's shape at once");
+        QVERIFY(clickedCancel);
+        QVERIFY(scene->node(kN2)->isVisible()); // Cancel restored it
     }
 
     void pageSwitchOnALargeNetworkIsFast()

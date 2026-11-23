@@ -17,16 +17,17 @@ Invoke-WebRequest https://raw.githubusercontent.com/iosefgur/NetTeamSessionMgr/m
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The script checks the prerequisites (Git, Python 3.11+, Docker Desktop, the VS 2022 C++ build tools and Qt 6 with WebSockets), clones the repository, sets up the database, builds the client and creates desktop shortcuts. Useful options:
+The installer asks where to install and which part you need (client, server or both). For every missing prerequisite (Git, Python 3.11+, Docker Desktop, the Visual Studio C++ build tools, Qt 6 with WebSockets) it offers to **install it into a folder you choose**, to **use an existing installation** in another folder, or to skip it. It then gets the latest version from GitHub (with Git, or as a ZIP download without it), sets up the server in its own Python environment (`backend\.venv`) and the database, builds the client, checks that both start, and creates desktop shortcuts. The tool folders are saved in `netteam.config.cmd`, which the start scripts read.
 
 | Option | Use |
 |---|---|
-| `-InstallPrerequisites` | a fresh PC: install whatever is missing |
-| `-Component Client` | a team member's PC (no server) |
-| `-Component Server` | the machine that hosts the server |
-| `-InstallDir <folder>` | install somewhere other than `%USERPROFILE%\NetTeamSessionMgr` |
+| `-Component Client` / `Server` / `All` | a team member's PC / the server host / both (asked if omitted) |
+| `-InstallDir <folder>` | where to install (asked if omitted) |
+| `-Unattended -InstallPrerequisites` | no questions: install whatever is missing into the default folders |
+| `-NoGit` | download a ZIP snapshot even if Git is installed |
+| `-QtDir <folder>` | use this Qt (e.g. `C:\Qt\6.8.3\msvc2022_64`) |
 
-Run the script again to update an existing installation.
+Run the script again to update an existing installation to the latest version. Step-by-step guide: [HOW_TO_INSTALL.md](HOW_TO_INSTALL.md).
 
 ## Start
 

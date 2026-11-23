@@ -8,12 +8,14 @@
 #include "canvas/VisioScene.h"
 #include "net/AuthClient.h"
 #include "net/SyncClient.h"
+#include "ui/MainWindow.h"
 
 #include <QElapsedTimer>
 #include <QGraphicsView>
 #include <QImage>
 #include <QMap>
 #include <QPainter>
+#include <QTimer>
 #include <QtTest>
 
 #include <algorithm>
@@ -206,6 +208,43 @@ private slots:
         m_scene->rerouteDirty(); // what the 60 ms debounce timer then runs
         report("remote update: apply", apply);
         report("remote update: debounced reroute pass", ms(t.nsecsElapsed()));
+    }
+
+    void mainWindowStartup()
+    {
+        // The whole client, as a user starts it: connect -> the window responds again.
+        // Freezes = the event loop did not run for > 100 ms (a heartbeat every 10 ms).
+        const QUrl server(qEnvironmentVariable("VISIO_PERF_URL"));
+        const QString user = QStringLiteral("perf_qt_window");
+        const auto login = AuthClient::loginBlocking(server, user, QStringLiteral("perf-password-123"), true);
+        QVERIFY2(login.ok, qPrintable(login.message));
+        MainWindow w;
+        w.resize(1400, 900);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        QElapsedTimer t;
+        qint64 last = 0, loaded = 0, ready = 0;
+        QVector<QPair<qint64, qint64>> freezes; // (at, length) ms
+        QTimer beat;
+        beat.setInterval(10);
+        connect(&beat, &QTimer::timeout, this, [&] {
+            const qint64 now = t.elapsed();
+            if (now - last > 100)
+                freezes.append({last, now - last});
+            last = now;
+        });
+        t.start();
+        beat.start();
+        w.connectTo(server, user, login.token);
+        QTRY_VERIFY_WITH_TIMEOUT((loaded = w.scene()->allNodes().size() >= 3000 ? t.elapsed() : 0) > 0, 300000);
+        // Ready: the event loop runs (a recent beat) and has not frozen for 1.5 s.
+        const auto freezeEnd = [&] { return freezes.isEmpty() ? qint64(0) : freezes.last().first + freezes.last().second; };
+        QTRY_VERIFY_WITH_TIMEOUT(t.elapsed() - last < 50 && t.elapsed() - freezeEnd() > 1500, 300000);
+        ready = std::max(loaded, freezeEnd());
+        for (const auto& f : freezes)
+            qInfo().noquote() << QStringLiteral("[perf] window freeze at %1 ms: %2 ms").arg(f.first).arg(f.second);
+        report("window: connect -> shapes loaded", loaded);
+        report("window: connect -> responsive", ready);
     }
 
     void cleanupTestCase()

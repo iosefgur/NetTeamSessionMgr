@@ -16,8 +16,10 @@
 #include "ui/MainWindow.h"
 
 #include <QApplication>
+#include <QComboBox>
 #include <QJsonArray>
 #include <QListWidget>
+#include <QSignalSpy>
 #include <QStatusBar>
 #include <QTabBar>
 #include <QtTest>
@@ -144,6 +146,20 @@ private slots:
         QRectF at2;
         f.scene->linkBadgeRect(kToEdge, &at2);
         QVERIFY(std::abs(at2.width() * 2.0 - at1.width()) < 1e-6);
+    }
+
+    // Loading a snapshot is one batch: objectsChanged (the link index rebuild, validation,
+    // Find...) once, not once per object - that was O(n^2), 15-45 s on a 14 000-object
+    // diagram. The index is still complete afterwards.
+    void snapshotLoadIsOneBatch()
+    {
+        VisioScene scene(nullptr);
+        QSignalSpy changed(&scene, &VisioScene::objectsChanged);
+        QSignalSpy reset(&scene, &VisioScene::graphReset);
+        load(scene);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(reset.count(), 1);
+        QCOMPARE(scene.linkedShapes().size(), 5);
     }
 
     void linksArePairs()
@@ -273,20 +289,40 @@ private slots:
     void targetPicker()
     {
         Fixture f;
-        // Link targets: every shape on every page except the shape itself (linked shapes
-        // too), the page name shown, the current partner preselected.
+        // Changing a link: the Page box opens on the present partner's page, the partner
+        // is preselected and the page name is shown.
         ConnectDialog dlg(f.scene, kToEdge, nullptr, ConnectDialog::Purpose::LinkTarget, kEdge);
         auto* list = dlg.findChild<QListWidget*>();
-        QVERIFY(list);
-        QCOMPARE(list->count(), 5);
+        auto* page = dlg.findChild<QComboBox*>();
+        QVERIFY(list && page);
+        QCOMPARE(page->count(), 3); // All pages, Core, Edge
+        QCOMPARE(dlg.pageFilter(), kP2);
+        QCOMPARE(page->currentText(), QString("Edge"));
+        QCOMPARE(list->count(), 1);
         QVERIFY(dlg.windowTitle().contains("Uplink-RTR"));
         QVERIFY(list->currentItem()->text().startsWith("Edge-RTR"));
         QVERIFY(list->currentItem()->text().endsWith("Edge"));
+        // All pages: every shape on every page except the shape itself (linked shapes too).
+        dlg.setPageFilter(QString());
+        QCOMPARE(list->count(), 5);
+        QVERIFY(list->currentItem()->text().startsWith("Edge-RTR")); // still preselected
+        // One page: only that page's shapes (the source itself excluded).
+        dlg.setPageFilter(kDefaultPageId);
+        QCOMPARE(list->count(), 4);
+        for (int i = 0; i < list->count(); ++i)
+            QVERIFY(list->item(i)->text().endsWith("Core"));
+        dlg.setPageFilter(kP2);
+        QCOMPARE(list->count(), 1);
         dlg.accept();
         QCOMPARE(dlg.targetId(), kEdge);
-        // Connect to...: this page only; linked shapes are ordinary targets.
+        // A new link (no present target) starts on All pages.
+        ConnectDialog fresh(f.scene, kPlain, nullptr, ConnectDialog::Purpose::LinkTarget);
+        QCOMPARE(fresh.pageFilter(), QString());
+        QCOMPARE(fresh.findChild<QListWidget*>()->count(), 5);
+        // Connect to...: this page only; linked shapes are ordinary targets; no Page box.
         ConnectDialog connect(f.scene, kCore, nullptr);
         QCOMPARE(connect.findChild<QListWidget*>()->count(), 4);
+        QVERIFY(!connect.findChild<QComboBox*>());
     }
 
     void clipboardKeepsPairs()

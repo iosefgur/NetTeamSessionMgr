@@ -545,7 +545,7 @@ void VisioNodeItem::paint(QPainter* painter, const QStyleOptionGraphicsItem*, QW
 
     QColor lineColor = colorProp(m_props, "line_color", accent.darker(120));
     if (const VisioScene* layerScene = visioScene()) // a layer colour overrides the shape's outline
-        if (const QColor c = QColor::fromString(layerScene->layerColor(m_props)); c.isValid())
+        if (const QColor c = QColor::fromString(layerScene->layerColor(m_id)); c.isValid())
             lineColor = c;
     QPen border(lineColor,
                 m_props.value(QStringLiteral("line_width")).toDouble(1.2),

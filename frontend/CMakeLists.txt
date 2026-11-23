@@ -160,6 +160,17 @@ qt_add_resources(visio_app "user_manual"
 add_executable(visio_designer WIN32 src/main.cpp)
 target_link_libraries(visio_designer PRIVATE visio_app)
 visio_set_warnings(visio_designer)
+# Application icon (resources/icons, rendered from app.svg by make_icons.py): window /
+# taskbar icon as Qt resources; on Windows also embedded in the exe with its file details.
+qt_add_resources(visio_designer "app_icons"
+  PREFIX "/icons"
+  BASE resources/icons
+  FILES resources/icons/app_16.png resources/icons/app_24.png resources/icons/app_32.png
+        resources/icons/app_48.png resources/icons/app_64.png resources/icons/app_128.png
+        resources/icons/app_256.png)
+if(WIN32)
+  target_sources(visio_designer PRIVATE resources/visio_designer.rc)
+endif()
 # The app lives in its own folder (build/app) together with its deployed Qt
 # runtime, so the test executables in build/ keep using Qt from its install
 # directory (a platforms/ folder next to them breaks the offscreen tests).
